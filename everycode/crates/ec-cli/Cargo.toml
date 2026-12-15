@@ -1,0 +1,19 @@
+[package]
+name = "ec-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "everycode"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ec-context = { workspace = true }
+ec-harness = { workspace = true }
+ec-tui = { workspace = true }
