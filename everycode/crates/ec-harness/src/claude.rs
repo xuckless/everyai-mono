@@ -193,22 +193,23 @@ impl ClaudeAdapter {
             .map_err(|e| HarnessError::Other(format!("write to claude stdin: {e}")))
     }
 
-    /// Queue-or-write one user text. Pre-init texts queue so the seed (if
-    /// any) and ordering survive; post-init they go straight to stdin.
+    /// Write one user text immediately. Real claude emits nothing (not
+    /// even init) until the first user message arrives, so gating sends
+    /// on init_seen deadlocks; the seed, if any, goes out first here.
     fn send_user_text(&mut self, text: &str) -> Result<(), HarnessError> {
         if self.proc.is_none() {
             self.spawn_proc()?;
         }
         self.turn_open = true;
-        if self.init_seen {
-            self.write_value(&user_message(text, &self.sid()))
-        } else {
-            self.queued.push(text.to_owned());
-            Ok(())
+        if let Some(seed) = self.pending_seed.take() {
+            self.write_value(&user_message(&seed, &self.sid()))?;
         }
+        self.write_value(&user_message(text, &self.sid()))
     }
 
     /// Flush seed + queued prompts after an init line (called from poll).
+    /// Sends are no longer gated on init (see send_user_text); kept for
+    /// texts queued while no process existed.
     fn flush_after_init(&mut self) {
         let seed = self.pending_seed.take();
         let queued = std::mem::take(&mut self.queued);
