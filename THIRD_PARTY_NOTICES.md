@@ -505,3 +505,23 @@ POSSIBILITY OF SUCH DAMAGE.
 - **License:** MIT, Copyright (c) 2014 Ryan L McIntyre. The glyphs come from icon sets under their own licences:
   Codicons and Font Awesome (CC BY 4.0), Material Design Icons (Apache 2.0), Devicons, Octicons, Seti, Font Awesome
   Extension and the Powerline symbols (MIT), Pomicons and Weather Icons (OFL 1.1), Font Logos (unlicensed).
+
+## Skink (patterns ported into everycode)
+
+- **What:** design patterns and small logic shapes ported into the `everycode`
+  crates — the data-driven context-menu and menubar tables (`Entry`/`When`/
+  `Dropdown`, `≡` fold, F10), tab pinned-prefix and closed-tab ring, the binary
+  split-pane tree (per-mille shares, divider drag), filename-first fuzzy
+  picker scoring, the OSC-52 clipboard format, the editor suspend/resume
+  pattern, and the wire-agnostic ACP agent vocabulary with its non-blocking
+  poll seam (`AgentEvent`, NDJSON JSON-RPC framing). Code was rewritten for
+  `everycode`'s thin adapters; each ported module carries its own header
+  attribution. No code was taken from OpenCode or T3 Code (neither source tree
+  was available; their layouts and adapter designs were followed from the
+  `everycode` spec).
+- **Where:** `everycode/crates/ec-tui/src/` (`context_menu.rs`, `menubar.rs`,
+  `tabs.rs`, `splits.rs`, `picker.rs`, `clip.rs`, `theme.rs`, `editor_exec.rs`)
+  and `everycode/crates/ec-harness/src/` (`lib.rs`, `acp.rs`, `process.rs`,
+  `opencode.rs`).
+- **License:** MIT OR Apache-2.0 (Skink workspace license). Upstream:
+  <https://github.com/xuckless/skink>
