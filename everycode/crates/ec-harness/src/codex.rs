@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 
 use crate::process::Process;
 use crate::{
-    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
+    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId,
     ModelInfo, RateWindow, SessionConfig, SessionHandle, SessionId, UsageSnapshot,
 };
 
@@ -76,15 +76,15 @@ fn s(v: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// `(approvalPolicy, sandbox)` for a mode — the two knobs are set
-/// separately at thread start (verified spellings, see module header):
-/// `AskForApproval` strings for the first, `SandboxMode` strings for the
-/// second. `Plan` differs from `Ask`/`AutoEdit` only in the sandbox.
-fn mode_policies(mode: Mode) -> (&'static str, &'static str) {
-    match mode {
-        Mode::Ask | Mode::AutoEdit => ("on-request", "workspace-write"),
-        Mode::Plan => ("on-request", "read-only"),
-        Mode::FullAuto => ("never", "danger-full-access"),
+/// `(approvalPolicy, sandbox)` for an explicit native Codex mode string.
+/// Returns `None` when no mode override is set so Codex keeps its own defaults.
+fn mode_policies(mode: &str) -> Option<(&'static str, &'static str)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "on-request" => Some(("on-request", "workspace-write")),
+        "untrusted" => Some(("untrusted", "workspace-write")),
+        "read-only" | "plan" => Some(("on-request", "read-only")),
+        "never" => Some(("never", "danger-full-access")),
+        _ => None,
     }
 }
 
@@ -292,7 +292,7 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
                         if !output.is_empty() {
                             out.push(HarnessEvent::ToolResult {
                                 id: s(item, "id"),
-                                output,
+                                output: crate::cap_tool_output(output),
                             });
                         }
                     }
@@ -307,6 +307,26 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
         // Verified completion notification for `thread/compact/start`
         // (`{threadId, turnId}`); deprecated but still in the schema.
         "thread/compacted" => out.push(HarnessEvent::Compacted {}),
+        "error" => {
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let msg = params
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| params.get("message").and_then(Value::as_str))
+                .unwrap_or("codex error")
+                .to_owned();
+            if will_retry {
+                out.push(HarnessEvent::Notice {
+                    message: format!("retrying: {msg}"),
+                });
+            } else {
+                let message = crate::format_rate_limit_notice(&params, &msg).unwrap_or(msg);
+                out.push(HarnessEvent::Error { message });
+            }
+        }
         "turn/completed" => {
             let turn = params.get("turn").cloned().unwrap_or(Value::Null);
             if let Some(u) = usage_from(&turn) {
@@ -392,8 +412,8 @@ pub struct CodexAdapter {
     turn_id: Option<String>,
     cwd: String,
     model: Option<String>,
-    effort: Effort,
-    mode: Mode,
+    effort: Option<Effort>,
+    mode: Option<String>,
     seed_prompt: Option<String>,
     resume: Option<String>,
     queued_prompt: Option<String>,
@@ -413,6 +433,8 @@ pub struct CodexAdapter {
     /// Thread id for which `model/list` was already requested (the
     /// catalog is asked for once per thread, when it becomes Ready).
     catalog_for: Option<String>,
+    /// First reasoning delta method seen per `itemId` (dedupes summary vs raw text).
+    reasoning_stream_kind: HashMap<String, String>,
 }
 
 impl CodexAdapter {
@@ -427,8 +449,8 @@ impl CodexAdapter {
             turn_id: None,
             cwd: ".".into(),
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
             resume: None,
             queued_prompt: None,
@@ -438,6 +460,7 @@ impl CodexAdapter {
             prev_usage: UsageSnapshot::default(),
             turn_ids: Vec::new(),
             catalog_for: None,
+            reasoning_stream_kind: HashMap::new(),
         }
     }
 
@@ -520,8 +543,10 @@ impl CodexAdapter {
         let mut params = json!({
             "threadId": self.thread_id.clone().unwrap_or_default(),
             "input": [{"type":"text","text":text}],
-            "effort": self.effort.as_str(),
         });
+        if let Some(e) = self.effort {
+            params["effort"] = json!(e.as_str());
+        }
         if let Some(m) = &self.model {
             params["model"] = json!(m);
         }
@@ -636,7 +661,7 @@ impl HarnessAdapter for CodexAdapter {
         self.cwd = cfg.cwd.to_string_lossy().into_owned();
         self.model = cfg.model.clone();
         self.effort = cfg.effort;
-        self.mode = cfg.mode;
+        self.mode = cfg.mode.clone();
         self.resume = cfg.resume.as_ref().map(|s| s.0.clone());
         self.seed_prompt = if cfg.resume.is_none() {
             cfg.seed_prompt.clone()
@@ -695,25 +720,19 @@ impl HarnessAdapter for CodexAdapter {
         Ok(())
     }
 
-    fn set_effort(&mut self, _id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
+    fn set_effort(&mut self, _id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError> {
         self.effort = effort;
-        self.notices.push(HarnessEvent::Notice {
-            message: format!("effort {} applies to next prompt", effort.as_str()),
-        });
         Ok(())
     }
 
-    fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+    fn set_mode(&mut self, _id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError> {
         // No live setter for approval policy exists in the protocol: the
         // stored mode is applied (approvalPolicy + sandbox) the next time
         // a thread is started/resumed/forked.
-        self.mode = mode;
-        self.notices.push(HarnessEvent::Notice {
-            message: format!(
-                "mode {} applies to next thread (approvalPolicy and sandbox are set at thread start)",
-                mode.as_str()
-            ),
-        });
+        self.mode = mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Ok(())
     }
 
@@ -765,12 +784,12 @@ impl HarnessAdapter for CodexAdapter {
             return Err(HarnessError::NotStarted);
         }
         let tid = self.thread_id.clone().ok_or(HarnessError::NotStarted)?;
-        let (approval, sandbox) = mode_policies(self.mode);
-        self.call(
-            "thread/fork",
-            json!({"threadId": tid, "approvalPolicy": approval, "sandbox": sandbox}),
-            "fork",
-        )?;
+        let mut params = json!({"threadId": tid});
+        if let Some((approval, sandbox)) = self.mode.as_deref().and_then(mode_policies) {
+            params["approvalPolicy"] = json!(approval);
+            params["sandbox"] = json!(sandbox);
+        }
+        self.call("thread/fork", params, "fork")?;
         // The new thread id only arrives with the async result (handled in
         // `poll_events`/`on_fork_result`, which emits `SessionStarted` for
         // it); synchronously, return the pre-fork id as the handle.
@@ -902,12 +921,15 @@ impl HarnessAdapter for CodexAdapter {
                 match purpose.as_deref() {
                     Some("initialize") => {
                         self.state = CodexState::ThreadStarting;
-                        let (approval, sandbox) = mode_policies(self.mode);
                         let mut params = json!({
                             "cwd": self.cwd,
-                            "approvalPolicy": approval,
-                            "sandbox": sandbox,
                         });
+                        if let Some((approval, sandbox)) =
+                            self.mode.as_deref().and_then(mode_policies)
+                        {
+                            params["approvalPolicy"] = json!(approval);
+                            params["sandbox"] = json!(sandbox);
+                        }
                         if let Some(m) = &self.model {
                             params["model"] = json!(m);
                         }
@@ -950,6 +972,23 @@ impl HarnessAdapter for CodexAdapter {
             }
             if method == "turn/completed" {
                 self.turn_id = None;
+                self.reasoning_stream_kind.clear();
+            }
+            if matches!(
+                method.as_str(),
+                "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" | "item/reasoning/delta"
+            ) && let Some(item_id) = v
+                .pointer("/params/itemId")
+                .or_else(|| v.pointer("/params/id"))
+                .and_then(Value::as_str)
+            {
+                let first = self
+                    .reasoning_stream_kind
+                    .entry(item_id.to_owned())
+                    .or_insert_with(|| method.clone());
+                if *first != method {
+                    continue;
+                }
             }
             if method == "thread/started"
                 && let Some(id) = v.pointer("/params/thread/id").and_then(Value::as_str)
@@ -1085,15 +1124,16 @@ mod tests {
 
     #[test]
     fn mode_policies_table() {
-        // (approvalPolicy, sandbox) per verified schema spellings.
+        // (approvalPolicy, sandbox) per verified native Codex schema spellings.
         let cases = [
-            (Mode::Ask, ("on-request", "workspace-write")),
-            (Mode::AutoEdit, ("on-request", "workspace-write")),
-            (Mode::Plan, ("on-request", "read-only")),
-            (Mode::FullAuto, ("never", "danger-full-access")),
+            ("on-request", Some(("on-request", "workspace-write"))),
+            ("untrusted", Some(("untrusted", "workspace-write"))),
+            ("read-only", Some(("on-request", "read-only"))),
+            ("never", Some(("never", "danger-full-access"))),
+            ("unknown", None),
         ];
         for (mode, want) in cases {
-            assert_eq!(mode_policies(mode), want, "{}", mode.as_str());
+            assert_eq!(mode_policies(mode), want, "{mode}");
         }
     }
 

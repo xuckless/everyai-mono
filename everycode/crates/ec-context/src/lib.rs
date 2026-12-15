@@ -23,9 +23,13 @@ pub mod store;
 pub use detect::{DetectedHarness, detect_harnesses, detect_skink};
 pub use links::{ApplyReport, LinkAction, LinkPlan, apply_links, git_exclude, plan_links};
 pub use recall::{
-    SessionSummary, handoff_packet, read_sessions, read_sessions_recent, search_sessions,
+    SessionSummary, SessionTurn, handoff_packet, read_session_turns, read_sessions,
+    read_sessions_recent, search_sessions,
 };
-pub use store::{HarnessId, Manifest, STORE_DIR_NAME, Store, git_root, project_slug};
+pub use store::{
+    HarnessId, Manifest, Prefs, STORE_DIR_NAME, Store, claude_home, codex_home, git_root,
+    project_slug,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {

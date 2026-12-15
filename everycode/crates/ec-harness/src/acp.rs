@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use crate::process::Process;
 use crate::{
     Approval, Capabilities, CommandInfo, ConfigOptionInfo, Effort, HarnessAdapter, HarnessError,
-    HarnessEvent, HarnessId, Mode, ModelInfo, SessionConfig, SessionHandle, SessionId,
-    UsageSnapshot,
+    HarnessEvent, HarnessId, ModelInfo, SessionConfig, SessionHandle, SessionId, UsageSnapshot,
 };
 
 /// One explicit client state (no boolean soup).
@@ -228,16 +227,20 @@ pub fn map_mode(want: &str, advertised: &[String]) -> Option<String> {
     }
 }
 
-/// The mode id to actually send, if any. Agents that advertise no modes
-/// (opencode's session/new omits them) reject unknown ids (`mode not
-/// found: ask`), so: empty list → only the near-universal "plan" is
-/// sent; non-empty list with no rule match → send nothing (the agent
-/// keeps its default) instead of an id guaranteed to error.
-fn mapped_mode_id(mode: Mode, advertised: &[String]) -> Option<String> {
-    if advertised.is_empty() {
-        return (mode == Mode::Plan).then(|| "plan".to_owned());
+/// Only send a mode if the agent advertised it (or if the user explicitly
+/// passed a mode id when the agent advertised none). Never invent modes.
+fn resolve_advertised_mode(want: &str, advertised: &[String]) -> Option<String> {
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
     }
-    map_mode(mode.as_str(), advertised)
+    if advertised.is_empty() {
+        return Some(want.to_owned());
+    }
+    advertised
+        .iter()
+        .find(|m| m.eq_ignore_ascii_case(want))
+        .cloned()
 }
 
 /// Pick the config-option value for an effort: exact, else "high" if offered,
@@ -347,12 +350,20 @@ pub fn map_update(params: &Value) -> Option<HarnessEvent> {
                 ..UsageSnapshot::default()
             })
         }
-        "current_mode_update" => HarnessEvent::Notice {
-            message: format!("mode: {}", s(update, "currentModeId")),
-        },
-        "current_model_update" => HarnessEvent::Notice {
-            message: format!("model: {}", s(update, "currentModelId")),
-        },
+        "current_mode_update" => {
+            let m = s(update, "currentModeId");
+            if m.is_empty() {
+                return None;
+            }
+            HarnessEvent::ModeChanged { mode: m }
+        }
+        "current_model_update" => {
+            let m = s(update, "currentModelId");
+            if m.is_empty() {
+                return None;
+            }
+            HarnessEvent::ModelChanged { model: m }
+        }
         _ => return None,
     };
     match &ev {
@@ -383,7 +394,7 @@ pub struct AcpAdapter {
     cwd: String,
     seed_prompt: Option<String>,
     queued_prompt: Option<String>,
-    pending_mode: Option<Mode>,
+    pending_mode: Option<String>,
     pending_model: Option<String>,
     pending_effort: Option<Effort>,
     notices: Vec<HarnessEvent>,
@@ -505,7 +516,26 @@ impl AcpAdapter {
             commands: Vec::new(),
             config_options: self.config_options.clone(),
         });
-        // Apply a model/mode/effort chosen before the session existed.
+        // Mirror the harness's active native mode/model without overriding it.
+        if let Some(cm) = result
+            .pointer("/modes/currentModeId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(HarnessEvent::ModeChanged {
+                mode: cm.to_owned(),
+            });
+        }
+        if let Some(cm) = result
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(HarnessEvent::ModelChanged {
+                model: cm.to_owned(),
+            });
+        }
+        // Apply a model/mode/effort ONLY if explicitly requested by the user.
         let sid = self
             .session
             .as_ref()
@@ -519,7 +549,7 @@ impl AcpAdapter {
             );
         }
         if let Some(md) = self.pending_mode.take()
-            && let Some(mode_id) = mapped_mode_id(md, &self.modes)
+            && let Some(mode_id) = resolve_advertised_mode(&md, &self.modes)
         {
             let _ = self.call(
                 "session/set_mode",
@@ -647,8 +677,8 @@ impl HarnessAdapter for AcpAdapter {
             None
         };
         self.pending_model = cfg.model.clone();
-        self.pending_mode = Some(cfg.mode);
-        self.pending_effort = Some(cfg.effort);
+        self.pending_mode = cfg.mode.clone();
+        self.pending_effort = cfg.effort;
         self.session = cfg.resume.clone();
         let resume = cfg.resume.clone();
         self.state = AcpState::Starting;
@@ -713,10 +743,13 @@ impl HarnessAdapter for AcpAdapter {
         Ok(())
     }
 
-    fn set_effort(&mut self, _id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
-        self.pending_effort = Some(effort);
-        if self.state == AcpState::Ready && self.session.is_some() {
-            let effort = self.pending_effort.take().expect("just set");
+    fn set_effort(&mut self, _id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError> {
+        self.pending_effort = effort;
+        if let Some(effort) = effort
+            && self.state == AcpState::Ready
+            && self.session.is_some()
+        {
+            self.pending_effort = None;
             let mut out = Vec::new();
             let r = self.apply_effort(effort, &mut out);
             self.notices.extend(out);
@@ -726,14 +759,22 @@ impl HarnessAdapter for AcpAdapter {
         }
     }
 
-    fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+    fn set_mode(&mut self, _id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError> {
+        let clean = mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(want) = clean else {
+            self.pending_mode = None;
+            return Ok(());
+        };
         if self.state == AcpState::Ready && self.session.is_some() {
             let sid = self
                 .session
                 .as_ref()
                 .map(|s| s.0.clone())
                 .unwrap_or_default();
-            match mapped_mode_id(mode, &self.modes) {
+            match resolve_advertised_mode(&want, &self.modes) {
                 Some(mode_id) => {
                     self.call(
                         "session/set_mode",
@@ -744,14 +785,13 @@ impl HarnessAdapter for AcpAdapter {
                 None => {
                     self.notices.push(HarnessEvent::Notice {
                         message: format!(
-                            "mode {} not advertised by this agent — keeping its default",
-                            mode.as_str()
+                            "mode {want} not advertised by this agent — keeping its default"
                         ),
                     });
                 }
             }
         } else {
-            self.pending_mode = Some(mode);
+            self.pending_mode = Some(want);
         }
         Ok(())
     }
@@ -1016,8 +1056,17 @@ mod tests {
         );
         assert_eq!(
             mode,
-            Some(HarnessEvent::Notice {
-                message: "mode: plan".into()
+            Some(HarnessEvent::ModeChanged {
+                mode: "plan".into()
+            })
+        );
+        let model = map_update(
+            &json!({"update":{"sessionUpdate":"current_model_update","currentModelId":"sonnet"}}),
+        );
+        assert_eq!(
+            model,
+            Some(HarnessEvent::ModelChanged {
+                model: "sonnet".into()
             })
         );
         assert_eq!(
@@ -1193,17 +1242,10 @@ for line in sys.stdin:
         assert_eq!(map_mode("ask", &oc).as_deref(), Some("build"));
         assert_eq!(map_mode("auto-edit", &oc).as_deref(), Some("build"));
         assert_eq!(map_mode("full-auto", &oc).as_deref(), Some("build"));
-        // mapped_mode_id: empty advertisement → only "plan" is sent
-        // (opencode session/new omits modes; sending "ask" errors there).
-        assert_eq!(mapped_mode_id(Mode::Plan, &[]).as_deref(), Some("plan"));
-        assert_eq!(mapped_mode_id(Mode::Ask, &[]), None);
-        assert_eq!(
-            mapped_mode_id(Mode::AutoEdit, &oc).as_deref(),
-            Some("build")
-        );
-        assert_eq!(mapped_mode_id(Mode::AutoEdit, &only_plan), None);
-        assert_eq!(map_mode("ask", &only_plan), None);
-        assert_eq!(map_mode("ask", &[]), None);
+        assert_eq!(resolve_advertised_mode("plan", &[]).as_deref(), Some("plan"));
+        assert_eq!(resolve_advertised_mode("build", &oc).as_deref(), Some("build"));
+        assert_eq!(resolve_advertised_mode("ask", &only_plan), None);
+        assert_eq!(resolve_advertised_mode("", &oc), None);
     }
 
     #[test]

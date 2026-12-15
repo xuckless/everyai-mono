@@ -120,6 +120,22 @@ impl Process {
         out
     }
 
+    /// Last `max_chars` characters of captured child stderr (bounded tail).
+    pub fn stderr_summary(&self, max_chars: usize) -> String {
+        let joined: String = lock(&self.stderr_ring)
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let count = joined.chars().count();
+        if count <= max_chars {
+            joined
+        } else {
+            let tail: String = joined.chars().skip(count - max_chars).collect();
+            format!("…{tail}")
+        }
+    }
+
     /// Drained lines, waiting up to `timeout` for at least the stream to
     /// close. Used by tests/smoke paths; the TUI loop uses `try_drain`.
     pub fn drain_blocking(&self, timeout: Duration) -> Vec<String> {

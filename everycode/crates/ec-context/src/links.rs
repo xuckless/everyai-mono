@@ -84,8 +84,7 @@ pub fn plan_links(store: &Store) -> Vec<LinkPlan> {
         }
 
         // Project memory → Claude's per-project memory dir.
-        let memory_target = home
-            .join(".claude")
+        let memory_target = crate::store::claude_home(&home)
             .join("projects")
             .join(project_slug(root))
             .join("memory");
@@ -99,16 +98,18 @@ pub fn plan_links(store: &Store) -> Vec<LinkPlan> {
     // Global skills (adopt real dirs from harness skill folders).
     let global_skills = store.global.join("skills");
     let mut names = dir_names(&global_skills);
-    names.extend(dir_names(&home.join(".claude").join("skills")));
+    let claude_skills = crate::store::claude_home(&home).join("skills");
+    let codex_skills = crate::store::codex_home(&home).join("skills");
+    names.extend(dir_names(&claude_skills));
     names.extend(dir_names(&home.join(".agents").join("skills")));
-    names.extend(dir_names(&home.join(".codex").join("skills")));
+    names.extend(dir_names(&codex_skills));
     let names: BTreeSet<String> = names.into_iter().collect();
     for name in &names {
         let source = global_skills.join(name);
         for target in [
-            home.join(".claude").join("skills").join(name),
+            claude_skills.join(name),
             home.join(".agents").join("skills").join(name),
-            home.join(".codex").join("skills").join(name),
+            codex_skills.join(name),
         ] {
             plans.push(classify(&source, target, "global-skills"));
         }

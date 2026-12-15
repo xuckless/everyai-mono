@@ -188,6 +188,112 @@ pub fn project_slug(repo: &Path) -> String {
     repo.to_string_lossy().replace(['/', '.'], "-")
 }
 
+/// Resolve Claude Code's config directory (`CLAUDE_CONFIG_DIR`, else `<home>/.claude`).
+pub fn claude_home(home: &Path) -> PathBuf {
+    env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"))
+}
+
+/// Resolve Codex CLI's home directory (`CODEX_HOME`, else `<home>/.codex`).
+pub fn codex_home(home: &Path) -> PathBuf {
+    env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
+}
+
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Persisted user preferences (`~/.everycode/state.toml`): last chosen
+/// harness and per-harness mode/model/effort overrides. Absent keys mean
+/// "use the harness's own default; do not override".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub modes: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub efforts: std::collections::BTreeMap<String, String>,
+}
+
+impl Prefs {
+    pub fn state_path(global_store: &Path) -> PathBuf {
+        global_store.join("state.toml")
+    }
+
+    /// Load prefs from `state.toml`; missing or unreadable files return defaults.
+    pub fn load(global_store: &Path) -> Self {
+        let path = Self::state_path(global_store);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        toml::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Best-effort atomic-ish write of `state.toml`.
+    pub fn save(&self, global_store: &Path) -> io::Result<()> {
+        fs::create_dir_all(global_store)?;
+        let body = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        fs::write(Self::state_path(global_store), body)
+    }
+
+    pub fn last_harness_id(&self) -> Option<HarnessId> {
+        self.last_harness.as_deref().and_then(HarnessId::parse)
+    }
+
+    pub fn set_harness(&mut self, id: HarnessId) {
+        self.last_harness = Some(id.as_str().to_owned());
+    }
+
+    pub fn mode_for(&self, id: HarnessId) -> Option<&str> {
+        self.modes.get(id.as_str()).map(String::as_str)
+    }
+
+    pub fn set_mode_for(&mut self, id: HarnessId, mode: Option<&str>) {
+        match mode.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                self.modes.insert(id.as_str().to_owned(), m.to_owned());
+            }
+            None => {
+                self.modes.remove(id.as_str());
+            }
+        }
+    }
+
+    pub fn model_for(&self, id: HarnessId) -> Option<&str> {
+        self.models.get(id.as_str()).map(String::as_str)
+    }
+
+    pub fn set_model_for(&mut self, id: HarnessId, model: Option<&str>) {
+        match model.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                self.models.insert(id.as_str().to_owned(), m.to_owned());
+            }
+            None => {
+                self.models.remove(id.as_str());
+            }
+        }
+    }
+
+    pub fn effort_for(&self, id: HarnessId) -> Option<&str> {
+        self.efforts.get(id.as_str()).map(String::as_str)
+    }
+
+    pub fn set_effort_for(&mut self, id: HarnessId, effort: Option<&str>) {
+        match effort.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) => {
+                self.efforts.insert(id.as_str().to_owned(), e.to_owned());
+            }
+            None => {
+                self.efforts.remove(id.as_str());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,10 +6,10 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use ec_context::{
-    ApplyReport, HarnessId, LinkAction, Manifest, Store, apply_links, detect_harnesses,
+    ApplyReport, HarnessId, LinkAction, Manifest, Prefs, Store, apply_links, detect_harnesses,
     detect_skink, handoff_packet, plan_links, read_sessions, read_sessions_recent, search_sessions,
 };
-use ec_harness::{Effort, HarnessEvent, Mode, SessionConfig, adapter_for};
+use ec_harness::{Effort, HarnessEvent, SessionConfig, adapter_for};
 
 const USAGE: &str = "\
 Usage: everycode [COMMAND] [FLAGS]
@@ -25,7 +25,7 @@ Flags (anywhere after the subcommand):
   --harness X    claude|codex|opencode|antigravity|acp (default claude)
   --model X      model override
   --effort X     low|medium|high|max
-  --mode X       ask|auto-edit|plan|full-auto
+  --mode X       native harness mode override (default: harness's own)
   --binary X     harness binary override
   --prompt ...   prompt for headless mode
   --seed ...     seed prompt prepended to the first prompt
@@ -42,11 +42,11 @@ Flags (anywhere after the subcommand):
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cmd {
     Tui {
-        harness: HarnessId,
+        harness: Option<HarnessId>,
         binary: Option<String>,
         model: Option<String>,
-        effort: Effort,
-        mode: Mode,
+        effort: Option<Effort>,
+        mode: Option<String>,
         seed_prompt: Option<String>,
     },
     Sync {
@@ -61,11 +61,11 @@ enum Cmd {
         recent: Option<usize>,
     },
     Headless {
-        harness: HarnessId,
+        harness: Option<HarnessId>,
         binary: Option<String>,
         model: Option<String>,
-        effort: Effort,
-        mode: Mode,
+        effort: Option<Effort>,
+        mode: Option<String>,
         seed_prompt: Option<String>,
         prompt: Option<String>,
     },
@@ -109,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     let mut binary: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<Effort> = None;
-    let mut mode: Option<Mode> = None;
+    let mut mode: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut seed: Option<String> = None;
     let mut recent: Option<usize> = None;
@@ -150,10 +150,11 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
                     );
                 }
                 "--mode" => {
-                    mode = Some(
-                        Mode::parse(value)
-                            .ok_or_else(|| usage_err(&format!("bad mode `{value}`")))?,
-                    );
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Err(usage_err("bad mode `` (empty)"));
+                    }
+                    mode = Some(trimmed.to_owned());
                 }
                 "--recent" | "--limit" => {
                     recent = Some(value.parse::<usize>().map_err(|_| {
@@ -197,9 +198,6 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         return Ok(Cmd::Version);
     }
 
-    let harness = harness_opt.unwrap_or(HarnessId::Claude);
-    let effort = effort.unwrap_or_default();
-    let mode = mode.unwrap_or_default();
     // No subcommand word: `--headless` selects headless, otherwise the TUI.
     let sub = sub.unwrap_or(if headless_flag {
         Sub::Headless
@@ -208,7 +206,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
     });
     Ok(match sub {
         Sub::Tui => Cmd::Tui {
-            harness,
+            harness: harness_opt,
             binary,
             model,
             effort,
@@ -224,7 +222,7 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
             recent,
         },
         Sub::Headless => Cmd::Headless {
-            harness,
+            harness: harness_opt,
             binary,
             model,
             effort,
@@ -273,6 +271,13 @@ fn run(cmd: Cmd) -> Result<(), String> {
         } => {
             let (store, _home, cwd) = ensured_store()?;
             apply_links(&store, &plan_links(&store), false).map_err(|e| e.to_string())?;
+            let prefs = Prefs::load(&store.global);
+            let harness = harness
+                .or_else(|| prefs.last_harness_id())
+                .unwrap_or(HarnessId::Claude);
+            let mode = mode.or_else(|| prefs.mode_for(harness).map(str::to_owned));
+            let model = model.or_else(|| prefs.model_for(harness).map(str::to_owned));
+            let effort = effort.or_else(|| prefs.effort_for(harness).and_then(Effort::parse));
             ec_tui::run(ec_tui::TuiConfig {
                 cwd,
                 harness,
@@ -484,15 +489,22 @@ fn cmd_recall(
 }
 
 fn cmd_headless(
-    harness: HarnessId,
+    harness: Option<HarnessId>,
     binary: Option<String>,
     model: Option<String>,
-    effort: Effort,
-    mode: Mode,
+    effort: Option<Effort>,
+    mode: Option<String>,
     seed_prompt: Option<String>,
     prompt: Option<String>,
 ) -> Result<(), String> {
     let (store, home, cwd) = ensured_store()?;
+    let prefs = Prefs::load(&store.global);
+    let harness = harness
+        .or_else(|| prefs.last_harness_id())
+        .unwrap_or(HarnessId::Claude);
+    let mode = mode.or_else(|| prefs.mode_for(harness).map(str::to_owned));
+    let model = model.or_else(|| prefs.model_for(harness).map(str::to_owned));
+    let effort = effort.or_else(|| prefs.effort_for(harness).and_then(Effort::parse));
     let report = apply_links(&store, &plan_links(&store), false).map_err(|e| e.to_string())?;
     print_report(&report);
 
@@ -582,6 +594,7 @@ fn cmd_headless(
                 }
                 HarnessEvent::Compacted {} => println!("compacted"),
                 HarnessEvent::Rewound { turns } => println!("rewound {turns}"),
+                HarnessEvent::ModeChanged { .. } | HarnessEvent::ModelChanged { .. } => {}
             }
         }
         if done {
@@ -614,22 +627,22 @@ mod tests {
 
     fn tui() -> Cmd {
         Cmd::Tui {
-            harness: HarnessId::Claude,
+            harness: None,
             binary: None,
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
         }
     }
 
     fn headless() -> Cmd {
         Cmd::Headless {
-            harness: HarnessId::Claude,
+            harness: None,
             binary: None,
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
             prompt: None,
         }
@@ -656,11 +669,11 @@ mod tests {
                     "hi",
                 ],
                 Cmd::Tui {
-                    harness: HarnessId::OpenCode,
+                    harness: Some(HarnessId::OpenCode),
                     binary: Some("/bin/oc".into()),
                     model: Some("m1".into()),
-                    effort: Effort::High,
-                    mode: Mode::Plan,
+                    effort: Some(Effort::High),
+                    mode: Some("plan".into()),
                     seed_prompt: Some("hi".into()),
                 },
             ),
@@ -668,11 +681,11 @@ mod tests {
                 "explicit tui word",
                 vec!["tui", "--effort", "low"],
                 Cmd::Tui {
-                    harness: HarnessId::Claude,
+                    harness: None,
                     binary: None,
                     model: None,
-                    effort: Effort::Low,
-                    mode: Mode::Ask,
+                    effort: Some(Effort::Low),
+                    mode: None,
                     seed_prompt: None,
                 },
             ),
@@ -761,11 +774,11 @@ mod tests {
                 "headless flag + prompt",
                 vec!["--headless", "--prompt", "hello"],
                 Cmd::Headless {
-                    harness: HarnessId::Claude,
+                    harness: None,
                     binary: None,
                     model: None,
-                    effort: Effort::Medium,
-                    mode: Mode::Ask,
+                    effort: None,
+                    mode: None,
                     seed_prompt: None,
                     prompt: Some("hello".into()),
                 },
@@ -781,16 +794,16 @@ mod tests {
                     "--effort",
                     "low",
                     "--mode",
-                    "full-auto",
+                    "never",
                     "--harness",
                     "codex",
                 ],
                 Cmd::Headless {
-                    harness: HarnessId::Codex,
+                    harness: Some(HarnessId::Codex),
                     binary: None,
                     model: None,
-                    effort: Effort::Low,
-                    mode: Mode::FullAuto,
+                    effort: Some(Effort::Low),
+                    mode: Some("never".into()),
                     seed_prompt: Some("s".into()),
                     prompt: Some("hi".into()),
                 },
@@ -816,7 +829,7 @@ mod tests {
                 vec!["recall", "--harness", "bogus"],
             ),
             ("bad effort", vec!["--effort", "turbo"]),
-            ("bad mode", vec!["--mode", "yolo"]),
+            ("empty mode", vec!["--mode", ""]),
             ("missing model value", vec!["--model"]),
             ("missing prompt value", vec!["headless", "--prompt"]),
             ("missing recent value", vec!["recall", "--recent"]),

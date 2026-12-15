@@ -75,44 +75,21 @@ impl Effort {
     }
 }
 
-/// Normalized permission stance requested from a harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    #[default]
-    Ask,
-    AutoEdit,
-    Plan,
-    FullAuto,
-}
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::AutoEdit => "auto-edit",
-            Self::Plan => "plan",
-            Self::FullAuto => "full-auto",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ask" => Some(Self::Ask),
-            "auto-edit" | "autoedit" | "auto_edit" | "edit" => Some(Self::AutoEdit),
-            "plan" => Some(Self::Plan),
-            "full-auto" | "fullauto" | "full_auto" | "bypass" => Some(Self::FullAuto),
-            _ => None,
-        }
-    }
-
-    /// One-line description of the approval stance, for status bars/help.
-    pub fn permission_hint(self) -> &'static str {
-        match self {
-            Self::Ask => "ask before commands and edits",
-            Self::AutoEdit => "edits run; commands may ask",
-            Self::Plan => "read-only; plan for approval first",
-            Self::FullAuto => "no approvals; runs without asking",
-        }
+/// Native modes advertised by harnesses that don't send a dynamic mode list
+/// up front. ACP agents (`opencode`, `antigravity`, `acp`) advertise their
+/// own modes in `session/new` (`availableModes`) and are mirrored verbatim.
+pub fn native_modes_for(kind: HarnessId) -> &'static [&'static str] {
+    match kind {
+        HarnessId::Claude => &[
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "dontAsk",
+            "bypassPermissions",
+        ],
+        HarnessId::Codex => &["on-request", "untrusted", "never", "read-only"],
+        HarnessId::OpenCode | HarnessId::Antigravity | HarnessId::Acp => &[],
     }
 }
 
@@ -205,8 +182,10 @@ pub struct SessionConfig {
     pub kind: HarnessId,
     pub cwd: PathBuf,
     pub model: Option<String>,
-    pub effort: Effort,
-    pub mode: Mode,
+    /// Effort override; `None` leaves the harness's own default untouched.
+    pub effort: Option<Effort>,
+    /// Native harness mode override; `None` leaves the harness's own default untouched.
+    pub mode: Option<String>,
     /// Resume this native session instead of starting a new one.
     pub resume: Option<SessionId>,
     /// Text prepended to the first prompt (e.g. a handoff packet).
@@ -221,8 +200,8 @@ impl Default for SessionConfig {
             kind: HarnessId::Claude,
             cwd: PathBuf::from("."),
             model: None,
-            effort: Effort::default(),
-            mode: Mode::default(),
+            effort: None,
+            mode: None,
             resume: None,
             seed_prompt: None,
             binary: None,
@@ -302,6 +281,14 @@ pub enum HarnessEvent {
     Rewound {
         turns: u32,
     },
+    /// Harness reported its active native mode (e.g. ACP `currentModeId`).
+    ModeChanged {
+        mode: String,
+    },
+    /// Harness reported its active native model (e.g. ACP `currentModelId`).
+    ModelChanged {
+        model: String,
+    },
 }
 
 /// The user's answer to an `ApprovalRequest`.
@@ -355,8 +342,8 @@ pub trait HarnessAdapter: Send {
     fn start_session(&mut self, cfg: SessionConfig) -> Result<SessionHandle, HarnessError>;
     fn send_prompt(&mut self, id: &SessionId, text: &str) -> Result<(), HarnessError>;
     fn set_model(&mut self, id: &SessionId, model: &str) -> Result<(), HarnessError>;
-    fn set_effort(&mut self, id: &SessionId, effort: Effort) -> Result<(), HarnessError>;
-    fn set_mode(&mut self, id: &SessionId, mode: Mode) -> Result<(), HarnessError>;
+    fn set_effort(&mut self, id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError>;
+    fn set_mode(&mut self, id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError>;
     fn respond_approval(
         &mut self,
         id: &SessionId,
@@ -394,6 +381,77 @@ pub trait HarnessAdapter: Send {
     fn stop(&mut self, id: &SessionId) -> Result<(), HarnessError> {
         self.interrupt(id)
     }
+}
+
+/// Maximum bytes kept in a single `ToolResult.output` (T3 `#12758`).
+pub const TOOL_OUTPUT_CAP: usize = 32 * 1024;
+
+/// Cap large tool/diff outputs at `TOOL_OUTPUT_CAP` bytes on a UTF-8 char
+/// boundary so lockfile/build dumps cannot stall the TUI.
+pub fn cap_tool_output(s: String) -> String {
+    if s.len() <= TOOL_OUTPUT_CAP {
+        return s;
+    }
+    let mut end = TOOL_OUTPUT_CAP;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = s.len() - end;
+    format!("{}\n… [truncated {dropped} bytes]", &s[..end])
+}
+
+/// Extract a clean rate-limit / 429 cooldown message when structured fields
+/// (`resetAt`/`reset_at`/`retry_after`) or error text carry one (T3 `#39691`).
+pub fn format_rate_limit_notice(v: &serde_json::Value, msg: &str) -> Option<String> {
+    let ty = v
+        .get("error_type")
+        .or_else(|| v.pointer("/error/type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let lower = msg.to_ascii_lowercase();
+    let is_rl = ty.eq_ignore_ascii_case("rate_limit")
+        || ty.eq_ignore_ascii_case("rate_limit_error")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests");
+    if !is_rl {
+        return None;
+    }
+    let reset = v
+        .get("resetAt")
+        .or_else(|| v.get("reset_at"))
+        .or_else(|| v.pointer("/error/resetAt"))
+        .or_else(|| v.pointer("/error/reset_at"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            v.get("retry_after")
+                .or_else(|| v.pointer("/error/retry_after"))
+                .and_then(serde_json::Value::as_u64)
+                .map(|secs| format!("{secs}s"))
+        })
+        .or_else(|| {
+            // Fallback: parse "try again in <token>" or "retry after <token>"
+            for marker in ["try again in ", "retry after ", "resets in "] {
+                if let Some(pos) = lower.find(marker) {
+                    let rest = &msg[pos + marker.len()..];
+                    let tok: String = rest
+                        .split(['.', ',', ';', '\n', ')'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if !tok.is_empty() && tok.len() <= 32 {
+                        return Some(tok);
+                    }
+                }
+            }
+            None
+        });
+    Some(match reset {
+        Some(r) => format!("rate limited (resets {r}): {msg}"),
+        None => format!("rate limited: {msg}"),
+    })
 }
 
 /// Build the adapter for `kind`. `binary` overrides the program for the
@@ -448,20 +506,12 @@ mod tests {
     }
 
     #[test]
-    fn mode_parse_table() {
-        for (s, want) in [
-            ("ask", Mode::Ask),
-            ("auto-edit", Mode::AutoEdit),
-            ("plan", Mode::Plan),
-            ("full-auto", Mode::FullAuto),
-            ("auto_edit", Mode::AutoEdit),
-            ("FULL-AUTO", Mode::FullAuto),
-        ] {
-            assert_eq!(Mode::parse(s), Some(want), "{s}");
-        }
-        assert_eq!(Mode::parse("yolo"), None);
-        assert_eq!(Mode::FullAuto.as_str(), "full-auto");
-        assert!(!Mode::Plan.permission_hint().is_empty());
+    fn native_modes_per_harness() {
+        assert!(native_modes_for(HarnessId::Claude).contains(&"plan"));
+        assert!(!native_modes_for(HarnessId::Claude).contains(&"ask"));
+        assert!(native_modes_for(HarnessId::Codex).contains(&"on-request"));
+        assert!(native_modes_for(HarnessId::OpenCode).is_empty());
+        assert!(native_modes_for(HarnessId::Antigravity).is_empty());
     }
 
     #[test]
@@ -551,10 +601,10 @@ mod tests {
         fn set_model(&mut self, _id: &SessionId, _model: &str) -> Result<(), HarnessError> {
             Ok(())
         }
-        fn set_effort(&mut self, _id: &SessionId, _effort: Effort) -> Result<(), HarnessError> {
+        fn set_effort(&mut self, _id: &SessionId, _effort: Option<Effort>) -> Result<(), HarnessError> {
             Ok(())
         }
-        fn set_mode(&mut self, _id: &SessionId, _mode: Mode) -> Result<(), HarnessError> {
+        fn set_mode(&mut self, _id: &SessionId, _mode: Option<&str>) -> Result<(), HarnessError> {
             Ok(())
         }
         fn respond_approval(
@@ -614,8 +664,8 @@ mod tests {
     fn session_config_default() {
         let c = SessionConfig::default();
         assert_eq!(c.kind, HarnessId::Claude);
-        assert_eq!(c.effort, Effort::Medium);
-        assert_eq!(c.mode, Mode::Ask);
+        assert_eq!(c.effort, None);
+        assert_eq!(c.mode, None);
         assert!(c.resume.is_none() && c.model.is_none());
     }
 }

@@ -21,8 +21,8 @@ pub struct DetectedHarness {
 
 fn config_dir_for(home: &Path, id: HarnessId) -> PathBuf {
     match id {
-        HarnessId::Claude => home.join(".claude"),
-        HarnessId::Codex => home.join(".codex"),
+        HarnessId::Claude => crate::store::claude_home(home),
+        HarnessId::Codex => crate::store::codex_home(home),
         HarnessId::OpenCode => home.join(".config").join("opencode"),
         HarnessId::Antigravity => home.join(".gemini").join("antigravity-cli"),
         HarnessId::Acp => home.join(".config").join("acp"),

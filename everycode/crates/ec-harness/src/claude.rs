@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use crate::process::Process;
 use crate::{
-    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
+    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId,
     ModelInfo, QuestionInfo, SessionConfig, SessionHandle, SessionId, UsageSnapshot,
 };
 
@@ -90,20 +90,12 @@ impl ClaudeAdapter {
         }
     }
 
-    fn permission_mode(mode: Mode) -> &'static str {
-        match mode {
-            Mode::Ask => "manual",
-            Mode::AutoEdit => "acceptEdits",
-            Mode::Plan => "plan",
-            Mode::FullAuto => "bypassPermissions",
-        }
-    }
-
     /// The argv for a bidirectional spawn. No `-p`, no prompt argument.
+    /// Never overrides `--effort` or `--permission-mode` when `None`.
     pub fn argv_for(
         model: Option<&str>,
-        effort: &str,
-        permission_mode: &str,
+        effort: Option<&str>,
+        permission_mode: Option<&str>,
         resume: Option<&str>,
     ) -> Vec<String> {
         let mut argv: Vec<String> = vec![
@@ -113,11 +105,15 @@ impl ClaudeAdapter {
             "stream-json".into(),
             "--verbose".into(),
             "--include-partial-messages".into(),
-            "--effort".into(),
-            effort.into(),
-            "--permission-mode".into(),
-            permission_mode.into(),
         ];
+        if let Some(e) = effort.filter(|s| !s.is_empty()) {
+            argv.push("--effort".into());
+            argv.push(e.to_owned());
+        }
+        if let Some(pm) = permission_mode.filter(|s| !s.is_empty() && *s != "default") {
+            argv.push("--permission-mode".into());
+            argv.push(pm.to_owned());
+        }
         if let Some(m) = model {
             argv.push("--model".into());
             argv.push(m.to_owned());
@@ -143,8 +139,8 @@ impl ClaudeAdapter {
             .or_else(|| self.native_id.clone());
         Self::argv_for(
             cfg.model.as_deref(),
-            cfg.effort.as_str(),
-            Self::permission_mode(cfg.mode),
+            cfg.effort.map(Effort::as_str),
+            cfg.mode.as_deref(),
             resume.as_deref(),
         )
     }
@@ -557,7 +553,7 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
                     if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                         out.push(HarnessEvent::ToolResult {
                             id: str_field(b, "tool_use_id"),
-                            output: value_to_string(b.get("content")),
+                            output: crate::cap_tool_output(value_to_string(b.get("content"))),
                         });
                     }
                 }
@@ -569,13 +565,14 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
             }
             if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                 let msg = str_field(&v, "result");
-                out.push(HarnessEvent::Error {
-                    message: if msg.is_empty() {
-                        "claude reported an error".into()
-                    } else {
-                        msg
-                    },
-                });
+                let message = if let Some(rl) = crate::format_rate_limit_notice(&v, &msg) {
+                    rl
+                } else if msg.is_empty() {
+                    "claude reported an error".into()
+                } else {
+                    msg
+                };
+                out.push(HarnessEvent::Error { message });
             } else {
                 out.push(HarnessEvent::Done {
                     stop: "end_turn".into(),
@@ -674,7 +671,7 @@ impl HarnessAdapter for ClaudeAdapter {
         Ok(())
     }
 
-    fn set_effort(&mut self, _id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
+    fn set_effort(&mut self, _id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError> {
         let Some(cfg) = self.cfg.as_mut() else {
             return Err(HarnessError::NotStarted);
         };
@@ -701,19 +698,16 @@ impl HarnessAdapter for ClaudeAdapter {
         Ok(())
     }
 
-    fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+    fn set_mode(&mut self, _id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError> {
         let Some(cfg) = self.cfg.as_mut() else {
             return Err(HarnessError::NotStarted);
         };
-        cfg.mode = mode;
+        let clean = mode.map(str::trim).filter(|s| !s.is_empty());
+        cfg.mode = clean.map(str::to_owned);
         if self.proc.is_some() {
             let rid = self.next_control_id();
-            let req = set_mode_request(Self::permission_mode(mode));
+            let req = set_mode_request(clean.unwrap_or("default"));
             self.write_value(&control_request_message(&rid, req))?;
-        } else {
-            self.notices.push(HarnessEvent::Notice {
-                message: format!("mode {} applies on next spawn", mode.as_str()),
-            });
         }
         Ok(())
     }
@@ -867,8 +861,8 @@ mod tests {
             kind: HarnessId::Claude,
             cwd: ".".into(),
             model: Some("sonnet".into()),
-            effort: Effort::High,
-            mode: Mode::Plan,
+            effort: Some(Effort::High),
+            mode: Some("plan".into()),
             resume: Some(SessionId("sess-9".into())),
             seed_prompt: Some("SEED".into()),
             binary: None,

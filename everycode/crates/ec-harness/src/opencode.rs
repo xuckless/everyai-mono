@@ -5,7 +5,7 @@
 
 use crate::acp::AcpAdapter;
 use crate::{
-    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
+    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId,
     SessionConfig, SessionHandle, SessionId,
 };
 
@@ -51,11 +51,11 @@ impl HarnessAdapter for OpenCodeAdapter {
         self.inner.set_model(id, model)
     }
 
-    fn set_effort(&mut self, id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
+    fn set_effort(&mut self, id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError> {
         self.inner.set_effort(id, effort)
     }
 
-    fn set_mode(&mut self, id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+    fn set_mode(&mut self, id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError> {
         self.inner.set_mode(id, mode)
     }
 
