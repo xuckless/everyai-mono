@@ -31,6 +31,11 @@ toml = "0.9"
 ratatui = "0.29"
 crossterm = "0.29"
 unicode-width = "=0.2.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+png = { version = "0.18", default-features = false }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+image-webp = "0.2"
 
 [profile.release]
 opt-level = 3

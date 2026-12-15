@@ -237,7 +237,7 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, view: &HomeView) {
 mod tests {
     use super::*;
     use ec_context::HarnessId;
-    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use ratatui::{Terminal, backend::TestBackend};
 
     fn summary(title: &str, ts: Option<&str>) -> SessionSummary {
         SessionSummary {
@@ -360,7 +360,8 @@ mod tests {
         assert!(text.contains("Recent"), "{text}");
         assert!(text.contains("links synced"), "{text}");
         // Selected row carries the bg_sel background.
-        let sel_bg = Color::Rgb(55, 48, 90);
+        let t = Theme::new(true);
+        let sel_bg = t.c(t.bg_sel);
         assert!(
             cells.iter().any(|c| c.bg == sel_bg && c.symbol() == "A"),
             "selected row bg missing"

@@ -63,6 +63,47 @@ fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffScope {
+    #[default]
+    FullRepo,
+    Session,
+}
+
+impl DiffScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullRepo => "repo",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::FullRepo => Self::Session,
+            Self::Session => Self::FullRepo,
+        }
+    }
+}
+
+/// Snapshot current `HEAD` commit sha for session-scoped diffs.
+pub fn snapshot_head(cwd: &Path) -> Option<String> {
+    run_git(cwd, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Tracked changes: `git diff <base>` (or `HEAD`), falling back to plain
+/// `git diff`; "" when neither runs. (Untracked inclusion lives in [`DiffCache`].)
+pub fn git_diff_against(cwd: &Path, base: Option<&str>) -> String {
+    if let Some(rev) = base
+        && let Some(text) = run_git(cwd, &["diff", rev])
+    {
+        return text;
+    }
+    git_diff(cwd)
+}
+
 /// Tracked changes: `git diff HEAD`, falling back to plain `git diff`;
 /// "" when neither runs. (Untracked inclusion lives in [`DiffCache`].)
 pub fn git_diff(cwd: &Path) -> String {
@@ -79,11 +120,14 @@ pub fn git_diff(cwd: &Path) -> String {
 /// `git status --porcelain --untracked-files=normal`.
 /// `"(no git repository)"` when git/the probe fails, `"(no diff)"` when
 /// a repo has no changes at all.
-fn compute_diff(cwd: &Path) -> String {
+fn compute_diff(cwd: &Path, scope: DiffScope, base_rev: Option<&str>) -> String {
     if run_git(cwd, &["rev-parse", "--git-dir"]).is_none() {
         return "(no git repository)".to_string();
     }
-    let mut text = git_diff(cwd);
+    let mut text = match scope {
+        DiffScope::FullRepo => git_diff(cwd),
+        DiffScope::Session => git_diff_against(cwd, base_rev),
+    };
     if let Some(status) = run_git(cwd, &["status", "--porcelain", "--untracked-files=normal"]) {
         let mut count = 0;
         for line in status.lines() {
@@ -121,10 +165,12 @@ fn compute_diff(cwd: &Path) -> String {
     }
 }
 
-/// Cached diff text per cwd, recomputed when the cwd changes or the
+/// Cached diff text per cwd, recomputed when the cwd/scope changes or the
 /// entry is older than 2 seconds.
 pub struct DiffCache {
     cwd: PathBuf,
+    scope: DiffScope,
+    base_rev: Option<String>,
     at: Instant,
     text: String,
 }
@@ -133,6 +179,8 @@ impl DiffCache {
     pub fn new() -> Self {
         Self {
             cwd: PathBuf::new(),
+            scope: DiffScope::FullRepo,
+            base_rev: None,
             // Backdated so the first call always computes.
             at: Instant::now()
                 .checked_sub(Duration::from_secs(3600))
@@ -141,9 +189,22 @@ impl DiffCache {
         }
     }
 
+    pub fn scope(&self) -> DiffScope {
+        self.scope
+    }
+
+    pub fn toggle_scope(&mut self) -> DiffScope {
+        self.scope = self.scope.toggle();
+        self.text.clear();
+        self.scope
+    }
+
     pub fn text(&mut self, cwd: &Path) -> &str {
+        if self.cwd != cwd {
+            self.base_rev = snapshot_head(cwd);
+        }
         if self.text.is_empty() || self.cwd != cwd || self.at.elapsed() > REFRESH {
-            self.text = compute_diff(cwd);
+            self.text = compute_diff(cwd, self.scope, self.base_rev.as_deref());
             self.cwd = cwd.to_path_buf();
             self.at = Instant::now();
         }
@@ -214,7 +275,7 @@ pub fn render_rows(
 }
 
 pub fn render(frame: &mut Frame, area: Rect, cwd: &Path, theme: &Theme) {
-    let text = compute_diff(cwd);
+    let text = compute_diff(cwd, DiffScope::FullRepo, None);
     if text == "(no diff)" || text == "(no git repository)" {
         frame.render_widget(Paragraph::new(Span::styled(text, theme.dim())), area);
         return;

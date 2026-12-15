@@ -36,17 +36,46 @@ pub fn convert_paste_with_home(text: &str, cwd: &Path, home: &Path) -> String {
         .join(" ")
 }
 
+/// Pastes larger than either threshold are saved to `.everycode/scratch/`
+/// and inserted as an `@path` mention so the composer stays snappy.
+pub const LARGE_PASTE_BYTES: usize = 8 * 1024;
+pub const LARGE_PASTE_LINES: usize = 150;
+
 /// Line-preserving [`convert_paste_with_home`]: split on `\n`, convert each
 /// line (whitespace within a line still normalizes to single spaces), join
-/// with `\n`. Blank lines and a trailing newline survive — the multiline
-/// composer wants the pasted line structure, so callers inserting a paste
-/// into it should use this instead of [`convert_paste`]. `\r\n` line endings
-/// normalize to `\n` (the `\r` is trailing whitespace on its line).
+/// with `\n`. Oversized pastes (>8 KiB or >150 lines) are written into
+/// `.everycode/scratch/paste-<ms>.txt` and returned as an `@path` mention.
 pub fn convert_paste_lines(text: &str, cwd: &Path, home: &Path) -> String {
+    if (text.len() > LARGE_PASTE_BYTES || text.lines().count() > LARGE_PASTE_LINES)
+        && let Some(mention) = save_large_paste(text, cwd, home)
+    {
+        return mention;
+    }
     text.split('\n')
         .map(|line| convert_paste_with_home(line, cwd, home))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn save_large_paste(text: &str, cwd: &Path, home: &Path) -> Option<String> {
+    let store = ec_context::Store::resolve(home, cwd);
+    let scratch = store
+        .repo
+        .as_ref()
+        .map(|r| r.join("scratch"))
+        .unwrap_or_else(|| store.global.join("scratch"));
+    std::fs::create_dir_all(&scratch).ok()?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = scratch.join(format!("paste-{ms}.txt"));
+    std::fs::write(&path, text).ok()?;
+    let display = path
+        .strip_prefix(cwd)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| path.display().to_string());
+    Some(format!("@{display}"))
 }
 
 /// Split on whitespace into one token per word, except that a token opening
@@ -411,7 +440,6 @@ mod tests {
         use crate::TuiConfig;
         use crate::app::App;
         use ec_context::HarnessId;
-        use ec_harness::{Effort, Mode};
 
         let f = Fixture::new();
         let hello = f.abs("hello.txt");
@@ -421,8 +449,8 @@ mod tests {
                 harness: HarnessId::Acp,
                 binary: None,
                 model: None,
-                effort: Effort::Medium,
-                mode: Mode::Ask,
+                effort: None,
+                mode: None,
                 seed_prompt: None,
             },
             0,

@@ -13,9 +13,11 @@ pub mod context_menu;
 pub mod diff_view;
 pub mod editor_exec;
 pub mod home;
+pub mod markdown;
 pub mod menubar;
 pub mod paste;
 pub mod picker;
+pub mod picture;
 pub mod session_view;
 pub mod splits;
 pub mod tabs;
@@ -25,7 +27,7 @@ pub use app::{App, EditorRequest};
 pub use clip::set as clip_set;
 
 use ec_context::HarnessId;
-use ec_harness::{Effort, Mode};
+use ec_harness::Effort;
 use ratatui::crossterm::{
     event::{self, Event, KeyEventKind},
     execute,
@@ -42,8 +44,8 @@ pub struct TuiConfig {
     pub harness: HarnessId,
     pub binary: Option<String>,
     pub model: Option<String>,
-    pub effort: Effort,
-    pub mode: Mode,
+    pub effort: Option<Effort>,
+    pub mode: Option<String>,
     pub seed_prompt: Option<String>,
 }
 
@@ -151,8 +153,8 @@ mod tests {
             harness: HarnessId::Claude,
             binary: None,
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
         };
         let mut app = App::new(cfg, 3);

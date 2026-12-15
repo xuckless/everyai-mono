@@ -652,7 +652,6 @@ mod tests {
     use ratatui::{
         Terminal,
         backend::{Backend as _, TestBackend},
-        style::Color,
     };
 
     fn comp(text: &str) -> Composer {
@@ -1205,7 +1204,8 @@ mod tests {
         let mut c = comp("hello");
         c.select_all();
         let (cells, _pos) = drawn(&c, 20, 5);
-        let sel_bg = Color::Rgb(55, 48, 90);
+        let t = Theme::new(true);
+        let sel_bg = t.c(t.bg_sel);
         assert!(
             cells
                 .iter()

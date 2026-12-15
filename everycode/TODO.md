@@ -315,3 +315,31 @@ controls in `ec-tui` (5.6–5.7), then live-verify against real binaries (5.8).*
 - [x] **5.8 Live end-to-end verification against real binaries:**
   - Run one real prompt + `/model` + `/effort` + `/mode` + `/usage` + `/compact` + approval + `/handoff` cycle against installed `claude`, `codex`, `opencode`, and `agy` binaries, plus SSH verification (Phase 4.3).
   - Done 2026-12-15: one-shot turns verified on all four binaries (bidirectional Claude incl. catalog + modelUsage; Codex model/list catalog; OpenCode config-options/commands catalog; Antigravity commands), typed `/harness`+`/model` flows and `/usage` modal driven in tmux, SSH verified (see 4.3). Approval round-trips are covered by fake-binary integration tests; a live trigger could not be produced on the real binaries (Claude weekly quota exhausted during testing, Codex sandbox permits the test commands without escalation, OpenCode plan mode self-denies without a permission round-trip). ACP agents sent no usage_update in live runs, so usage stays zero there.
+
+---
+
+## 8. T3 Code Micro-Optimizations & Edge-Case Port List
+
+High-leverage, low-LOC (~20–60 lines each) hardening details distilled from
+`pingdotgg/t3code` (MIT) issues and adapter utilities:
+
+- [x] **8.1 Env-aware provider home normalization (`ec-context/src/{store,detect,recall}.rs`):**
+  Respect `CLAUDE_CONFIG_DIR` (instead of hardcoding `~/.claude`) and `CODEX_HOME` (instead of `~/.codex`) for detection, symlink projection, and transcript recall — supports split personal/work accounts and shadow homes.
+- [x] **8.2 Transient retry warnings vs. fatal errors (`ec-harness/src/{codex,claude}.rs`):**
+  Map Codex error notifications with `willRetry: true` to `HarnessEvent::Notice` (warning) instead of `HarnessEvent::Error` so transient retries don't clear `busy` or abort the turn.
+- [x] **8.3 429 / rate-limit cooldown fallback parsing (`ec-harness/src/{claude,codex}.rs`):**
+  When a 429 / `rate_limit` frame arrives with `resetAt: null`, extract any cooldown/retry-after timestamp from the error text and surface a clean countdown notice.
+- [x] **8.4 Cap huge `fileChange` & tool outputs (`ec-harness/src/{codex,claude,acp}.rs`):**
+  Cap per-tool `ToolResult.output` (e.g., 32 KiB + `… [truncated N bytes]`) so lockfile/build diffs never cause memory spikes or Ratatui frame drops (T3 `#12758`).
+- [x] **8.5 Bounded `stderr` capture on spawn/exit failure (`ec-harness/src/process.rs`):**
+  Capture and truncate the tail of child `stderr` (`truncate(stderr, 2000)`) so failed launches/auth errors show the real reason cleanly instead of silent exits or terminal floods.
+- [x] **8.6 Codex reasoning summary/text dedupe (`ec-harness/src/codex.rs`):**
+  Deduplicate when Codex streams both `reasoning_summary_text` and `reasoning_text` for the same item, matching Claude's streamed-block dedupe.
+- [x] **8.7 Context-fill warning in status bar (`ec-tui/src/session_view.rs`):**
+  When `context_used / context_window >= 80%`, highlight `ctx 84% · /compact` in yellow so users compact before hitting a context wall or cache cliff.
+- [x] **8.8 Large paste → scratchpad file (`ec-tui/src/paste.rs`):**
+  When a clipboard paste exceeds ~150 lines / 8 KiB, save it to `.everycode/scratch/paste-<ts>.txt` and insert `@.everycode/scratch/paste-<ts>.txt` instead of bogging down the composer.
+- [x] **8.9 Session-scoped vs. full-repo diff toggle (`ec-tui/src/diff_view.rs`):**
+  Snapshot `HEAD` / touched files when a tab opens so the diff split pane can toggle between "this session's changes" and "all repo changes".
+- [x] **8.10 Native session title sanitization (`ec-context/src/recall.rs`):**
+  Ported T3 Code's `sanitizeThreadTitle` (`textGenerationUtils.ts`) + preamble filter (`# AGENTS.md instructions`, `<command-name>`, `<environment_context>`, `<system-reminder>`, `<USER_REQUEST>`) + Claude `custom-title`/`summary` priority.

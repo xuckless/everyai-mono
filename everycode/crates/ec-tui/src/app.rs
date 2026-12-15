@@ -16,7 +16,7 @@ use crate::splits::{Axis, Drag, PaneId, Panes};
 use crate::tabs::{Tab, TabKind, Tabs};
 use crate::theme::Theme;
 use ec_context::{HarnessId, SessionSummary, Store};
-use ec_harness::{Approval, Effort, Mode, QuestionInfo, SessionConfig, SessionId, adapter_for};
+use ec_harness::{Approval, Effort, QuestionInfo, SessionConfig, SessionId, adapter_for};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -617,13 +617,17 @@ impl App {
     }
 
     fn chips(&self) -> String {
-        format!(
-            "{} · {} · {} · {}",
-            self.cfg.harness.as_str(),
-            self.cfg.model.as_deref().unwrap_or("default"),
-            self.cfg.effort.as_str(),
-            self.cfg.mode.as_str()
-        )
+        let mut parts = vec![self.cfg.harness.as_str().to_string()];
+        if let Some(m) = self.cfg.model.as_deref() {
+            parts.push(m.to_string());
+        }
+        if let Some(e) = self.cfg.effort {
+            parts.push(e.as_str().to_string());
+        }
+        if let Some(md) = self.cfg.mode.as_deref() {
+            parts.push(md.to_string());
+        }
+        parts.join(" · ")
     }
 
     fn harness_notice(&self, h: HarnessId) -> String {
@@ -643,11 +647,31 @@ impl App {
             cwd: self.cfg.cwd.clone(),
             model: self.cfg.model.clone(),
             effort: self.cfg.effort,
-            mode: self.cfg.mode,
+            mode: self.cfg.mode.clone(),
             resume: None,
             seed_prompt: self.cfg.seed_prompt.clone(),
             binary: self.cfg.binary.clone(),
         }
+    }
+
+    fn save_prefs(&self) {
+        let store = Store::resolve(&home_dir(), &self.cfg.cwd);
+        let mut prefs = ec_context::Prefs::load(&store.global);
+        prefs.set_harness(self.cfg.harness);
+        prefs.set_mode_for(self.cfg.harness, self.cfg.mode.as_deref());
+        prefs.set_model_for(self.cfg.harness, self.cfg.model.as_deref());
+        prefs.set_effort_for(self.cfg.harness, self.cfg.effort.map(Effort::as_str));
+        let _ = prefs.save(&store.global);
+    }
+
+    fn select_harness(&mut self, h: HarnessId) {
+        self.cfg.harness = h;
+        let store = Store::resolve(&home_dir(), &self.cfg.cwd);
+        let prefs = ec_context::Prefs::load(&store.global);
+        self.cfg.mode = prefs.mode_for(h).map(str::to_owned);
+        self.cfg.model = prefs.model_for(h).map(str::to_owned);
+        self.cfg.effort = prefs.effort_for(h).and_then(Effort::parse);
+        self.save_prefs();
     }
 
     fn focused_content(&self) -> PaneContent {
@@ -752,31 +776,38 @@ impl App {
     }
 
     fn open_effort_picker(&mut self) {
-        let items = ["low", "medium", "high", "max"]
-            .iter()
-            .map(|e| PickerItem::new(*e, *e))
-            .collect();
+        let mut items = vec![PickerItem::new("default (harness default)", "")];
+        items.extend(
+            ["low", "medium", "high", "max"]
+                .iter()
+                .map(|e| PickerItem::new(*e, *e)),
+        );
         self.open_picker(Picker::new("effort", items), PickerKind::Effort);
     }
 
     fn open_mode_picker(&mut self) {
+        let active_harness = self
+            .tabs
+            .active_tab()
+            .live()
+            .map(|live| live.cfg.kind)
+            .unwrap_or(self.cfg.harness);
         let catalog: Vec<String> = self
             .tabs
             .active_tab()
             .live()
             .map(|live| live.catalog_modes().to_vec())
             .unwrap_or_default();
-        let items: Vec<PickerItem> = if !catalog.is_empty() {
-            catalog
-                .iter()
-                .map(|m| PickerItem::new(m.clone(), m.clone()))
-                .collect()
+        let mut items = vec![PickerItem::new("default (harness default)", "")];
+        if !catalog.is_empty() {
+            items.extend(catalog.into_iter().map(|m| PickerItem::new(m.clone(), m)));
         } else {
-            ["ask", "auto-edit", "plan", "full-auto"]
-                .iter()
-                .map(|m| PickerItem::new(*m, *m))
-                .collect()
-        };
+            items.extend(
+                ec_harness::native_modes_for(active_harness)
+                    .iter()
+                    .map(|m| PickerItem::new(*m, *m)),
+            );
+        }
         self.open_picker(Picker::new("mode", items), PickerKind::Mode);
     }
 
@@ -954,9 +985,26 @@ impl App {
     fn usage_lines(&self) -> Option<Vec<String>> {
         let live = self.tabs.active_tab().live()?;
         let mut lines = vec![
-            format!("model: {}", live.cfg.model.as_deref().unwrap_or("default")),
-            format!("effort: {}", live.cfg.effort.as_str()),
-            format!("mode: {}", live.cfg.mode.as_str()),
+            format!(
+                "model: {}",
+                live.cfg
+                    .model
+                    .as_deref()
+                    .or(live.reported_model.as_deref())
+                    .unwrap_or("default")
+            ),
+            format!(
+                "effort: {}",
+                live.cfg.effort.map(Effort::as_str).unwrap_or("default")
+            ),
+            format!(
+                "mode: {}",
+                live.cfg
+                    .mode
+                    .as_deref()
+                    .or(live.reported_mode.as_deref())
+                    .unwrap_or("default")
+            ),
             format!("prompt tokens: {}", live.usage.prompt_tokens),
             format!("completion tokens: {}", live.usage.completion_tokens),
             format!("cached read: {}", live.usage.cached_tokens),
@@ -1436,10 +1484,15 @@ impl App {
     fn set_model_value(&mut self, value: &str) {
         if value.is_empty() {
             self.cfg.model = None;
+            if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                let _ = live.clear_model();
+            }
+            self.save_prefs();
             self.notice("model: harness default");
             return;
         }
         self.cfg.model = Some(value.to_string());
+        self.save_prefs();
         if let Some(live) = self.tabs.active_tab_mut().live_mut()
             && let Err(e) = live.set_model(value)
         {
@@ -1449,12 +1502,48 @@ impl App {
         self.notice(format!("model: {value}"));
     }
 
+    fn set_effort_value(&mut self, effort: Option<Effort>) {
+        self.cfg.effort = effort;
+        self.save_prefs();
+        if let Some(live) = self.tabs.active_tab_mut().live_mut()
+            && let Err(err) = live.set_effort(effort)
+        {
+            self.notice(err);
+            return;
+        }
+        match effort {
+            Some(e) => self.notice(format!("effort: {}", e.as_str())),
+            None => self.notice("effort: harness default"),
+        }
+    }
+
+    fn set_mode_value(&mut self, value: &str) {
+        let clean = value.trim();
+        let next = if clean.is_empty() || clean.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(clean.to_owned())
+        };
+        self.cfg.mode = next.clone();
+        self.save_prefs();
+        if let Some(live) = self.tabs.active_tab_mut().live_mut()
+            && let Err(err) = live.set_mode(next.as_deref())
+        {
+            self.notice(err);
+            return;
+        }
+        match next {
+            Some(m) => self.notice(format!("mode: {m}")),
+            None => self.notice("mode: harness default"),
+        }
+    }
+
     pub fn handle_slash(&mut self, text: &str) -> Option<EditorRequest> {
         match parse_slash(text)? {
             Slash::Harness(None) => self.open_harness_picker(PickerKind::Harness),
             Slash::Harness(Some(arg)) => match HarnessId::parse(&arg) {
                 Some(h) => {
-                    self.cfg.harness = h;
+                    self.select_harness(h);
                     let msg = self.harness_notice(h);
                     self.notice(msg);
                 }
@@ -1465,57 +1554,20 @@ impl App {
             Slash::Model(None) => self.open_model_picker(),
             Slash::Model(Some(m)) => self.set_model_value(&m),
             Slash::Effort(None) => self.open_effort_picker(),
-            Slash::Effort(Some(arg)) => match Effort::parse(&arg) {
-                Some(e) => {
-                    self.cfg.effort = e;
-                    if let Some(live) = self.tabs.active_tab_mut().live_mut()
-                        && let Err(err) = live.set_effort(e)
-                    {
-                        self.notice(err);
-                        return None;
-                    }
-                    self.notice(format!("effort: {}", e.as_str()));
-                }
-                None => self.notice(format!("unknown effort: {arg} (low|medium|high|max)")),
-            },
-            Slash::Mode(None) => self.open_mode_picker(),
-            Slash::Mode(Some(arg)) => match Mode::parse(&arg) {
-                Some(m) => {
-                    self.cfg.mode = m;
-                    if let Some(live) = self.tabs.active_tab_mut().live_mut()
-                        && let Err(err) = live.set_mode(m)
-                    {
-                        self.notice(err);
-                        return None;
-                    }
-                    self.notice(format!("mode: {}", m.as_str()));
-                }
-                None => {
-                    // A harness-advertised mode name that doesn't map to
-                    // the normalized enum goes through set_mode_name.
-                    let advertised = self
-                        .tabs
-                        .active_tab()
-                        .live()
-                        .is_some_and(|s| s.catalog_modes().iter().any(|m| m == &arg));
-                    if advertised {
-                        let res = self
-                            .tabs
-                            .active_tab_mut()
-                            .live_mut()
-                            .map(|live| live.set_mode_name(&arg));
-                        match res {
-                            Some(Ok(())) => self.notice(format!("mode: {arg}")),
-                            Some(Err(e)) => self.notice(e),
-                            None => {}
+            Slash::Effort(Some(arg)) => {
+                if arg.eq_ignore_ascii_case("default") {
+                    self.set_effort_value(None);
+                } else {
+                    match Effort::parse(&arg) {
+                        Some(e) => self.set_effort_value(Some(e)),
+                        None => {
+                            self.notice(format!("unknown effort: {arg} (default|low|medium|high|max)"))
                         }
-                    } else {
-                        self.notice(format!(
-                            "unknown mode: {arg} (ask|auto-edit|plan|full-auto)"
-                        ));
                     }
                 }
-            },
+            }
+            Slash::Mode(None) => self.open_mode_picker(),
+            Slash::Mode(Some(arg)) => self.set_mode_value(&arg),
             Slash::Usage => {
                 let _ = self.dispatch("ShowUsage");
             }
@@ -1651,7 +1703,14 @@ impl App {
         cfg.resume = Some(SessionId(s.session_id.clone()));
         cfg.seed_prompt = None;
         let adapter = adapter_for(s.harness, cfg.binary.as_deref());
-        let live = LiveSession::new(adapter, cfg, None);
+        let mut live = LiveSession::new(adapter, cfg, None);
+        for turn in ec_context::read_session_turns(s) {
+            if turn.is_user {
+                live.items.push(Item::User(turn.text));
+            } else {
+                live.items.push(Item::Agent(turn.text));
+            }
+        }
         let title = cap_chars(
             if s.title.is_empty() {
                 &s.session_id
@@ -1665,7 +1724,6 @@ impl App {
             pinned: false,
             kind: TabKind::Live(Box::new(live)),
         });
-        self.notice("resumed session (starts on first prompt)");
     }
 
     /// Open the question card for the active live session's pending
@@ -1742,7 +1800,7 @@ impl App {
             PickerKind::Command => self.handle_slash(&item.value),
             PickerKind::Harness => match HarnessId::parse(&item.value) {
                 Some(h) => {
-                    self.cfg.harness = h;
+                    self.select_harness(h);
                     let msg = self.harness_notice(h);
                     self.notice(msg);
                     None
@@ -1756,32 +1814,16 @@ impl App {
                 self.set_model_value(&item.value);
                 None
             }
-            PickerKind::Effort => match Effort::parse(&item.value) {
-                Some(e) => {
-                    self.cfg.effort = e;
-                    self.notice(format!("effort: {}", e.as_str()));
-                    None
+            PickerKind::Effort => {
+                if item.value.is_empty() {
+                    self.set_effort_value(None);
+                } else if let Some(e) = Effort::parse(&item.value) {
+                    self.set_effort_value(Some(e));
                 }
-                None => None,
-            },
+                None
+            }
             PickerKind::Mode => {
-                if let Some(m) = Mode::parse(&item.value) {
-                    self.cfg.mode = m;
-                }
-                // Live sessions take the (possibly harness-native) name.
-                let res = match self.tabs.active_tab_mut().live_mut() {
-                    Some(live) => Some(live.set_mode_name(&item.value)),
-                    None => None,
-                };
-                match res {
-                    Some(Ok(())) => self.notice(format!("mode: {}", item.value)),
-                    Some(Err(e)) => self.notice(e),
-                    None => {
-                        if Mode::parse(&item.value).is_some() {
-                            self.notice(format!("mode: {}", item.value));
-                        }
-                    }
-                }
+                self.set_mode_value(&item.value);
                 None
             }
             PickerKind::SkillInsert => {
@@ -2636,6 +2678,10 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        frame.render_widget(
+            Block::new().style(Style::new().bg(self.theme.c(self.theme.bg))),
+            area,
+        );
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -3276,8 +3322,8 @@ mod tests {
             harness: HarnessId::Acp,
             binary: None,
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
         }
     }
@@ -3573,8 +3619,8 @@ mod tests {
             harness: HarnessId::Acp,
             binary: None,
             model: None,
-            effort: Effort::Medium,
-            mode: Mode::Ask,
+            effort: None,
+            mode: None,
             seed_prompt: None,
         };
         let mut app = App::new(cfg, 0);
@@ -4199,21 +4245,18 @@ mod tests {
         app.open_mode_picker();
         match &app.overlay {
             Overlay::Picker(p, PickerKind::Mode) => {
-                assert_eq!(p.items.len(), 1);
-                assert_eq!(p.items[0].value, "weird-mode");
+                assert_eq!(p.items.len(), 2);
+                assert_eq!(p.items[0].value, "");
+                assert_eq!(p.items[1].value, "weird-mode");
             }
             _ => panic!("expected mode picker"),
         }
-        // Submitting an unmapped advertised mode errors via the notice.
+        // Selecting the advertised native mode mirrors it verbatim.
+        if let Overlay::Picker(p, _) = &mut app.overlay {
+            p.selected = 1;
+        }
         let _ = app.picker_submit();
-        assert!(
-            app.notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("unknown mode weird-mode"),
-            "notice: {:?}",
-            app.notice
-        );
+        assert_eq!(app.notice.as_deref(), Some("mode: weird-mode"));
         assert!(matches!(app.overlay, Overlay::None));
         app.open_command_picker();
         match &app.overlay {
@@ -4551,12 +4594,24 @@ mod tests {
             live.items.push(Item::Agent("foo\nbar baz".into()));
         }
         draw_app(&mut app, 60, 14);
-        // Transcript starts at body y=2, margin x=1 (width 60); the user
-        // row carries a 2-col › prefix, the agent "bar" row is 3 below
-        // the blank separator pattern (user, blank, foo, bar).
+        // Bottom-up chat anchors short transcripts above the composer; read
+        // the recorded user row y and drag down 3 rows to "bar".
+        let user_y = app
+            .tabs
+            .active_tab()
+            .live()
+            .unwrap()
+            .vis_lines
+            .borrow()[0]
+            .rect
+            .y;
         app.composer.set_text("composer text");
-        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 9, 2));
-        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 5));
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 9, user_y));
+        app.on_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            4,
+            user_y + 3,
+        ));
         assert_eq!(
             app.tabs
                 .active_tab()

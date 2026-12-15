@@ -3,8 +3,8 @@
 
 use crate::theme::Theme;
 use ec_harness::{
-    CommandInfo, ConfigOptionInfo, Effort, HarnessAdapter, HarnessError, HarnessEvent, Mode,
-    ModelInfo, QuestionInfo, RateWindow, SessionConfig, SessionHandle, UsageSnapshot,
+    CommandInfo, ConfigOptionInfo, Effort, HarnessAdapter, HarnessError, HarnessEvent, ModelInfo,
+    QuestionInfo, RateWindow, SessionConfig, SessionHandle, UsageSnapshot,
 };
 use ratatui::{
     Frame,
@@ -110,6 +110,10 @@ pub struct LiveSession {
     pub catalog_modes: Vec<String>,
     pub catalog_commands: Vec<CommandInfo>,
     pub catalog_config_options: Vec<ConfigOptionInfo>,
+    /// Native active mode reported by the harness (without us overriding it).
+    pub reported_mode: Option<String>,
+    /// Native active model reported by the harness.
+    pub reported_model: Option<String>,
     pub rate_limits: Vec<RateWindow>,
     pub context_window: Option<u64>,
     pub context_used: Option<u64>,
@@ -246,6 +250,8 @@ impl LiveSession {
             catalog_modes: Vec::new(),
             catalog_commands: Vec::new(),
             catalog_config_options: Vec::new(),
+            reported_mode: None,
+            reported_model: None,
             rate_limits: Vec::new(),
             context_window: None,
             context_used: None,
@@ -472,10 +478,9 @@ impl LiveSession {
                     resolved: None,
                 });
             }
-            HarnessEvent::Done { stop } => {
+            HarnessEvent::Done { .. } => {
                 self.busy = false;
                 self.expire_approvals();
-                self.items.push(Item::Notice(format!("done ({stop})")));
                 self.flush_queued();
             }
             HarnessEvent::Error { message } => {
@@ -520,6 +525,12 @@ impl LiveSession {
             HarnessEvent::Rewound { turns } => {
                 self.items
                     .push(Item::Notice(format!("rewound {turns} turn(s)")));
+            }
+            HarnessEvent::ModeChanged { mode } => {
+                self.reported_mode = Some(mode);
+            }
+            HarnessEvent::ModelChanged { model } => {
+                self.reported_model = Some(model);
             }
         }
     }
@@ -730,7 +741,7 @@ impl LiveSession {
         self.cfg.model = Some(model.to_string());
         Ok(())
     }
-    pub fn set_effort(&mut self, effort: Effort) -> Result<(), String> {
+    pub fn set_effort(&mut self, effort: Option<Effort>) -> Result<(), String> {
         if let Some(id) = self.session_id() {
             self.adapter
                 .set_effort(&id, effort)
@@ -739,30 +750,28 @@ impl LiveSession {
         self.cfg.effort = effort;
         Ok(())
     }
-    pub fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
+    pub fn set_mode(&mut self, mode: Option<&str>) -> Result<(), String> {
+        let clean = mode
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(id) = self.session_id() {
             self.adapter
-                .set_mode(&id, mode)
+                .set_mode(&id, clean.as_deref())
                 .map_err(|e| e.to_string())?;
         }
-        self.cfg.mode = mode;
+        self.cfg.mode = clean.clone();
+        if clean.is_some() {
+            self.reported_mode = clean;
+        }
         Ok(())
     }
-    /// Set the mode by an advertised (harness-native) name. Names that
-    /// `Mode::parse` understands map onto the normalized mode; anything
-    /// else is rejected with an error item. Limitation: an unadvertised
-    /// ACP mode name cannot be sent raw, because
-    /// `HarnessAdapter::set_mode` takes the `Mode` enum — that would
-    /// need an adapter-API change.
     pub fn set_mode_name(&mut self, name: &str) -> Result<(), String> {
-        match Mode::parse(name) {
-            Some(m) => self.set_mode(m),
-            None => {
-                let msg = format!("unknown mode {name} for this harness");
-                self.items.push(Item::Error(msg.clone()));
-                Err(msg)
-            }
-        }
+        self.set_mode(if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
+        })
     }
 
     /// Clear the transcript (items, scroll, queued prompt, selection).
@@ -864,22 +873,49 @@ impl LiveSession {
         self.adapter.interrupt(&id).map_err(|e| e.to_string())
     }
 
+    /// Point-in-time context fill percentage (`0..=100`), when known.
+    pub fn context_pct(&self) -> Option<u64> {
+        let win = self.context_window.filter(|&w| w > 0)?;
+        let used = self.context_used?;
+        Some(((used.saturating_mul(100)) / win).min(100))
+    }
+
     pub fn status_line(&self) -> String {
-        let cost = self
-            .usage
-            .cost_usd
-            .map(format_cost)
-            .unwrap_or_else(|| "—".into());
-        let base = format!(
-            "{} · {} · {} · {} · {} in / {} out tok · {}",
-            self.cfg.kind.as_str(),
-            self.cfg.model.as_deref().unwrap_or("default"),
-            self.cfg.effort.as_str(),
-            self.cfg.mode.as_str(),
-            self.usage.prompt_tokens,
-            self.usage.completion_tokens,
-            cost
-        );
+        let mut parts: Vec<String> = vec![self.cfg.kind.as_str().to_string()];
+        if let Some(m) = self
+            .cfg
+            .model
+            .as_deref()
+            .or(self.reported_model.as_deref())
+        {
+            parts.push(m.to_string());
+        }
+        if let Some(e) = self.cfg.effort {
+            parts.push(e.as_str().to_string());
+        }
+        if let Some(md) = self
+            .cfg
+            .mode
+            .as_deref()
+            .or(self.reported_mode.as_deref())
+        {
+            parts.push(md.to_string());
+        }
+        if self.usage.prompt_tokens > 0 || self.usage.completion_tokens > 0 {
+            parts.push(format!(
+                "{} in / {} out tok",
+                self.usage.prompt_tokens, self.usage.completion_tokens
+            ));
+        }
+        if let Some(pct) = self.context_pct()
+            && pct >= 80
+        {
+            parts.push(format!("ctx {pct}% · /compact"));
+        }
+        if let Some(cost) = self.usage.cost_usd {
+            parts.push(format_cost(cost));
+        }
+        let base = parts.join(" · ");
         if self.busy {
             let glyph = SPINNER[(self.tick_count % 8) as usize];
             format!("{glyph} working · {base}")
@@ -889,19 +925,45 @@ impl LiveSession {
     }
 }
 
-fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
+fn item_lines(
+    item: &Item,
+    width: usize,
+    cwd: Option<&std::path::Path>,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     match item {
-        Item::User(t) => t
-            .lines()
-            .map(|l| Line::from(Span::styled(format!("› {l}"), theme.fg())))
-            .collect(),
-        Item::Agent(t) => t
-            .lines()
-            .map(|l| Line::from(Span::styled(l.to_string(), theme.fg())))
-            .collect(),
+        Item::User(t) => {
+            let card_bg = theme.c(theme.bg_card);
+            let rail = theme.purple().bg(card_bg);
+            let body = Style::new().fg(theme.c(theme.fg)).bg(card_bg);
+            let mut v: Vec<Line<'static>> = t
+                .lines()
+                .map(|l| {
+                    let clean = sanitize(l);
+                    let pad = width.saturating_sub(text_width(&clean) + 3);
+                    Line::from(vec![
+                        Span::styled("▎ ", rail),
+                        Span::styled(format!("{clean}{}", " ".repeat(pad)), body),
+                    ])
+                })
+                .collect();
+            if v.is_empty() {
+                v.push(Line::from(Span::styled("▎ ", rail)));
+            }
+            v
+        }
+        Item::Agent(t) => crate::markdown::render(&sanitize(t), width, cwd, theme),
         Item::Reasoning(t) => t
             .lines()
-            .map(|l| Line::from(Span::styled(format!("∴ {l}"), theme.dim())))
+            .map(|l| {
+                Line::from(vec![
+                    Span::styled("│ ", Style::new().fg(theme.c(theme.border))),
+                    Span::styled(
+                        sanitize(l),
+                        theme.dim().add_modifier(Modifier::ITALIC),
+                    ),
+                ])
+            })
             .collect(),
         Item::Tool {
             title,
@@ -911,15 +973,29 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             expanded,
             ..
         } => {
+            let status_clean = sanitize(status);
+            let status_style = match status_clean.as_str() {
+                "done" | "completed" => theme.green(),
+                "running" | "in_progress" => theme.yellow(),
+                "failed" | "error" => theme.red(),
+                _ => theme.dim(),
+            };
             let mut v = vec![Line::from(vec![
-                Span::styled("▸ ", theme.dim()),
-                Span::styled(sanitize(title), theme.dim()),
-                Span::styled(format!(" {}", sanitize(status)), theme.dim()),
+                Span::styled(if *expanded { "▾ " } else { "▸ " }, theme.purple()),
+                Span::styled(sanitize(title), theme.muted()),
+                Span::styled(
+                    if status_clean.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {status_clean}")
+                    },
+                    status_style,
+                ),
                 Span::styled(
                     if kind.is_empty() {
                         String::new()
                     } else {
-                        format!(" {}", sanitize(kind))
+                        format!(" · {}", sanitize(kind))
                     },
                     theme.dim(),
                 ),
@@ -1194,6 +1270,8 @@ pub fn render(
     let mut lines: Vec<Line<'static>> = Vec::new();
     // (item idx, wrapped offset of its first line, is_tool)
     let mut firsts: Vec<(usize, usize, bool)> = Vec::new();
+    // (wrapped offset, single-line prompt summary) for sticky top prompt bar.
+    let mut user_prompts: Vec<(usize, String)> = Vec::new();
     // (wrapped offset, plain segment, plain start, prefix cols)
     let mut vis_all: Vec<(usize, String, usize, u16)> = Vec::new();
     let mut plain_all: Vec<String> = Vec::new();
@@ -1211,9 +1289,23 @@ pub fn render(
             offset += 1;
         }
         firsts.push((idx, offset, matches!(item, Item::Tool { .. })));
-        let disp = item_lines(item, theme);
+        if let Item::User(t) = item {
+            let one_line: String = sanitize(t).split_whitespace().collect::<Vec<_>>().join(" ");
+            if !one_line.is_empty() {
+                user_prompts.push((offset, one_line));
+            }
+        }
+        let disp = item_lines(item, inner_width, Some(&session.cfg.cwd), theme);
         let mut plain = plain_lines(item);
-        if plain.len() < disp.len() {
+        if matches!(item, Item::Agent(_)) {
+            plain = disp
+                .iter()
+                .map(|l| {
+                    let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                    (t, 0)
+                })
+                .collect();
+        } else if plain.len() < disp.len() {
             for l in &disp[plain.len()..] {
                 let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
                 plain.push((t, 0));
@@ -1258,11 +1350,53 @@ pub fn render(
     let para = Paragraph::new(lines)
         .block(Block::new().style(Style::new().bg(theme.c(theme.bg))))
         .wrap(Wrap { trim: false });
-    let height = text_area.height as usize;
+    let raw_height = text_area.height as usize;
+    let raw_start = total_wrapped
+        .saturating_sub(raw_height)
+        .saturating_sub(session.scroll);
+
+    // Sticky top prompt bar: when the latest user prompt above the viewport
+    // has scrolled out of view, pin a 1-row bar at the top of the transcript.
+    let sticky_prompt: Option<&str> = if raw_height >= 3 {
+        user_prompts
+            .iter()
+            .rev()
+            .find(|(off, _)| *off < raw_start)
+            .map(|(_, text)| text.as_str())
+    } else {
+        None
+    };
+
+    let (sticky_row, view_area) = if sticky_prompt.is_some() {
+        (
+            Some(Rect {
+                height: 1,
+                ..layout[0]
+            }),
+            Rect {
+                y: text_area.y.saturating_add(1),
+                height: text_area.height.saturating_sub(1),
+                ..text_area
+            },
+        )
+    } else {
+        (None, text_area)
+    };
+
+    let height = view_area.height as usize;
     // scroll = lines up from bottom; render clamps the upper bound.
     let start = total_wrapped
         .saturating_sub(height)
         .saturating_sub(session.scroll);
+    // Bottom-up chat flow: when content is shorter than the viewport, anchor
+    // it toward the bottom above the composer.
+    let pad_top = height.saturating_sub(total_wrapped);
+    let render_area = Rect {
+        y: view_area.y.saturating_add(pad_top as u16),
+        height: view_area.height.saturating_sub(pad_top as u16),
+        ..view_area
+    };
+
     // Record visible first-line rects for hit-testing (item_at/tool_at)
     // and visible visual rows for drag selection (vis_lines).
     {
@@ -1271,9 +1405,9 @@ pub fn render(
         for (idx, off, is_tool) in firsts {
             if off >= start && off < start + height {
                 let rect = Rect {
-                    x: text_area.x,
-                    y: text_area.y.saturating_add((off - start) as u16),
-                    width: text_area.width,
+                    x: render_area.x,
+                    y: render_area.y.saturating_add((off - start) as u16),
+                    width: render_area.width,
                     height: 1,
                 };
                 items.push((idx, rect));
@@ -1289,9 +1423,9 @@ pub fn render(
             .filter(|(off, _, _, _)| *off >= start && *off < start + height)
             .map(|(off, text, start_b, col0)| VisRow {
                 rect: Rect {
-                    x: text_area.x,
-                    y: text_area.y.saturating_add((off - start) as u16),
-                    width: text_area.width,
+                    x: render_area.x,
+                    y: render_area.y.saturating_add((off - start) as u16),
+                    width: render_area.width,
                     height: 1,
                 },
                 text,
@@ -1301,11 +1435,31 @@ pub fn render(
             .collect();
         *session.vis_lines.borrow_mut() = vis;
     }
-    frame.render_widget(Clear, text_area);
+    frame.render_widget(Clear, layout[0]);
     frame.render_widget(
-        para.scroll((start.min(u16::MAX as usize) as u16, 0)),
-        text_area,
+        Block::new().style(Style::new().bg(theme.c(theme.bg))),
+        layout[0],
     );
+    if let (Some(bar_area), Some(prompt_text)) = (sticky_row, sticky_prompt) {
+        let bar_bg = theme.c(theme.bg_card);
+        let hint = " ↑ ";
+        let max_w = (bar_area.width as usize).saturating_sub(hint.len() + 4);
+        let shown = truncate(prompt_text, max_w);
+        let pad = (bar_area.width as usize).saturating_sub(text_width(&shown) + hint.len() + 3);
+        let bar = Line::from(vec![
+            Span::styled(" ▎ ", theme.purple().bg(bar_bg)),
+            Span::styled(shown, Style::new().fg(theme.c(theme.fg)).bg(bar_bg)),
+            Span::styled(" ".repeat(pad), Style::new().bg(bar_bg)),
+            Span::styled(hint, theme.dim().bg(bar_bg)),
+        ]);
+        frame.render_widget(Paragraph::new(bar), bar_area);
+    }
+    if render_area.height > 0 {
+        frame.render_widget(
+            para.scroll((start.min(u16::MAX as usize) as u16, 0)),
+            render_area,
+        );
+    }
     // Selection highlight over the rendered text.
     if let Some((sel_s, sel_e)) = session.sel.filter(|(s, e)| s < e) {
         let sel_style = Style::new().bg(theme.c(theme.bg_sel));
@@ -1329,7 +1483,10 @@ pub fn render(
         }
     }
     if let Some(box_area) = composer_row {
-        frame.render_widget(Clear, box_area);
+        frame.render_widget(
+            Block::new().style(Style::new().bg(theme.c(theme.bg))),
+            box_area,
+        );
         composer.render(frame, box_area, theme, " message · /commands · @file ");
     }
     let sep_label = if session.scroll > 0 {
@@ -1341,14 +1498,26 @@ pub fn render(
         .chars()
         .take(sep_row.width as usize)
         .collect();
-    frame.render_widget(Paragraph::new(Span::styled(sep_text, theme.dim())), sep_row);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            sep_text,
+            Style::new().fg(theme.c(theme.border)),
+        )),
+        sep_row,
+    );
     let status_style = if session.busy {
-        theme.purple()
+        theme.purple().bg(theme.c(theme.bg_surface))
+    } else if session.context_pct().is_some_and(|p| p >= 80) {
+        theme.yellow().bg(theme.c(theme.bg_surface))
     } else if composer_row.is_some() {
-        theme.blue()
+        theme.muted().bg(theme.c(theme.bg_surface))
     } else {
-        theme.dim()
+        theme.dim().bg(theme.c(theme.bg_surface))
     };
+    frame.render_widget(
+        Block::new().style(Style::new().bg(theme.c(theme.bg_surface))),
+        status_row,
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
             format!(" {}", session.status_line()),
@@ -1415,11 +1584,15 @@ pub(crate) mod tests {
         fn set_effort(
             &mut self,
             _i: &ec_harness::SessionId,
-            _e: Effort,
+            _e: Option<Effort>,
         ) -> Result<(), HarnessError> {
             Ok(())
         }
-        fn set_mode(&mut self, _i: &ec_harness::SessionId, _m: Mode) -> Result<(), HarnessError> {
+        fn set_mode(
+            &mut self,
+            _i: &ec_harness::SessionId,
+            _m: Option<&str>,
+        ) -> Result<(), HarnessError> {
             Ok(())
         }
         fn respond_approval(
@@ -1804,11 +1977,11 @@ pub(crate) mod tests {
             ..Default::default()
         }));
         assert!(s.status_line().contains("$0.02"), "{}", s.status_line());
-        // All-None stays None.
+        // All-None stays None and omits noise from the status line.
         let mut s2 = live();
         s2.fold(HarnessEvent::Usage(UsageSnapshot::default()));
         assert_eq!(s2.usage.cost_usd, None);
-        assert!(s2.status_line().contains("—"));
+        assert!(!s2.status_line().contains('$'));
     }
 
     #[test]
@@ -1959,11 +2132,13 @@ pub(crate) mod tests {
             "{text}"
         );
         assert!(!text.contains("l4"), "collapsed hides 4th line:\n{text}");
-        // First tool row is at the top (y=0, x offset by margin 1? width 40 -> margin 1)
-        let pos = Position::new(3, 0);
+        // Bottom-up chat places the 4-row tool block anchored at the bottom of
+        // the transcript area; hit-test using its recorded row rect.
+        let tool_y = s.tool_rows.borrow()[0].1.y;
+        let pos = Position::new(3, tool_y);
         assert_eq!(s.tool_at(pos), Some(0));
         assert_eq!(s.item_at(pos), Some(0));
-        assert_eq!(s.tool_at(Position::new(3, 9)), None);
+        assert_eq!(s.tool_at(Position::new(3, tool_y.saturating_add(5))), None);
     }
 
     #[test]
@@ -2186,19 +2361,45 @@ pub(crate) mod tests {
             s.plain_text.borrow().as_str(),
             "hello world\nfoo\nbar baz\nthink hard\nrun tests done bash\n3 passed"
         );
-        // Visual rows: user(0), blank(1), foo(2), bar(3), blank(4),
-        // reasoning(5), blank(6), tool(7), output(8). Width 60 ->
-        // margin 1 (x=1); user prefix ›+space = 2 cols.
-        s.sel_set(Position::new(1 + 2 + 6, 0));
+        // Bottom-up layout anchors the 9 visual rows above the composer;
+        // read row 0's rendered y and offset from there.
+        let y0 = s.vis_lines.borrow()[0].rect.y;
+        s.sel_set(Position::new(1 + 2 + 6, y0));
         assert_eq!(s.selected_text(), None, "anchor alone is empty");
-        s.sel_extend(Position::new(1 + 3, 3));
+        s.sel_extend(Position::new(1 + 3, y0 + 3));
         assert_eq!(s.selected_text().as_deref(), Some("world\nfoo\nbar"));
         // Backwards extension orders the offsets around the anchor (6).
-        s.sel_extend(Position::new(1 + 2 + 1, 0));
+        s.sel_extend(Position::new(1 + 2 + 1, y0));
         assert_eq!(s.selected_text().as_deref(), Some("ello "));
         s.sel_clear();
         assert_eq!(s.sel, None);
         assert_eq!(s.selected_text(), None);
+    }
+
+    #[test]
+    fn sticky_top_prompt_bar_appears_when_prompt_scrolls_off() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut s = live();
+        s.items.push(Item::User("build the sticky prompt bar".into()));
+        let long_reply = (0..25)
+            .map(|i| format!("line {i} of a long assistant response"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.items.push(Item::Agent(long_reply));
+        let composer = crate::composer::Composer::new();
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        term.draw(|f| {
+            let _ = render(f, f.area(), &theme, &s, &composer, true);
+        })
+        .unwrap();
+        let top_row: String = (0..60)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            top_row.contains("build the sticky prompt bar") && top_row.contains('↑'),
+            "expected sticky prompt bar on row 0, got: {top_row:?}"
+        );
     }
 
     #[test]
@@ -2231,17 +2432,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn set_mode_name_parses_and_rejects_unknown() {
+    fn set_mode_name_passes_native_mode_through() {
         let mut s = live();
         s.set_mode_name("plan").unwrap();
-        assert_eq!(s.cfg.mode, Mode::Plan);
-        let err = s.set_mode_name("weird-mode").unwrap_err();
-        assert!(err.contains("unknown mode weird-mode"), "{err}");
-        assert_eq!(s.cfg.mode, Mode::Plan, "unknown name changes nothing");
-        assert!(
-            s.items
-                .iter()
-                .any(|i| matches!(i, Item::Error(m) if m.contains("unknown mode weird-mode")))
-        );
+        assert_eq!(s.cfg.mode.as_deref(), Some("plan"));
+        s.set_mode_name("agent").unwrap();
+        assert_eq!(s.cfg.mode.as_deref(), Some("agent"));
+        s.set_mode_name("").unwrap();
+        assert_eq!(s.cfg.mode, None);
     }
 }

@@ -1,20 +1,42 @@
-//! Theme palette. Pattern ported from skink-ui (MIT/Apache-2.0): named RGB
-//! roles, `c()` maps to truecolor or the xterm-256 cube by `COLORTERM`.
+//! Cohesive EveryCode brand palette. Pattern ported from skink-ui
+//! (MIT/Apache-2.0): named RGB roles, `c()` maps to truecolor or the
+//! xterm-256 cube by `COLORTERM`.
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 
 pub type Rgb = (u8, u8, u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub true_color: bool,
+    /// Deep obsidian canvas.
     pub bg: Rgb,
+    /// Elevated chrome surface (menubar, tab bar, status bar, code panels).
+    pub bg_surface: Rgb,
+    /// Subtle card surface (user prompt rail, inline code, sticky prompt bar).
+    pub bg_card: Rgb,
+    /// Floating overlays (dropdowns, context menus, pickers, usage modal).
     pub bg_popup: Rgb,
+    /// Active tab / selected item highlight.
     pub bg_sel: Rgb,
+    /// Subtle divider / unfocused border.
+    pub border: Rgb,
+    /// Focused border / active rail accent.
+    pub border_focus: Rgb,
+    /// Primary text.
     pub fg: Rgb,
+    /// Secondary / body muted text.
+    pub fg_muted: Rgb,
+    /// Tertiary / hint / metadata text.
     pub dim: Rgb,
+    /// Primary brand accent (electric violet).
     pub purple: Rgb,
+    /// Deep brand violet (gradient tail / badges).
+    pub brand_deep: Rgb,
+    /// Secondary brand accent (ice blue — repo, links, headings).
     pub blue: Rgb,
+    /// Tertiary accent (cyan — inline code, slash commands).
+    pub cyan: Rgb,
     pub green: Rgb,
     pub red: Rgb,
     pub yellow: Rgb,
@@ -24,16 +46,23 @@ impl Theme {
     pub fn new(true_color: bool) -> Self {
         Self {
             true_color,
-            bg: (10, 10, 15),
-            bg_popup: (22, 22, 32),
-            bg_sel: (55, 48, 90),
-            fg: (230, 230, 240),
-            dim: (138, 138, 160),
+            bg: (0, 0, 0),
+            bg_surface: (16, 16, 16),
+            bg_card: (22, 22, 22),
+            bg_popup: (26, 26, 26),
+            bg_sel: (42, 42, 46),
+            border: (46, 46, 46),
+            border_focus: (155, 114, 255),
+            fg: (238, 238, 238),
+            fg_muted: (168, 168, 168),
+            dim: (108, 108, 108),
             purple: (167, 139, 250),
+            brand_deep: (124, 58, 237),
             blue: (96, 165, 250),
+            cyan: (56, 189, 248),
             green: (74, 222, 128),
             red: (248, 113, 113),
-            yellow: (250, 204, 21),
+            yellow: (251, 191, 36),
         }
     }
 
@@ -58,8 +87,14 @@ impl Theme {
     pub fn blue(&self) -> Style {
         Style::new().fg(self.c(self.blue))
     }
+    pub fn cyan(&self) -> Style {
+        Style::new().fg(self.c(self.cyan))
+    }
     pub fn dim(&self) -> Style {
         Style::new().fg(self.c(self.dim))
+    }
+    pub fn muted(&self) -> Style {
+        Style::new().fg(self.c(self.fg_muted))
     }
     pub fn fg(&self) -> Style {
         Style::new().fg(self.c(self.fg))
@@ -72,6 +107,25 @@ impl Theme {
     }
     pub fn yellow(&self) -> Style {
         Style::new().fg(self.c(self.yellow))
+    }
+    pub fn surface(&self) -> Style {
+        Style::new().bg(self.c(self.bg_surface)).fg(self.c(self.fg))
+    }
+    pub fn card(&self) -> Style {
+        Style::new().bg(self.c(self.bg_card)).fg(self.c(self.fg))
+    }
+    pub fn code_inline(&self) -> Style {
+        Style::new()
+            .bg(self.c(self.bg_card))
+            .fg(self.c(self.cyan))
+    }
+    pub fn heading(&self, level: u8) -> Style {
+        let color = match level {
+            1 => self.purple,
+            2 => self.blue,
+            _ => self.cyan,
+        };
+        Style::new().fg(self.c(color)).add_modifier(Modifier::BOLD)
     }
 }
 
