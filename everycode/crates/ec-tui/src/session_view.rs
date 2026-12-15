@@ -72,6 +72,19 @@ pub struct LiveSession {
     pub usage: UsageSnapshot,
     pub pending_seed: Option<String>,
     pub busy: bool,
+    /// Wrapped lines scrolled up from the bottom; 0 = stick to bottom.
+    pub scroll: usize,
+}
+
+/// Content-column inset shared by tab bar / status bar / transcript.
+pub(crate) fn content_margin(width: u16) -> u16 {
+    if width >= 80 {
+        2
+    } else if width >= 40 {
+        1
+    } else {
+        0
+    }
 }
 
 impl LiveSession {
@@ -94,7 +107,17 @@ impl LiveSession {
             usage: UsageSnapshot::default(),
             pending_seed,
             busy: false,
+            scroll: 0,
         }
+    }
+
+    /// Positive delta scrolls up (away from bottom), negative toward it.
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll = if delta >= 0 {
+            self.scroll.saturating_add(delta as usize)
+        } else {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        };
     }
 
     pub fn session_id(&self) -> Option<ec_harness::SessionId> {
@@ -135,6 +158,7 @@ impl LiveSession {
 
     /// Push the user turn, start if needed, and send.
     pub fn submit(&mut self, text: &str) {
+        self.scroll = 0;
         self.items.push(Item::User(text.to_string()));
         if self.ensure_started().is_ok() {
             self.send_raw(text);
@@ -345,10 +369,17 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             ..
         } => {
             let mut v = vec![Line::from(vec![
-                Span::styled("▸ ", theme.purple()),
-                Span::styled(title.clone(), theme.fg()),
-                Span::styled(format!(" [{status}]"), theme.dim()),
-                Span::styled(format!(" {kind}"), theme.dim()),
+                Span::styled("▸ ", theme.dim()),
+                Span::styled(title.clone(), theme.dim()),
+                Span::styled(format!(" {status}"), theme.dim()),
+                Span::styled(
+                    if kind.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {kind}")
+                    },
+                    theme.dim(),
+                ),
             ])];
             if *expanded {
                 v.extend(
@@ -368,12 +399,16 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             ..
         } => {
             let mut v = vec![Line::from(Span::styled(
-                format!("Approval: {title}"),
+                format!("  Approval: {title}"),
                 theme.purple().add_modifier(Modifier::BOLD),
             ))];
             match resolved {
                 Some(d) => v.push(Line::from(Span::styled(format!("  → {d}"), theme.dim()))),
                 None => {
+                    v.push(Line::from(Span::styled(
+                        "  Alt+A approve · Alt+R deny · right-click for options",
+                        theme.dim(),
+                    )));
                     for (i, o) in options.iter().enumerate() {
                         v.push(Line::from(vec![
                             Span::styled(format!("  [{}] ", i + 1), theme.purple()),
@@ -397,15 +432,27 @@ pub fn render(
     composer: &str,
     show_composer: bool,
 ) {
+    // Rows: transcript, [composer], dim separator, status strip.
     let layout = if show_composer {
         Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(3),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(area)
     } else {
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area)
+        Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area)
+    };
+    let (composer_row, sep_row, status_row) = if show_composer {
+        (Some(layout[1]), layout[2], layout[3])
+    } else {
+        (None, layout[1], layout[2])
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
     for item in &session.items {
@@ -414,17 +461,35 @@ pub fn render(
         }
         lines.extend(item_lines(item, theme));
     }
-    let height = layout[0].height.min(lines.len() as u16);
-    let visible = &lines[lines.len().saturating_sub(height as usize)..];
-    frame.render_widget(Clear, layout[0]);
+    // Transcript left margin aligns with the app's content column.
+    let margin = content_margin(area.width).min(2);
+    let text_area = Rect {
+        x: layout[0].x.saturating_add(margin),
+        width: layout[0].width.saturating_sub(margin),
+        ..layout[0]
+    };
+    let inner_width = text_area.width.max(1) as usize;
+    let total_wrapped: usize = lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 { 1 } else { w.div_ceil(inner_width) }
+        })
+        .sum();
+    let para = Paragraph::new(lines)
+        .block(Block::new().style(Style::new().bg(theme.c(theme.bg))))
+        .wrap(Wrap { trim: false });
+    let height = text_area.height as usize;
+    // scroll = lines up from bottom; render clamps the upper bound.
+    let start = total_wrapped
+        .saturating_sub(height)
+        .saturating_sub(session.scroll);
+    frame.render_widget(Clear, text_area);
     frame.render_widget(
-        Paragraph::new(visible.to_vec())
-            .block(Block::new().style(Style::new().bg(theme.c(theme.bg))))
-            .wrap(Wrap { trim: false }),
-        layout[0],
+        para.scroll((start.min(u16::MAX as usize) as u16, 0)),
+        text_area,
     );
-    if show_composer {
-        let box_area = layout[1];
+    if let Some(box_area) = composer_row {
         frame.render_widget(Clear, box_area);
         frame.render_widget(
             Paragraph::new(format!("{composer}▏"))
@@ -438,25 +503,38 @@ pub fn render(
                 .wrap(Wrap { trim: false }),
             box_area,
         );
-        frame.render_widget(
-            Paragraph::new(Span::styled(session.status_line(), theme.blue())),
-            layout[2],
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(Span::styled(session.status_line(), theme.dim())),
-            layout[1],
-        );
     }
+    let sep_label = if session.scroll > 0 {
+        " scrolled up — End for latest "
+    } else {
+        ""
+    };
+    let sep_text: String = format!("{sep_label}{}", "─".repeat(sep_row.width as usize))
+        .chars()
+        .take(sep_row.width as usize)
+        .collect();
+    frame.render_widget(Paragraph::new(Span::styled(sep_text, theme.dim())), sep_row);
+    let status_style = if composer_row.is_some() {
+        theme.blue()
+    } else {
+        theme.dim()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {}", session.status_line()),
+            status_style,
+        )),
+        status_row,
+    );
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ec_context::HarnessId;
     use ec_harness::{Capabilities, HarnessError};
 
-    struct Stub;
+    pub(crate) struct Stub;
     impl HarnessAdapter for Stub {
         fn kind(&self) -> HarnessId {
             HarnessId::Claude
@@ -505,7 +583,7 @@ mod tests {
         }
     }
 
-    fn live() -> LiveSession {
+    pub(crate) fn live() -> LiveSession {
         LiveSession::new(
             Box::new(Stub),
             SessionConfig::new(HarnessId::Claude, "."),
@@ -558,6 +636,59 @@ mod tests {
         assert_eq!(s.items.last(), Some(&Item::Agent("after".into())));
         s.respond_pending(ec_harness::Approval::Once).unwrap();
         assert_eq!(s.pending_approval(), None);
+    }
+
+    #[test]
+    fn scroll_by_clamps_below_zero_and_submit_resets() {
+        let mut s = live();
+        for (delta, want) in [(3isize, 3usize), (2, 5), (-2, 3), (-99, 0), (-1, 0), (4, 4)] {
+            s.scroll_by(delta);
+            assert_eq!(s.scroll, want, "delta {delta}");
+        }
+        s.submit("hi");
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.items.last(), Some(&Item::User("hi".into())));
+    }
+
+    #[test]
+    fn render_offsets_transcript_by_scroll() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut s = live();
+        for i in 0..12 {
+            s.items.push(Item::Agent(format!("line{i}")));
+        }
+        s.items.push(Item::Approval {
+            id: "a1".into(),
+            title: "run it?".into(),
+            options: vec!["once".into()],
+            resolved: None,
+        });
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 8,
+        };
+        let text_of = |sess: &LiveSession| {
+            let backend = TestBackend::new(40, 8);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| render(f, area, &theme, sess, "", false))
+                .unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let bottom = text_of(&s);
+        assert!(bottom.contains("Approval"), "bottom view:\n{bottom}");
+        assert!(bottom.contains("Alt+A approve"), "hint:\n{bottom}");
+        s.scroll_by(1000); // render clamps upper bound to the top
+        let top = text_of(&s);
+        assert!(top.contains("line0"), "scrolled-up view:\n{top}");
+        assert!(!top.contains("Approval"), "scrolled-up view:\n{top}");
     }
 
     #[test]

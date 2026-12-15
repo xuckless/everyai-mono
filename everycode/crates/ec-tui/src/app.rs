@@ -8,7 +8,7 @@ use crate::diff_view;
 use crate::home::{HomeView, render as render_home};
 use crate::menubar::{Bar, DropKey, Dropdown, Menu};
 use crate::picker::{Picker, PickerItem};
-use crate::session_view::{Item, LiveSession, render as render_session};
+use crate::session_view::{Item, LiveSession, content_margin, render as render_session};
 use crate::splits::{Axis, Drag, PaneId, Panes};
 use crate::tabs::{Tab, TabKind, Tabs};
 use crate::theme::Theme;
@@ -161,6 +161,8 @@ pub struct App {
     pub notice: Option<String>,
     pub quit: bool,
     pub recent: Vec<SessionSummary>,
+    /// Hit rects of the home recent-session rows, set during draw.
+    home_rows: Vec<Rect>,
     pub recall_cache: Vec<SessionSummary>,
     pub home_selected: usize,
     pub repo: String,
@@ -199,6 +201,7 @@ impl App {
             notice: None,
             quit: false,
             recent,
+            home_rows: Vec::new(),
             recall_cache: Vec::new(),
             home_selected: 0,
             repo,
@@ -245,6 +248,22 @@ impl App {
             .get(&self.panes.focused())
             .cloned()
             .unwrap_or(PaneContent::Chat)
+    }
+
+    /// Recent sessions as shown on home: deduped by title (first wins),
+    /// capped at `home::RECENT_MAX`. `home_selected` indexes this list.
+    fn recent_shown(&self) -> Vec<SessionSummary> {
+        let mut seen = std::collections::HashSet::new();
+        let mut shown = Vec::new();
+        for s in &self.recent {
+            if seen.insert(s.title.as_str()) {
+                shown.push(s.clone());
+                if shown.len() == crate::home::RECENT_MAX {
+                    break;
+                }
+            }
+        }
+        shown
     }
 
     fn facts(&self) -> Facts {
@@ -455,7 +474,7 @@ impl App {
                 path: self.cfg.cwd.clone(),
             };
             ec_context::handoff_packet(&summary)
-        } else if let Some(s) = self.recent.get(self.home_selected) {
+        } else if let Some(s) = self.recent_shown().get(self.home_selected) {
             ec_context::handoff_packet(s)
         } else {
             self.notice("no session to hand off");
@@ -865,6 +884,25 @@ impl App {
         tab.kind = TabKind::Live(Box::new(live));
     }
 
+    fn resume_session(&mut self, s: &SessionSummary) {
+        let mut cfg = self.base_config(s.harness);
+        cfg.resume = Some(SessionId(s.session_id.clone()));
+        cfg.seed_prompt = None;
+        let adapter = adapter_for(s.harness, cfg.binary.as_deref());
+        let live = LiveSession::new(adapter, cfg, None);
+        let title = if s.title.is_empty() {
+            s.session_id.clone()
+        } else {
+            s.title.clone()
+        };
+        self.tabs.push(Tab {
+            title,
+            pinned: false,
+            kind: TabKind::Live(Box::new(live)),
+        });
+        self.notice("resumed session (starts on first prompt)");
+    }
+
     fn picker_submit(&mut self) -> Option<EditorRequest> {
         let Overlay::Picker(picker, kind) = &mut self.overlay else {
             return None;
@@ -914,23 +952,8 @@ impl App {
                     .iter()
                     .find(|s| s.session_id == item.value)
                     .cloned();
-                if let Some(s) = found {
-                    let mut cfg = self.base_config(s.harness);
-                    cfg.resume = Some(SessionId(s.session_id.clone()));
-                    cfg.seed_prompt = None;
-                    let adapter = adapter_for(s.harness, cfg.binary.as_deref());
-                    let live = LiveSession::new(adapter, cfg, None);
-                    let title = if s.title.is_empty() {
-                        s.session_id.clone()
-                    } else {
-                        s.title.clone()
-                    };
-                    self.tabs.push(Tab {
-                        title,
-                        pinned: false,
-                        kind: TabKind::Live(Box::new(live)),
-                    });
-                    self.notice("resumed session (starts on first prompt)");
+                if let Some(s) = &found {
+                    self.resume_session(s);
                 }
                 None
             }
@@ -1025,6 +1048,24 @@ impl App {
             self.overlay = Overlay::Menu(Box::new(Menu::new(bar, 0)));
             return None;
         }
+        // Alt+A / Alt+R answer a pending approval; with none pending they fall
+        // through to normal handling below.
+        if key.modifiers.contains(KeyModifiers::ALT)
+            && !ctrl
+            && matches!(key.code, KeyCode::Char('a' | 'A' | 'r' | 'R'))
+            && self
+                .tabs
+                .active_tab()
+                .live()
+                .is_some_and(|s| s.pending_approval().is_some())
+        {
+            let decision = match key.code {
+                KeyCode::Char('a' | 'A') => Approval::Once,
+                _ => Approval::Reject,
+            };
+            self.respond_pending(decision);
+            return None;
+        }
         if ctrl {
             return match key.code {
                 KeyCode::Char('t') | KeyCode::Char('T') => {
@@ -1108,11 +1149,30 @@ impl App {
             }
             KeyCode::End => {
                 self.cursor = self.composer.chars().count();
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.scroll = 0;
+                }
+                None
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let page = self
+                    .areas
+                    .transcript_rect
+                    .map(|r| r.height as isize)
+                    .filter(|h| *h > 0)
+                    .unwrap_or(10);
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.scroll_by(if key.code == KeyCode::PageUp {
+                        page
+                    } else {
+                        -page
+                    });
+                }
                 None
             }
             KeyCode::Up | KeyCode::Down => {
                 if self.tabs.active_tab().is_home() && !self.recent.is_empty() {
-                    let n = self.recent.len() as isize;
+                    let n = self.recent_shown().len() as isize;
                     let d = if key.code == KeyCode::Up { -1 } else { 1 };
                     self.home_selected = (self.home_selected as isize + d).rem_euclid(n) as usize;
                 }
@@ -1177,21 +1237,32 @@ impl App {
         let pos = Position::new(ev.column, ev.row);
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::Menu(mut menu) => {
-                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    let mut hit = None;
-                    for li in 0..menu.levels().len() {
-                        if let Some(i) = menu.levels()[li].entry_at(pos) {
-                            hit = Some((li, i));
-                            break;
+                match ev.kind {
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        let spot = self.spot_at(ev.column, ev.row);
+                        self.open_context(spot, pos);
+                        return None;
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let mut hit = None;
+                        for li in 0..menu.levels().len() {
+                            if let Some(i) = menu.levels()[li].entry_at(pos) {
+                                hit = Some((li, i));
+                                break;
+                            }
+                        }
+                        if let Some((li, i)) = hit
+                            && let Some(run) = menu.activate(li, i)
+                        {
+                            return self.dispatch(run);
                         }
                     }
-                    if let Some((li, i)) = hit
-                        && let Some(run) = menu.activate(li, i)
-                    {
-                        return self.dispatch(run);
+                    MouseEventKind::Moved => {
+                        menu.hover(pos);
                     }
-                    self.overlay = Overlay::Menu(menu);
+                    _ => {}
                 }
+                self.overlay = Overlay::Menu(menu);
                 return None;
             }
             Overlay::Context {
@@ -1199,6 +1270,14 @@ impl App {
                 at,
                 mut stack,
             } => {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Right)) {
+                    let spot = self.spot_at(ev.column, ev.row);
+                    self.open_context(spot, pos);
+                    return None;
+                }
+                if matches!(ev.kind, MouseEventKind::Moved) {
+                    let _ = stack.last_mut().expect("context stack").hover(pos);
+                }
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
                     let result = stack.last_mut().expect("context stack").click(ev);
                     match result {
@@ -1217,12 +1296,17 @@ impl App {
                 self.overlay = Overlay::Context { spot, at, stack };
                 return None;
             }
-            Overlay::Picker(picker, kind) => {
-                if matches!(
-                    ev.kind,
-                    MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
-                ) {
-                    return None;
+            Overlay::Picker(mut picker, kind) => {
+                match ev.kind {
+                    MouseEventKind::Down(MouseButton::Right) => return None,
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(ranked_idx) = picker.item_at(pos) {
+                            picker.select(ranked_idx);
+                            self.overlay = Overlay::Picker(picker, kind);
+                            return self.picker_submit();
+                        }
+                    }
+                    _ => {}
                 }
                 self.overlay = Overlay::Picker(picker, kind);
                 return None;
@@ -1257,6 +1341,25 @@ impl App {
                         return None;
                     }
                 }
+                if self.tabs.active_tab().is_home() {
+                    for (i, r) in self.home_rows.clone().iter().enumerate() {
+                        if r.contains(pos) {
+                            self.home_selected = i;
+                            if let Some(s) = self.recent_shown().get(i).cloned() {
+                                self.resume_session(&s);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                if let Some(r) = self.areas.composer_rect
+                    && r.contains(pos)
+                {
+                    let inner_x = r.x.saturating_add(1);
+                    self.cursor =
+                        (pos.x.saturating_sub(inner_x) as usize).min(self.composer.chars().count());
+                    return None;
+                }
                 for d in &self.dividers.clone() {
                     if d.grip.contains(pos) {
                         self.drag_node = d.node;
@@ -1288,13 +1391,27 @@ impl App {
                 None
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                if self.panes.is_split() {
-                    self.panes
-                        .cycle(if matches!(ev.kind, MouseEventKind::ScrollDown) {
-                            1
+                let delta = if matches!(ev.kind, MouseEventKind::ScrollDown) {
+                    -3
+                } else {
+                    3
+                };
+                let chat_target = match self.pane_rects.iter().find(|r| r.outer.contains(pos)) {
+                    Some(r) => {
+                        let content = if r.id == self.panes.focused() {
+                            self.focused_content()
                         } else {
-                            -1
-                        });
+                            self.pane_contents
+                                .get(&r.id)
+                                .cloned()
+                                .unwrap_or(PaneContent::Chat)
+                        };
+                        content == PaneContent::Chat
+                    }
+                    None => self.focused_content() == PaneContent::Chat,
+                };
+                if chat_target && let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.scroll_by(delta);
                 }
                 None
             }
@@ -1330,8 +1447,15 @@ impl App {
         self.areas.transcript_rect = None;
 
         self.draw_menubar(frame, rows[0]);
-        self.draw_tabbar(frame, rows[1]);
+        let margin = content_margin(area.width);
+        let tabbar_area = Rect {
+            x: rows[1].x.saturating_add(margin),
+            width: rows[1].width.saturating_sub(margin),
+            ..rows[1]
+        };
+        self.draw_tabbar(frame, tabbar_area);
 
+        self.home_rows.clear();
         let (rects, dividers) = self.panes.layout(rows[2]);
         self.pane_rects = rects.clone();
         self.dividers = dividers.clone();
@@ -1354,7 +1478,7 @@ impl App {
                         let repo_s = self.repo.clone();
                         let branch_s = self.branch.clone();
                         let chips_s = self.chips();
-                        let recent_s = self.recent.clone();
+                        let recent_s = self.recent_shown();
                         let composer_s = self.composer.clone();
                         let view = HomeView {
                             repo: &repo_s,
@@ -1373,20 +1497,19 @@ impl App {
                             &self.theme,
                         )
                         .len() as u16;
-                        self.areas.composer_rect = Some(Rect {
-                            y: r.outer.y + banner_h + 2,
-                            height: 3,
-                            ..r.outer
-                        });
+                        let layout = crate::home::layout(r.outer, banner_h, recent_s.len());
+                        self.home_rows = layout.recent_rows;
+                        self.areas.composer_rect = Some(layout.composer);
                         render_home(frame, r.outer, &self.theme, &view);
                     } else if let Some(live) = self.tabs.active_tab().live() {
                         if is_focused {
+                            // transcript + composer(3) + separator(1) + status(1)
                             self.areas.transcript_rect = Some(Rect {
-                                height: r.outer.height.saturating_sub(4),
+                                height: r.outer.height.saturating_sub(5),
                                 ..r.outer
                             });
                             self.areas.composer_rect = Some(Rect {
-                                y: r.outer.y + r.outer.height.saturating_sub(4),
+                                y: r.outer.y + r.outer.height.saturating_sub(5),
                                 height: 3,
                                 ..r.outer
                             });
@@ -1421,9 +1544,14 @@ impl App {
         } else {
             self.theme.dim()
         };
+        let status_area = Rect {
+            x: rows[3].x.saturating_add(margin),
+            width: rows[3].width.saturating_sub(margin),
+            ..rows[3]
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(status, status_style))),
-            rows[3],
+            Paragraph::new(Line::from(Span::styled(format!(" {status}"), status_style))),
+            status_area,
         );
 
         self.draw_overlay(frame, area);
@@ -1464,7 +1592,7 @@ impl App {
         for (i, tab) in self.tabs.tabs.iter().enumerate() {
             let pin = if tab.pinned { "◆ " } else { "" };
             let label = format!(" {pin}{} ", tab.title);
-            let w = label.chars().count() as u16 + 1;
+            let w = label.chars().count() as u16;
             if x + w > area.right() {
                 break;
             }
@@ -1577,6 +1705,46 @@ fn walk_shallow(root: &Path, limit: usize) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    fn test_cfg() -> TuiConfig {
+        TuiConfig {
+            cwd: std::env::current_dir().unwrap(),
+            harness: HarnessId::Acp,
+            binary: None,
+            model: None,
+            effort: Effort::Medium,
+            mode: Mode::Ask,
+            seed_prompt: None,
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn live_app() -> App {
+        let mut app = App::new(test_cfg(), 0);
+        app.tabs.active_tab_mut().kind =
+            TabKind::Live(Box::new(crate::session_view::tests::live()));
+        app
+    }
+
+    fn summary(id: &str, title: &str) -> SessionSummary {
+        SessionSummary {
+            harness: HarnessId::Codex,
+            session_id: id.into(),
+            repo: None,
+            timestamp: None,
+            title: title.into(),
+            recent_turns: Vec::new(),
+            path: PathBuf::new(),
+        }
+    }
+
     #[test]
     fn composer_undo_walks_back_edits() {
         fn cfg() -> TuiConfig {
@@ -1685,5 +1853,190 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Item::Error(_)))
         );
+    }
+
+    #[test]
+    fn menu_overlay_survives_unhandled_mouse_events() {
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            let mut app = App::new(test_cfg(), 0);
+            app.on_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+            assert!(matches!(app.overlay, Overlay::Menu(_)), "opened: {kind:?}");
+            app.on_mouse(mouse(kind, 10, 10));
+            assert!(
+                matches!(app.overlay, Overlay::Menu(_)),
+                "menu killed by {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn right_click_redispatches_context_from_menu_and_context() {
+        let mut app = App::new(test_cfg(), 0);
+        app.areas.tabbar = Rect {
+            x: 0,
+            y: 1,
+            width: 80,
+            height: 1,
+        };
+        app.on_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Menu(_)));
+        // Right-click on the tab bar while the menu is open: close + fresh
+        // context menu at the new spot.
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 5, 1));
+        match &app.overlay {
+            Overlay::Context { spot, at, .. } => {
+                assert_eq!(*spot, Spot::Tab);
+                assert_eq!(*at, Position::new(5, 1));
+            }
+            _ => panic!("expected Context on tab bar"),
+        }
+        // Hover keeps the context menu up.
+        app.on_mouse(mouse(MouseEventKind::Moved, 30, 5));
+        assert!(matches!(app.overlay, Overlay::Context { .. }));
+        // Right-click elsewhere re-dispatches at the new position.
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 20, 6));
+        match &app.overlay {
+            Overlay::Context { at, .. } => assert_eq!(*at, Position::new(20, 6)),
+            _ => panic!("expected re-dispatched Context"),
+        }
+    }
+
+    #[test]
+    fn picker_left_click_selects_right_closes() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(test_cfg(), 0);
+        app.open_command_picker();
+        let backend = TestBackend::new(100, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        // First command row of the centered picker (rendered): "/harness …"
+        // submits and opens the harness picker.
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 20, 9));
+        match &app.overlay {
+            Overlay::Picker(p, kind) => {
+                assert_eq!(p.title, "harness");
+                assert_eq!(*kind, PickerKind::Harness);
+            }
+            _ => panic!("expected harness picker after click-submit"),
+        }
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 20, 9));
+        assert!(matches!(app.overlay, Overlay::None), "right-click closes");
+    }
+
+    #[test]
+    fn wheel_and_page_keys_scroll_submit_and_end_reset() {
+        let mut app = live_app();
+        let scroll = |app: &App| app.tabs.active_tab().live().unwrap().scroll;
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, 1, 1));
+        assert_eq!(scroll(&app), 3);
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 1, 1));
+        assert_eq!(scroll(&app), 0);
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 1, 1));
+        assert_eq!(scroll(&app), 0, "never below zero");
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(scroll(&app), 10);
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(scroll(&app), 0);
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(scroll(&app), 0, "End jumps to latest");
+        app.tabs.active_tab_mut().live_mut().unwrap().scroll_by(4);
+        app.composer = "hello".into();
+        app.cursor = 5;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(scroll(&app), 0, "sending a prompt resets scroll");
+    }
+
+    #[test]
+    fn composer_click_places_cursor_clamped() {
+        let mut app = App::new(test_cfg(), 0);
+        app.composer = "hello world".into();
+        app.areas.composer_rect = Some(Rect {
+            x: 10,
+            y: 5,
+            width: 20,
+            height: 3,
+        });
+        for (x, want) in [(14u16, 3usize), (11, 0), (29, 11)] {
+            app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, 6));
+            assert_eq!(app.cursor, want, "click x={x}");
+        }
+    }
+
+    #[test]
+    fn alt_a_r_answer_pending_approval() {
+        for c in ['a', 'r'] {
+            let mut app = live_app();
+            app.tabs.active_tab_mut().live_mut().unwrap().fold(
+                ec_harness::HarnessEvent::ApprovalRequest {
+                    id: "a1".into(),
+                    title: "run it?".into(),
+                    options: vec!["once".into()],
+                },
+            );
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+            let live = app.tabs.active_tab().live().unwrap();
+            assert_eq!(live.pending_approval(), None, "Alt+{c} resolves");
+            assert!(live.items.iter().any(|i| matches!(
+                i,
+                Item::Approval {
+                    resolved: Some(_),
+                    ..
+                }
+            )));
+        }
+        // No pending approval: Alt+A fires nothing.
+        let mut app = live_app();
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        let live = app.tabs.active_tab().live().unwrap();
+        assert_eq!(live.pending_approval(), None);
+        assert!(live.items.is_empty());
+    }
+
+    #[test]
+    fn recent_row_click_resumes_deduped_entry_and_keys_wrap_deduped() {
+        let recent = || {
+            vec![
+                summary("s1", "dup"),
+                summary("s2", "dup"),
+                summary("s3", "other"),
+            ]
+        };
+        let mut app = App::new(test_cfg(), 0);
+        app.recent = recent();
+        app.home_rows = vec![
+            Rect {
+                x: 0,
+                y: 10,
+                width: 40,
+                height: 1,
+            },
+            Rect {
+                x: 0,
+                y: 11,
+                width: 40,
+                height: 1,
+            },
+        ];
+        // Row 1 is the deduped second entry ("other" / s3), not raw index 1.
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 11));
+        assert_eq!(app.home_selected, 1);
+        let tab = app.tabs.active_tab();
+        assert!(!tab.is_home());
+        assert_eq!(tab.title, "other");
+        assert_eq!(tab.live().unwrap().cfg.resume, Some(SessionId("s3".into())));
+
+        let mut app = App::new(test_cfg(), 0);
+        app.recent = recent();
+        app.home_selected = 1;
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.home_selected, 0, "wraps over deduped len 2");
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.home_selected, 1);
     }
 }
