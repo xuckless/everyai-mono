@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ec-context",
+    "crates/ec-harness",
+    "crates/ec-tui",
+    "crates/ec-cli",
+]
+default-members = ["crates/ec-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+ec-context = { path = "crates/ec-context" }
+ec-harness = { path = "crates/ec-harness" }
+ec-tui = { path = "crates/ec-tui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+ratatui = "0.29"
+crossterm = "0.29"
+unicode-width = "=0.2.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
