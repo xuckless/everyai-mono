@@ -117,13 +117,38 @@ impl Mode {
 }
 
 /// What a harness can be asked to do after a session starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub supports_effort: bool,
     pub supports_mode: bool,
     pub supports_usage: bool,
     pub supports_resume: bool,
     pub supports_approvals: bool,
+    pub supports_compact: bool,
+    pub supports_fork: bool,
+    pub supports_rollback: bool,
+    pub supports_steer: bool,
+    pub supports_rate_limits: bool,
+    pub supports_user_input: bool,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            supports_effort: false,
+            supports_mode: false,
+            supports_usage: false,
+            supports_resume: false,
+            supports_approvals: false,
+            supports_compact: false,
+            supports_fork: false,
+            supports_rollback: false,
+            supports_steer: false,
+            supports_rate_limits: false,
+            supports_user_input: false,
+        }
+    }
 }
 
 /// Token/cost totals reported by a harness (per turn, or cumulative where
@@ -133,7 +158,45 @@ pub struct UsageSnapshot {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
     pub cost_usd: Option<f64>,
+    /// Point-in-time context window size (not summed by consumers).
+    pub context_window: Option<u64>,
+    /// Point-in-time context tokens in use (not summed by consumers).
+    pub context_used: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptionInfo {
+    pub id: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateWindow {
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionInfo {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<(String, String)>,
+    pub multi_select: bool,
 }
 
 /// How to open a session.
@@ -222,6 +285,23 @@ pub enum HarnessEvent {
     SessionStarted {
         id: SessionId,
     },
+    Catalog {
+        models: Vec<ModelInfo>,
+        modes: Vec<String>,
+        commands: Vec<CommandInfo>,
+        config_options: Vec<ConfigOptionInfo>,
+    },
+    RateLimits {
+        windows: Vec<RateWindow>,
+    },
+    UserInputRequest {
+        id: String,
+        questions: Vec<QuestionInfo>,
+    },
+    Compacted {},
+    Rewound {
+        turns: u32,
+    },
 }
 
 /// The user's answer to an `ApprovalRequest`.
@@ -285,6 +365,35 @@ pub trait HarnessAdapter: Send {
     ) -> Result<(), HarnessError>;
     fn interrupt(&mut self, id: &SessionId) -> Result<(), HarnessError>;
     fn poll_events(&mut self) -> Vec<HarnessEvent>;
+
+    fn compact(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("compact not supported".into()))
+    }
+    fn fork(&mut self, _id: &SessionId) -> Result<SessionId, HarnessError> {
+        Err(HarnessError::Unsupported("fork not supported".into()))
+    }
+    fn rollback(&mut self, _id: &SessionId, _turns: u32) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("rollback not supported".into()))
+    }
+    fn steer(&mut self, id: &SessionId, text: &str) -> Result<(), HarnessError> {
+        self.send_prompt(id, text)
+    }
+    fn read_rate_limits(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported(
+            "rate limits not supported".into(),
+        ))
+    }
+    fn respond_user_input(
+        &mut self,
+        _id: &SessionId,
+        _req_id: &str,
+        _answers: &str,
+    ) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("user input not supported".into()))
+    }
+    fn stop(&mut self, id: &SessionId) -> Result<(), HarnessError> {
+        self.interrupt(id)
+    }
 }
 
 /// Build the adapter for `kind`. `binary` overrides the program for the
@@ -392,6 +501,113 @@ mod tests {
             Err(HarnessError::Unsupported(_)) => {}
             other => panic!("expected Unsupported, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn capabilities_default_all_false() {
+        let c = Capabilities::default();
+        assert!(!c.supports_effort);
+        assert!(!c.supports_mode);
+        assert!(!c.supports_usage);
+        assert!(!c.supports_resume);
+        assert!(!c.supports_approvals);
+        assert!(!c.supports_compact);
+        assert!(!c.supports_fork);
+        assert!(!c.supports_rollback);
+        assert!(!c.supports_steer);
+        assert!(!c.supports_rate_limits);
+        assert!(!c.supports_user_input);
+    }
+
+    #[test]
+    fn usage_snapshot_default_new_fields() {
+        let u = UsageSnapshot::default();
+        assert_eq!(u.cache_write_tokens, 0);
+        assert_eq!(u.context_window, None);
+        assert_eq!(u.context_used, None);
+    }
+
+    struct StubAdapter {
+        sent: Vec<String>,
+        interrupted: Vec<SessionId>,
+    }
+
+    impl HarnessAdapter for StubAdapter {
+        fn kind(&self) -> HarnessId {
+            HarnessId::Claude
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn start_session(&mut self, _cfg: SessionConfig) -> Result<SessionHandle, HarnessError> {
+            Ok(SessionHandle {
+                id: SessionId("stub".into()),
+            })
+        }
+        fn send_prompt(&mut self, _id: &SessionId, text: &str) -> Result<(), HarnessError> {
+            self.sent.push(text.to_string());
+            Ok(())
+        }
+        fn set_model(&mut self, _id: &SessionId, _model: &str) -> Result<(), HarnessError> {
+            Ok(())
+        }
+        fn set_effort(&mut self, _id: &SessionId, _effort: Effort) -> Result<(), HarnessError> {
+            Ok(())
+        }
+        fn set_mode(&mut self, _id: &SessionId, _mode: Mode) -> Result<(), HarnessError> {
+            Ok(())
+        }
+        fn respond_approval(
+            &mut self,
+            _id: &SessionId,
+            _req_id: &str,
+            _decision: Approval,
+        ) -> Result<(), HarnessError> {
+            Ok(())
+        }
+        fn interrupt(&mut self, id: &SessionId) -> Result<(), HarnessError> {
+            self.interrupted.push(id.clone());
+            Ok(())
+        }
+        fn poll_events(&mut self) -> Vec<HarnessEvent> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn trait_default_methods_unsupported() {
+        let mut a = StubAdapter {
+            sent: Vec::new(),
+            interrupted: Vec::new(),
+        };
+        let id = SessionId("s1".into());
+        assert!(matches!(a.compact(&id), Err(HarnessError::Unsupported(_))));
+        assert!(matches!(a.fork(&id), Err(HarnessError::Unsupported(_))));
+        assert!(matches!(
+            a.rollback(&id, 1),
+            Err(HarnessError::Unsupported(_))
+        ));
+        assert!(matches!(
+            a.read_rate_limits(&id),
+            Err(HarnessError::Unsupported(_))
+        ));
+        assert!(matches!(
+            a.respond_user_input(&id, "r1", "{}"),
+            Err(HarnessError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn trait_default_steer_and_stop_delegate() {
+        let mut a = StubAdapter {
+            sent: Vec::new(),
+            interrupted: Vec::new(),
+        };
+        let id = SessionId("s1".into());
+        a.steer(&id, "hello").unwrap();
+        assert_eq!(a.sent, vec!["hello".to_string()]);
+        a.stop(&id).unwrap();
+        assert_eq!(a.interrupted, vec![id]);
     }
 
     #[test]

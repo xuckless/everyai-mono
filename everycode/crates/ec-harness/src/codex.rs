@@ -17,15 +17,46 @@
 //! `poll_events` converts each `Usage` into a per-event delta (see
 //! `CodexAdapter::usage_delta`) before pushing it out, so accumulating
 //! consumers never double-count Codex's cumulative numbers.
+//!
+//! Phase 5.3 schema facts (verified against codex-cli 0.174.0's
+//! `generate-json-schema`):
+//! - `thread/start`, `thread/resume` and `thread/fork` take approval as
+//!   `approvalPolicy` and sandbox as `"sandbox": SandboxMode` — a STRING
+//!   enum (`read-only|workspace-write|danger-full-access`), NOT a
+//!   `sandboxPolicy` object. The object form (`{"type":"workspaceWrite"}`
+//!   etc., `SandboxPolicy`) appears only on `turn/start`.
+//! - `model/list` takes `{cursor?,includeHidden?,limit?,modelProvider?}`
+//!   (all optional) and returns `{data:[{id,displayName,model,…}],
+//!   nextCursor}`.
+//! - `thread/compact/start {threadId}` returns `{}`; completion arrives as
+//!   the `thread/compacted` notification `{threadId,turnId}`
+//!   (`ContextCompactedNotification`, marked deprecated in favour of the
+//!   `contextCompaction` item — both are mapped to `Compacted` here).
+//! - There is NO `thread/rollback`/`numTurns` in this protocol version:
+//!   turn-count rollback is `thread/revert {threadId,beforeTurnId}`
+//!   (replaces history with the prefix before one turn), answered by
+//!   `ThreadRevertResponse{thread,…}`; `thread/reverted {threadId}` also
+//!   exists but carries no turn count.
+//! - `turn/steer` requires `{threadId, expectedTurnId, input}` —
+//!   `expectedTurnId` is a precondition on the active turn; `input` items
+//!   are `UserInput` (`{"type":"text","text":…}` like `turn/start`).
+//! - `account/rateLimits/read {}` returns
+//!   `{rateLimits:{primary,secondary:{usedPercent,resetsAt(int64|null),
+//!   windowDurationMins}},…}` (`GetAccountRateLimitsResponse`).
+//! - `thread/tokenUsage/updated` params carry `tokenUsage:
+//!   ThreadTokenUsage{last,total,modelContextWindow(int64|null)}` —
+//!   `modelContextWindow` is a sibling of `last`/`total`, and each
+//!   `TokenUsageBreakdown` carries `cacheWriteInputTokens`.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::process::Process;
 use crate::{
     Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
-    SessionConfig, SessionHandle, SessionId, UsageSnapshot,
+    ModelInfo, RateWindow, SessionConfig, SessionHandle, SessionId, UsageSnapshot,
 };
 
 /// Codex client state machine (one explicit value).
@@ -45,12 +76,103 @@ fn s(v: &Value, key: &str) -> String {
         .to_owned()
 }
 
-fn approval_policy(mode: Mode) -> &'static str {
-    // Verified `AskForApproval` enum spellings (see module header).
+/// `(approvalPolicy, sandbox)` for a mode — the two knobs are set
+/// separately at thread start (verified spellings, see module header):
+/// `AskForApproval` strings for the first, `SandboxMode` strings for the
+/// second. `Plan` differs from `Ask`/`AutoEdit` only in the sandbox.
+fn mode_policies(mode: Mode) -> (&'static str, &'static str) {
     match mode {
-        Mode::Ask | Mode::AutoEdit | Mode::Plan => "on-request",
-        Mode::FullAuto => "never",
+        Mode::Ask | Mode::AutoEdit => ("on-request", "workspace-write"),
+        Mode::Plan => ("on-request", "read-only"),
+        Mode::FullAuto => ("never", "danger-full-access"),
     }
+}
+
+/// Thread id from a `thread/start|resume|fork` result (`thread.id`, with a
+/// flat `threadId` fallback for shapes tests/fixtures use).
+fn thread_id_from(result: &Value) -> Option<String> {
+    result
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            let t = s(result, "threadId");
+            (!t.is_empty()).then_some(t)
+        })
+}
+
+/// `model/list` result → `Catalog` event (`data[].id`/`displayName`/`model`
+/// per schema; first non-empty of displayName/id/model labels each entry,
+/// entries with no usable id are skipped).
+fn catalog_from(result: &Value) -> HarnessEvent {
+    let models = result
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|data| {
+            data.iter()
+                .filter_map(|m| {
+                    let id = [s(m, "id"), s(m, "model")]
+                        .into_iter()
+                        .find(|x| !x.is_empty())?;
+                    let label = [s(m, "displayName"), id.clone()]
+                        .into_iter()
+                        .find(|x| !x.is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    Some(ModelInfo { id, label })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    HarnessEvent::Catalog {
+        models,
+        modes: Vec::new(),
+        commands: Vec::new(),
+        config_options: Vec::new(),
+    }
+}
+
+/// `account/rateLimits/read` result → `RateLimits` event. Each present,
+/// non-null `primary`/`secondary` window becomes a row; `resetsAt` (unix
+/// seconds) is kept as its raw seconds string.
+fn rate_limits_from(result: &Value) -> Option<HarnessEvent> {
+    let snap = result.get("rateLimits").unwrap_or(result);
+    if !snap.is_object() {
+        return None;
+    }
+    let windows = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|label| {
+            let w = snap.get(label).filter(|w| !w.is_null())?;
+            let resets_at = match w.get("resetsAt") {
+                None | Some(Value::Null) => None,
+                Some(v) => v
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .or_else(|| v.as_f64().map(|n| (n as i64).to_string()))
+                    .or_else(|| v.as_str().map(str::to_owned)),
+            };
+            Some(RateWindow {
+                label: label.to_owned(),
+                used_percent: w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0),
+                resets_at,
+            })
+        })
+        .collect();
+    Some(HarnessEvent::RateLimits { windows })
+}
+
+/// Turn to revert before, for a turn-count rollback over the turns this
+/// adapter has seen: rewinding `n` turns of `[t1, t2, t3]` reverts before
+/// `t(4-n)` (`thread/revert` semantics). `None` when `n` is 0 or exceeds
+/// the known history.
+fn rollback_before_turn(turn_ids: &[String], turns: u32) -> Option<String> {
+    let idx = turn_ids.len().checked_sub(turns as usize)?;
+    if turns == 0 {
+        return None;
+    }
+    turn_ids.get(idx).cloned()
 }
 
 fn usage_from(v: &Value) -> Option<UsageSnapshot> {
@@ -67,19 +189,35 @@ fn usage_from(v: &Value) -> Option<UsageSnapshot> {
         .or_else(|| v.get("tokenUsage"))
         .unwrap_or(v);
     let pick = |k: &str| node.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let (p, c, cached) = (
+    let (p, c, cached, cache_write) = (
         pick("inputTokens"),
         pick("outputTokens"),
         pick("cachedInputTokens"),
+        pick("cacheWriteInputTokens"),
     );
     if p == 0 && c == 0 && cached == 0 && node.get("inputTokens").is_none() {
         return None;
     }
+    // `modelContextWindow` sits inside `tokenUsage`, sibling of
+    // `last`/`total` (verified — see module header), not inside the
+    // breakdown `node` was picked from.
+    let context_window = v
+        .get("tokenUsage")
+        .and_then(|t| t.get("modelContextWindow"))
+        .or_else(|| v.get("modelContextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0);
     Some(UsageSnapshot {
         prompt_tokens: p,
         completion_tokens: c,
         cached_tokens: cached,
+        cache_write_tokens: cache_write,
         cost_usd: None,
+        context_window,
+        // Point-in-time context in use = cumulative input tokens of the
+        // snapshot this came from (pre-delta value; `usage_delta` carries
+        // it through unchanged rather than differencing it).
+        context_used: Some(p),
     })
 }
 
@@ -117,7 +255,14 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
                 let kind = s(item, "type");
                 // Message items stream as deltas; only real tools surface here.
                 const MESSAGE_KINDS: &[&str] = &["agentMessage", "reasoning", "userMessage"];
-                if !kind.is_empty() && !MESSAGE_KINDS.contains(&kind.as_str()) {
+                // Current compaction signal (the `thread/compacted`
+                // notification is deprecated in its favour): surface the
+                // completion, not a tool row.
+                if kind == "contextCompaction" {
+                    if method == "item/completed" {
+                        out.push(HarnessEvent::Compacted {});
+                    }
+                } else if !kind.is_empty() && !MESSAGE_KINDS.contains(&kind.as_str()) {
                     let title = {
                         let cmd = item
                             .get("command")
@@ -159,6 +304,9 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
                 out.push(HarnessEvent::Usage(u));
             }
         }
+        // Verified completion notification for `thread/compact/start`
+        // (`{threadId, turnId}`); deprecated but still in the schema.
+        "thread/compacted" => out.push(HarnessEvent::Compacted {}),
         "turn/completed" => {
             let turn = params.get("turn").cloned().unwrap_or(Value::Null);
             if let Some(u) = usage_from(&turn) {
@@ -259,6 +407,12 @@ pub struct CodexAdapter {
     /// cost). `usage_delta` diffs each new cumulative snapshot against
     /// this; reset to zero when the thread id changes.
     prev_usage: UsageSnapshot,
+    /// Turn ids seen on this thread, in order (for `thread/revert`
+    /// rollbacks, which address turns by id — see `rollback_before_turn`).
+    turn_ids: Vec<String>,
+    /// Thread id for which `model/list` was already requested (the
+    /// catalog is asked for once per thread, when it becomes Ready).
+    catalog_for: Option<String>,
 }
 
 impl CodexAdapter {
@@ -282,6 +436,8 @@ impl CodexAdapter {
             pending_approvals: HashMap::new(),
             emitted_started: None,
             prev_usage: UsageSnapshot::default(),
+            turn_ids: Vec::new(),
+            catalog_for: None,
         }
     }
 
@@ -292,13 +448,21 @@ impl CodexAdapter {
     /// its delta is the current value itself. Cost is always `None` —
     /// Codex usage carries no cost. `prev_usage` then becomes `cur`, so
     /// the next delta is measured from the reset point.
+    ///
+    /// `context_window`/`context_used` are point-in-time, not cumulative,
+    /// so they are never differenced: the delta carries through the
+    /// latest cumulative snapshot's values, falling back to the previous
+    /// snapshot's when the newest one doesn't report them.
     fn usage_delta(&mut self, u: UsageSnapshot) -> UsageSnapshot {
         let comp = |cur: u64, prev: u64| if cur < prev { cur } else { cur - prev };
         let delta = UsageSnapshot {
             prompt_tokens: comp(u.prompt_tokens, self.prev_usage.prompt_tokens),
             completion_tokens: comp(u.completion_tokens, self.prev_usage.completion_tokens),
             cached_tokens: comp(u.cached_tokens, self.prev_usage.cached_tokens),
+            cache_write_tokens: comp(u.cache_write_tokens, self.prev_usage.cache_write_tokens),
             cost_usd: None,
+            context_window: u.context_window.or(self.prev_usage.context_window),
+            context_used: u.context_used.or(self.prev_usage.context_used),
         };
         self.prev_usage = u;
         delta
@@ -369,16 +533,7 @@ impl CodexAdapter {
     }
 
     fn on_thread_result(&mut self, result: &Value, out: &mut Vec<HarnessEvent>) {
-        let tid = result
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|t| !t.is_empty())
-            .or_else(|| {
-                let t = s(result, "threadId");
-                (!t.is_empty()).then_some(t)
-            });
-        match tid {
+        match thread_id_from(result) {
             Some(tid) => {
                 // A different thread restarts cumulative usage counters.
                 if self.thread_id.as_deref() != Some(tid.as_str()) {
@@ -387,6 +542,7 @@ impl CodexAdapter {
                 self.thread_id = Some(tid.clone());
                 self.state = CodexState::Ready;
                 self.push_started(&tid, out);
+                self.maybe_request_catalog();
                 self.flush_prompt(out);
             }
             None => {
@@ -396,6 +552,62 @@ impl CodexAdapter {
                 self.state = CodexState::Closed;
             }
         }
+    }
+
+    /// Ask for the model catalog once per Ready thread (`model/list`,
+    /// purpose `"models"`; the result becomes a `Catalog` event in
+    /// `poll_events`). A failed send is dropped silently — the catalog is
+    /// best-effort and an older server without `model/list` must not spam
+    /// errors on every poll.
+    fn maybe_request_catalog(&mut self) {
+        if self.state != CodexState::Ready {
+            return;
+        }
+        let Some(tid) = self.thread_id.clone() else {
+            return;
+        };
+        if self.catalog_for.as_deref() == Some(tid.as_str()) {
+            return;
+        }
+        self.catalog_for = Some(tid);
+        let _ = self.call("model/list", json!({}), "models");
+    }
+
+    /// Remember a turn id (in order, once) for `thread/revert` rollbacks.
+    fn record_turn(&mut self, id: &str) {
+        if !id.is_empty() && !self.turn_ids.iter().any(|t| t == id) {
+            self.turn_ids.push(id.to_owned());
+        }
+    }
+
+    /// `thread/fork` result: adopt the new thread. The forked thread
+    /// restarts cumulative usage counters and turn history; the new id
+    /// reaches callers as `SessionStarted` (the synchronous `fork()` call
+    /// can only return the pre-fork id — see there).
+    fn on_fork_result(&mut self, result: &Value, out: &mut Vec<HarnessEvent>) {
+        match thread_id_from(result) {
+            Some(tid) => {
+                self.thread_id = Some(tid.clone());
+                self.prev_usage = UsageSnapshot::default();
+                self.turn_id = None;
+                self.turn_ids.clear();
+                self.catalog_for = None;
+                self.state = CodexState::Ready;
+                self.push_started(&tid, out);
+                self.maybe_request_catalog();
+            }
+            None => out.push(HarnessEvent::Error {
+                message: "thread/fork result has no thread id".into(),
+            }),
+        }
+    }
+
+    /// Successful `thread/revert`: drop the rewound turns from the known
+    /// history and report the rewind.
+    fn on_rollback_result(&mut self, turns: u32, out: &mut Vec<HarnessEvent>) {
+        let keep = self.turn_ids.len().saturating_sub(turns as usize);
+        self.turn_ids.truncate(keep);
+        out.push(HarnessEvent::Rewound { turns });
     }
 }
 
@@ -411,6 +623,12 @@ impl HarnessAdapter for CodexAdapter {
             supports_usage: true,
             supports_resume: true,
             supports_approvals: true,
+            supports_compact: true,
+            supports_fork: true,
+            supports_rollback: true,
+            supports_steer: true,
+            supports_rate_limits: true,
+            supports_user_input: false,
         }
     }
 
@@ -486,10 +704,13 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+        // No live setter for approval policy exists in the protocol: the
+        // stored mode is applied (approvalPolicy + sandbox) the next time
+        // a thread is started/resumed/forked.
         self.mode = mode;
         self.notices.push(HarnessEvent::Notice {
             message: format!(
-                "mode {} applies to next thread (approvalPolicy is set at thread start)",
+                "mode {} applies to next thread (approvalPolicy and sandbox are set at thread start)",
                 mode.as_str()
             ),
         });
@@ -525,6 +746,111 @@ impl HarnessAdapter for CodexAdapter {
             params["turnId"] = json!(t);
         }
         self.send(json!({"jsonrpc":"2.0","method":"turn/interrupt","params":params}))
+    }
+
+    fn compact(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        let tid = self.thread_id.clone().ok_or(HarnessError::NotStarted)?;
+        // Completion does not arrive on this result (empty per schema) but
+        // as the `thread/compacted` notification / `contextCompaction`
+        // item, mapped to `Compacted` in `parse_line`.
+        self.call("thread/compact/start", json!({"threadId": tid}), "compact")?;
+        Ok(())
+    }
+
+    fn fork(&mut self, _id: &SessionId) -> Result<SessionId, HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        let tid = self.thread_id.clone().ok_or(HarnessError::NotStarted)?;
+        let (approval, sandbox) = mode_policies(self.mode);
+        self.call(
+            "thread/fork",
+            json!({"threadId": tid, "approvalPolicy": approval, "sandbox": sandbox}),
+            "fork",
+        )?;
+        // The new thread id only arrives with the async result (handled in
+        // `poll_events`/`on_fork_result`, which emits `SessionStarted` for
+        // it); synchronously, return the pre-fork id as the handle.
+        Ok(SessionId(self.thread_id.clone().unwrap_or_default()))
+    }
+
+    fn rollback(&mut self, _id: &SessionId, turns: u32) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        let tid = self.thread_id.clone().ok_or(HarnessError::NotStarted)?;
+        // Verified protocol (codex-cli 0.174.0) has no turn-count rollback:
+        // `thread/revert` addresses the turn to revert before, so resolve
+        // the count against the turns this adapter has seen. The count
+        // rides in the purpose string so the async result can emit
+        // `Rewound { turns }`.
+        let Some(before) = rollback_before_turn(&self.turn_ids, turns) else {
+            return Err(HarnessError::Other(format!(
+                "cannot rollback {turns} turn(s): {} turn(s) known",
+                self.turn_ids.len()
+            )));
+        };
+        self.call(
+            "thread/revert",
+            json!({"threadId": tid, "beforeTurnId": before}),
+            &format!("rollback:{turns}"),
+        )?;
+        Ok(())
+    }
+
+    fn steer(&mut self, _id: &SessionId, text: &str) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        // `turn/steer` requires `expectedTurnId` (verified precondition on
+        // the active turn). With no active turn, fall back to queueing a
+        // normal prompt through the existing flush mechanism.
+        if let (Some(tid), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) {
+            self.call(
+                "turn/steer",
+                json!({
+                    "threadId": tid,
+                    "expectedTurnId": turn,
+                    "input": [{"type": "text", "text": text}],
+                }),
+                "steer",
+            )?;
+            return Ok(());
+        }
+        if self.queued_prompt.is_some() {
+            return Err(HarnessError::Other("codex prompt already queued".into()));
+        }
+        self.queued_prompt = Some(text.to_owned());
+        let mut scratch = Vec::new();
+        self.flush_prompt(&mut scratch);
+        self.notices.extend(scratch);
+        Ok(())
+    }
+
+    fn read_rate_limits(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        self.call("account/rateLimits/read", json!({}), "rate_limits")?;
+        Ok(())
+    }
+
+    fn stop(&mut self, id: &SessionId) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        if self.turn_id.is_some() {
+            self.interrupt(id)?;
+        }
+        if let Some(p) = self.proc.as_mut() {
+            p.terminate_graceful(Duration::from_millis(500));
+        }
+        self.turn_id = None;
+        self.state = CodexState::Closed;
+        Ok(())
     }
 
     fn poll_events(&mut self) -> Vec<HarnessEvent> {
@@ -563,12 +889,24 @@ impl HarnessAdapter for CodexAdapter {
                     continue;
                 }
                 let result = v.get("result").cloned().unwrap_or(Value::Null);
+                // Rollback purposes carry their turn count (`rollback:N`)
+                // so the result can emit `Rewound { turns: N }`.
+                if let Some(turns) = purpose
+                    .as_deref()
+                    .and_then(|p| p.strip_prefix("rollback:"))
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    self.on_rollback_result(turns, &mut out);
+                    continue;
+                }
                 match purpose.as_deref() {
                     Some("initialize") => {
                         self.state = CodexState::ThreadStarting;
+                        let (approval, sandbox) = mode_policies(self.mode);
                         let mut params = json!({
                             "cwd": self.cwd,
-                            "approvalPolicy": approval_policy(self.mode),
+                            "approvalPolicy": approval,
+                            "sandbox": sandbox,
                         });
                         if let Some(m) = &self.model {
                             params["model"] = json!(m);
@@ -581,16 +919,35 @@ impl HarnessAdapter for CodexAdapter {
                         }
                     }
                     Some("thread") => self.on_thread_result(&result, &mut out),
-                    Some("turn_start") => {
-                        if let Some(t) = result.pointer("/turn/id").and_then(Value::as_str) {
+                    Some("fork") => self.on_fork_result(&result, &mut out),
+                    Some("models") => out.push(catalog_from(&result)),
+                    Some("rate_limits") => {
+                        if let Some(ev) = rate_limits_from(&result) {
+                            out.push(ev);
+                        }
+                    }
+                    Some("turn_start") | Some("steer") => {
+                        if let Some(t) = result
+                            .pointer("/turn/id")
+                            .or_else(|| result.get("turnId"))
+                            .and_then(Value::as_str)
+                        {
+                            self.record_turn(t);
                             self.turn_id = Some(t.to_owned());
                         }
                     }
+                    // `compact` results are empty; completion is the
+                    // `thread/compacted` notification (see `parse_line`).
                     _ => {}
                 }
                 continue;
             }
             // Notification.
+            if (method == "turn/started" || method == "turn/completed")
+                && let Some(t) = v.pointer("/params/turn/id").and_then(Value::as_str)
+            {
+                self.record_turn(t);
+            }
             if method == "turn/completed" {
                 self.turn_id = None;
             }
@@ -602,6 +959,7 @@ impl HarnessAdapter for CodexAdapter {
                 if self.state == CodexState::ThreadStarting {
                     self.state = CodexState::Ready;
                     self.push_started(id, &mut out);
+                    self.maybe_request_catalog();
                     self.flush_prompt(&mut out);
                     continue;
                 }
@@ -674,7 +1032,10 @@ mod tests {
                 prompt_tokens: 120,
                 completion_tokens: 30,
                 cached_tokens: 100,
+                cache_write_tokens: 0,
                 cost_usd: None,
+                context_window: None,
+                context_used: Some(120),
             })]
         );
         let done = parse_line(
@@ -723,9 +1084,17 @@ mod tests {
     }
 
     #[test]
-    fn approval_policy_mapping() {
-        assert_eq!(approval_policy(Mode::Ask), "on-request");
-        assert_eq!(approval_policy(Mode::FullAuto), "never");
+    fn mode_policies_table() {
+        // (approvalPolicy, sandbox) per verified schema spellings.
+        let cases = [
+            (Mode::Ask, ("on-request", "workspace-write")),
+            (Mode::AutoEdit, ("on-request", "workspace-write")),
+            (Mode::Plan, ("on-request", "read-only")),
+            (Mode::FullAuto, ("never", "danger-full-access")),
+        ];
+        for (mode, want) in cases {
+            assert_eq!(mode_policies(mode), want, "{}", mode.as_str());
+        }
     }
 
     #[test]
@@ -764,7 +1133,10 @@ mod tests {
                 prompt_tokens: p,
                 completion_tokens: c,
                 cached_tokens: t,
+                cache_write_tokens: 0,
                 cost_usd: cost,
+                context_window: None,
+                context_used: None,
             }
         }
         // (cumulative input, expected delta): 100 -> 150 -> 150 emits
@@ -790,7 +1162,10 @@ mod tests {
                 prompt_tokens: p,
                 completion_tokens: 0,
                 cached_tokens: 0,
+                cache_write_tokens: 0,
                 cost_usd: None,
+                context_window: None,
+                context_used: None,
             }
         }
         let mut a = CodexAdapter::new(Some("codex"));
@@ -818,7 +1193,10 @@ mod tests {
                 prompt_tokens: 200,
                 completion_tokens: 40,
                 cached_tokens: 60,
+                cache_write_tokens: 0,
                 cost_usd: None,
+                context_window: None,
+                context_used: Some(200),
             })]
         );
         // Without `total`, fall back to `last`.
@@ -831,7 +1209,10 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 2,
                 cached_tokens: 3,
+                cache_write_tokens: 0,
                 cost_usd: None,
+                context_window: None,
+                context_used: Some(10),
             })]
         );
     }
@@ -843,6 +1224,226 @@ mod tests {
         );
         assert!(
             matches!(&ev[0], HarnessEvent::ToolCall { id, kind, status, .. } if id=="i9" && kind=="commandExecution" && status=="running")
+        );
+    }
+
+    #[test]
+    fn capabilities_advertise_phase53_surface() {
+        let c = CodexAdapter::new(Some("codex")).capabilities();
+        assert!(c.supports_compact && c.supports_fork && c.supports_rollback);
+        assert!(c.supports_steer && c.supports_rate_limits && c.supports_usage);
+        assert!(!c.supports_user_input);
+    }
+
+    #[test]
+    fn catalog_from_model_list_result() {
+        // Verified `model/list` result shape: data[].{id,displayName,model}.
+        let ev = catalog_from(&json!({
+            "data": [
+                {"id": "gpt-5-codex", "displayName": "GPT-5 Codex", "model": "gpt-5-codex"},
+                {"id": "gpt-5", "displayName": "", "model": "gpt-5"},
+                {"model": "only-model"},
+                {"displayName": "no id at all"},
+            ],
+            "nextCursor": null,
+        }));
+        assert_eq!(
+            ev,
+            HarnessEvent::Catalog {
+                models: vec![
+                    ModelInfo {
+                        id: "gpt-5-codex".into(),
+                        label: "GPT-5 Codex".into(),
+                    },
+                    ModelInfo {
+                        id: "gpt-5".into(),
+                        label: "gpt-5".into(),
+                    },
+                    ModelInfo {
+                        id: "only-model".into(),
+                        label: "only-model".into(),
+                    },
+                ],
+                modes: vec![],
+                commands: vec![],
+                config_options: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn rate_limits_from_result() {
+        // Verified `account/rateLimits/read` result shape.
+        let cases: &[(Value, Option<Vec<RateWindow>>)] = &[
+            (
+                json!({"rateLimits": {
+                    "primary": {"usedPercent": 42, "resetsAt": 1893456000, "windowDurationMins": 300},
+                    "secondary": {"usedPercent": 7, "resetsAt": null}
+                }}),
+                Some(vec![
+                    RateWindow {
+                        label: "primary".into(),
+                        used_percent: 42.0,
+                        resets_at: Some("1893456000".into()),
+                    },
+                    RateWindow {
+                        label: "secondary".into(),
+                        used_percent: 7.0,
+                        resets_at: None,
+                    },
+                ]),
+            ),
+            (
+                json!({"rateLimits": {"primary": {"usedPercent": 0, "resetsAt": null}, "secondary": null}}),
+                Some(vec![RateWindow {
+                    label: "primary".into(),
+                    used_percent: 0.0,
+                    resets_at: None,
+                }]),
+            ),
+            (json!({}), Some(vec![])),
+            (json!("nope"), None),
+        ];
+        for (i, (result, want)) in cases.iter().enumerate() {
+            let got = match rate_limits_from(result) {
+                Some(HarnessEvent::RateLimits { windows }) => Some(windows),
+                Some(_) => panic!("case {i}: not a RateLimits event"),
+                None => None,
+            };
+            assert_eq!(got.as_ref(), want.as_ref(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn compact_completion_parses_to_compacted() {
+        // Verified notification: `thread/compacted {threadId, turnId}`.
+        let ev = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"thr_1","turnId":"turn_9"}}"#,
+        );
+        assert_eq!(ev, vec![HarnessEvent::Compacted {}]);
+        // Current signal: a completed `contextCompaction` item; the
+        // started half must not surface as a tool row either.
+        let started = parse_line(
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"i1","type":"contextCompaction"}}}"#,
+        );
+        assert!(started.is_empty(), "started: {started:?}");
+        let done = parse_line(
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"i1","type":"contextCompaction"}}}"#,
+        );
+        assert_eq!(done, vec![HarnessEvent::Compacted {}]);
+    }
+
+    #[test]
+    fn rollback_before_turn_table() {
+        let ids: Vec<String> = ["t1", "t2", "t3"].iter().map(|s| s.to_string()).collect();
+        let cases: &[(u32, Option<&str>)] = &[
+            (0, None),
+            (1, Some("t3")),
+            (2, Some("t2")),
+            (3, Some("t1")),
+            (4, None),
+        ];
+        for (turns, want) in cases {
+            assert_eq!(
+                rollback_before_turn(&ids, *turns).as_deref(),
+                *want,
+                "turns={turns}"
+            );
+        }
+        assert_eq!(rollback_before_turn(&[], 1), None);
+    }
+
+    #[test]
+    fn fork_result_adopts_new_thread_and_resets_usage() {
+        let mut a = CodexAdapter::new(Some("codex"));
+        a.thread_id = Some("thr_1".into());
+        a.turn_ids = vec!["t1".into()];
+        a.prev_usage = UsageSnapshot {
+            prompt_tokens: 500,
+            ..UsageSnapshot::default()
+        };
+        let mut out = Vec::new();
+        a.on_fork_result(&json!({"thread": {"id": "thr_2"}}), &mut out);
+        assert_eq!(a.thread_id.as_deref(), Some("thr_2"));
+        assert_eq!(a.prev_usage, UsageSnapshot::default());
+        assert!(a.turn_ids.is_empty() && a.turn_id.is_none());
+        assert_eq!(a.state, CodexState::Ready);
+        assert!(
+            out.iter()
+                .any(|ev| matches!(ev, HarnessEvent::SessionStarted { id } if id.0 == "thr_2")),
+            "{out:?}"
+        );
+        // A fork result without a thread id is an error, never a Panic.
+        let mut out = Vec::new();
+        a.on_fork_result(&json!({}), &mut out);
+        assert!(matches!(out[0], HarnessEvent::Error { .. }), "{out:?}");
+        assert_eq!(
+            thread_id_from(&json!({"threadId": "flat"})).as_deref(),
+            Some("flat")
+        );
+    }
+
+    #[test]
+    fn rollback_result_truncates_history_and_emits_rewound() {
+        let mut a = CodexAdapter::new(Some("codex"));
+        a.turn_ids = vec!["t1".into(), "t2".into(), "t3".into()];
+        let mut out = Vec::new();
+        a.on_rollback_result(2, &mut out);
+        assert_eq!(a.turn_ids, vec!["t1".to_string()]);
+        assert_eq!(out, vec![HarnessEvent::Rewound { turns: 2 }]);
+    }
+
+    #[test]
+    fn token_usage_carries_context_window_and_cache_write() {
+        // Verified shape: `modelContextWindow` is a sibling of
+        // `last`/`total` inside `tokenUsage`.
+        let u = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thr_1","turnId":"turn_1","tokenUsage":{"modelContextWindow":272000,"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":3,"cacheWriteInputTokens":1,"totalTokens":12},"total":{"inputTokens":200,"outputTokens":40,"cachedInputTokens":60,"cacheWriteInputTokens":55,"totalTokens":240}}}}"#,
+        );
+        assert_eq!(
+            u,
+            vec![HarnessEvent::Usage(UsageSnapshot {
+                prompt_tokens: 200,
+                completion_tokens: 40,
+                cached_tokens: 60,
+                cache_write_tokens: 55,
+                cost_usd: None,
+                context_window: Some(272000),
+                context_used: Some(200),
+            })]
+        );
+    }
+
+    #[test]
+    fn usage_delta_preserves_context_fields_from_latest_snapshot() {
+        fn snap(p: u64, cache_write: u64, window: Option<u64>, used: Option<u64>) -> UsageSnapshot {
+            UsageSnapshot {
+                prompt_tokens: p,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                cache_write_tokens: cache_write,
+                cost_usd: None,
+                context_window: window,
+                context_used: used,
+            }
+        }
+        let mut a = CodexAdapter::new(Some("codex"));
+        // First snapshot: context fields ride through the delta unchanged.
+        assert_eq!(
+            a.usage_delta(snap(100, 10, Some(200_000), Some(80))),
+            snap(100, 10, Some(200_000), Some(80))
+        );
+        // Second: cache-write diffs like other components; a missing
+        // context_window keeps the latest known one, context_used moves
+        // to the newest cumulative input total (never differenced).
+        assert_eq!(
+            a.usage_delta(snap(150, 25, None, Some(140))),
+            snap(50, 15, Some(200_000), Some(140))
+        );
+        // A newer explicit window replaces the preserved one.
+        assert_eq!(
+            a.usage_delta(snap(150, 25, Some(128_000), Some(140))),
+            snap(0, 0, Some(128_000), Some(140))
         );
     }
 }

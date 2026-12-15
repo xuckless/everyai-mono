@@ -12,7 +12,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STDERR_RING_LEN: usize = 50;
 const STDERR_LINE_MAX: usize = 500;
@@ -142,6 +142,12 @@ impl Process {
         lock(&self.stderr_ring).iter().cloned().collect()
     }
 
+    /// OS pid of the child, if it has not been consumed by
+    /// [`wait_status`](Self::wait_status) / [`kill`](Self::kill) yet.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     pub fn try_wait(&mut self) -> Option<Result<ExitStatus, String>> {
         let child = self.child.as_mut()?;
         match child.try_wait() {
@@ -151,10 +157,86 @@ impl Process {
         }
     }
 
+    /// Gracefully terminate the child, then force-kill it if it does not
+    /// exit within `grace`. (TODO §5.7 process reaper.)
+    ///
+    /// Contract for adapter `stop()` impls: call this instead of
+    /// [`kill`](Self::kill) so a harness child (Codex app-server,
+    /// bidirectional Claude, ACP agent, …) gets a chance to flush state
+    /// and shut down cleanly — e.g. siblings use
+    /// `terminate_graceful(Duration::from_millis(500))` on stop.
+    ///
+    /// - Unix: send `SIGINT` to the child pid (`/bin/kill -INT <pid>`,
+    ///   std-only, no libc dep; spawn failure ignored), then poll
+    ///   `try_wait` every 10 ms until the child exits or `grace` elapses.
+    ///   On timeout escalate to `Child::kill` (SIGKILL) and reap.
+    /// - Non-Unix: `Child::kill` + reap immediately; `grace` is unused.
+    ///
+    /// Idempotent: safe to call twice, after the child already exited, or
+    /// with no child. An already-exited child is never signalled (its pid
+    /// may have been reused). The child is left in place with its exit
+    /// status cached by std, so [`try_wait`](Self::try_wait) /
+    /// [`wait_status`](Self::wait_status) still report it afterwards;
+    /// stdin is closed.
+    pub fn terminate_graceful(&mut self, grace: Duration) {
+        #[cfg(not(unix))]
+        let _ = grace;
+        if self.child.is_none() {
+            self.stdin = None;
+            return;
+        }
+        // Already exited (and reaped by try_wait): never signal its pid.
+        let already_exited = match self.child.as_mut().expect("child checked").try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => false,
+        };
+        if already_exited {
+            self.stdin = None;
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            let pid = self.pid().expect("child checked");
+            let _ = Command::new("/bin/kill")
+                .args(["-INT", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let start = Instant::now();
+            loop {
+                match self.child.as_mut().expect("child checked").try_wait() {
+                    Ok(Some(_)) => {
+                        self.stdin = None;
+                        return;
+                    }
+                    Ok(None) if start.elapsed() < grace => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    // Grace elapsed, or try_wait failed: escalate below.
+                    _ => break,
+                }
+            }
+        }
+
+        // Escalation (and the only path on non-Unix): SIGKILL via
+        // Child::kill, then reap in place so the status stays cached.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.stdin = None;
+    }
+
     /// Kill the child (if still running) and reap it.
     pub fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+            // Don't signal a pid std has already reaped (it may be reused).
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         }
         self.stdin = None;
@@ -169,6 +251,9 @@ impl Process {
 }
 
 impl Drop for Process {
+    /// Kill + reap any still-running child, so dropping an adapter (or
+    /// `Process` itself) without an explicit stop cannot leak a zombie
+    /// or orphan. No-op when the child already exited/was consumed.
     fn drop(&mut self) {
         self.kill();
     }
@@ -183,6 +268,187 @@ mod tests {
         match Process::spawn("everycode-no-such-binary-xyz", &[], Path::new("."), None) {
             Err(err) => assert!(err.contains("spawn"), "{err}"),
             Ok(_) => panic!("missing binary must not spawn"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn tmp_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "ec-harness-process-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn wait_until(mut pred: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if pred() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `kill -0` succeeds for live processes and zombies alike, fails
+    /// once reaped — a portable (macOS has no /proc) "pid is gone" check.
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_graceful_sigint_kills_sleep_before_grace() {
+        let mut p = Process::spawn("sleep", &["30"], Path::new("."), None).expect("spawn sleep");
+        let pid = p.pid().expect("pid");
+        let start = Instant::now();
+        p.terminate_graceful(Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert!(!pid_alive(pid), "pid {pid} should be reaped");
+        // sleep dies on SIGINT by default disposition.
+        match p.try_wait() {
+            Some(Ok(status)) => assert!(!status.success(), "status: {status}"),
+            other => panic!("expected exited status, got {other:?}"),
+        }
+        // Idempotent: a second call (after exit) is a fast no-op and the
+        // cached status is still reportable via wait_status.
+        let start = Instant::now();
+        p.terminate_graceful(Duration::from_millis(500));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(matches!(p.wait_status(), Some(Ok(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_graceful_sigint_runs_trap() {
+        // `ready` is only touched after the trap is installed, so waiting
+        // for it removes the spawn race. The trap exits 42: only SIGINT
+        // (not the SIGKILL escalation) can produce that status + file.
+        let int_file = tmp_path("int");
+        let ready_file = tmp_path("ready");
+        let script = format!(
+            "trap \"touch {}; exit 42\" INT; touch {}; while true; do sleep 0.05; done",
+            int_file.display(),
+            ready_file.display()
+        );
+        let mut p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
+        assert!(
+            wait_until(|| ready_file.exists(), Duration::from_secs(2)),
+            "trapper never became ready"
+        );
+        let pid = p.pid().expect("pid");
+        let start = Instant::now();
+        p.terminate_graceful(Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert!(int_file.exists(), "SIGINT trap did not run");
+        assert!(!pid_alive(pid));
+        match p.try_wait() {
+            Some(Ok(status)) => assert_eq!(status.code(), Some(42), "status: {status}"),
+            other => panic!("expected exit 42, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&int_file);
+        let _ = std::fs::remove_file(&ready_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_graceful_kills_sigint_ignoring_process_after_grace() {
+        let ready_file = tmp_path("ign-ready");
+        let script = format!(
+            "trap '' INT; touch {}; while true; do sleep 0.05; done",
+            ready_file.display()
+        );
+        let mut p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
+        assert!(
+            wait_until(|| ready_file.exists(), Duration::from_secs(2)),
+            "ignoring process never became ready"
+        );
+        let pid = p.pid().expect("pid");
+        let start = Instant::now();
+        p.terminate_graceful(Duration::from_millis(300));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "killed too early ({elapsed:?}); grace not honoured"
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert!(!pid_alive(pid));
+        match p.try_wait() {
+            // Killed by SIGKILL escalation: signalled, no exit code.
+            Some(Ok(status)) => assert_eq!(status.code(), None, "status: {status}"),
+            other => panic!("expected signalled exit, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&ready_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_kills_and_reaps_child() {
+        let pid_file = tmp_path("drop-pid");
+        let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+        let p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
+        let want = wait_until(
+            || {
+                std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_some()
+            },
+            Duration::from_secs(2),
+        );
+        assert!(want, "pid file never written");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read pid file")
+            .trim()
+            .parse()
+            .expect("pid file contents");
+        assert_eq!(p.pid(), Some(pid), "exec should keep the pid");
+        assert!(pid_alive(pid));
+        drop(p);
+        assert!(
+            wait_until(|| !pid_alive(pid), Duration::from_secs(2)),
+            "pid {pid} still alive after drop"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_graceful_after_exit_is_noop() {
+        let mut p = Process::spawn("true", &[], Path::new("."), None).expect("spawn true");
+        assert!(
+            wait_until(
+                || matches!(p.try_wait(), Some(Ok(_))),
+                Duration::from_secs(2)
+            ),
+            "true never exited"
+        );
+        let start = Instant::now();
+        p.terminate_graceful(Duration::from_secs(2));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "signalled a dead pid?"
+        );
+        match p.wait_status() {
+            Some(Ok(status)) => assert!(status.success(), "status: {status}"),
+            other => panic!("expected cached success, got {other:?}"),
         }
     }
 }

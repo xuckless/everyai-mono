@@ -75,4 +75,8 @@ impl HarnessAdapter for OpenCodeAdapter {
     fn poll_events(&mut self) -> Vec<HarnessEvent> {
         self.inner.poll_events()
     }
+
+    fn stop(&mut self, id: &SessionId) -> Result<(), HarnessError> {
+        self.inner.stop(id)
+    }
 }

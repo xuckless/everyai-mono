@@ -8,13 +8,15 @@
 //! OpenCode (`opencode acp`) and Antigravity (`agy acp`) both speak this.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::process::Process;
 use crate::{
-    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
-    SessionConfig, SessionHandle, SessionId,
+    Approval, Capabilities, CommandInfo, ConfigOptionInfo, Effort, HarnessAdapter, HarnessError,
+    HarnessEvent, HarnessId, Mode, ModelInfo, SessionConfig, SessionHandle, SessionId,
+    UsageSnapshot,
 };
 
 /// One explicit client state (no boolean soup).
@@ -96,6 +98,148 @@ fn content_text(update: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn num_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// `models.availableModels[]` → catalog models (`modelId`/`id`, `name` label).
+pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
+    let arr = result
+        .pointer("/models/availableModels")
+        .or_else(|| result.get("availableModels"))
+        .and_then(Value::as_array);
+    let Some(ms) = arr else { return Vec::new() };
+    ms.iter()
+        .filter_map(|m| {
+            let id = {
+                let x = s(m, "modelId");
+                if x.is_empty() { s(m, "id") } else { x }
+            };
+            if id.is_empty() {
+                return None;
+            }
+            let mut label = s(m, "name");
+            if label.is_empty() {
+                label = s(m, "label");
+            }
+            if label.is_empty() {
+                label = id.clone();
+            }
+            Some(ModelInfo { id, label })
+        })
+        .collect()
+}
+
+/// `modes.availableModes[]` ids (`id`/`modeId`).
+pub fn parse_modes(result: &Value) -> Vec<String> {
+    let arr = result
+        .pointer("/modes/availableModes")
+        .or_else(|| result.get("availableModes"))
+        .and_then(Value::as_array);
+    let Some(ms) = arr else { return Vec::new() };
+    ms.iter()
+        .map(|m| {
+            let id = s(m, "id");
+            if id.is_empty() { s(m, "modeId") } else { id }
+        })
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// `configOptions[]` → {id, option values}. Options are enum objects
+/// (`{value, name, …}`) in the ACP spec, plain strings in some agents.
+pub fn parse_config_options(result: &Value) -> Vec<ConfigOptionInfo> {
+    let Some(opts) = result.get("configOptions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    opts.iter()
+        .filter_map(|o| {
+            let id = {
+                let x = s(o, "id");
+                if x.is_empty() { s(o, "configId") } else { x }
+            };
+            if id.is_empty() {
+                return None;
+            }
+            let options = o
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|os| {
+                    os.iter()
+                        .filter_map(|v| match v {
+                            Value::String(x) => Some(x.clone()),
+                            _ => {
+                                let val = s(v, "value");
+                                if !val.is_empty() {
+                                    return Some(val);
+                                }
+                                let alt = s(v, "id");
+                                if !alt.is_empty() {
+                                    return Some(alt);
+                                }
+                                let n = s(v, "name");
+                                (!n.is_empty()).then_some(n)
+                            }
+                        })
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ConfigOptionInfo { id, options })
+        })
+        .collect()
+}
+
+/// Map a normalized mode onto an advertised ACP mode id: exact match first,
+/// then per-mode substring rules (plan→"plan", auto-edit→"accept",
+/// ask→"default" else first non-plan, full-auto→"bypass" else last).
+pub fn map_mode(want: &str, advertised: &[String]) -> Option<String> {
+    if advertised.iter().any(|m| m == want) {
+        return Some(want.to_owned());
+    }
+    let lower: Vec<String> = advertised.iter().map(|m| m.to_ascii_lowercase()).collect();
+    let first_contains = |needle: &str| {
+        advertised
+            .iter()
+            .zip(&lower)
+            .find(|(_, l)| l.contains(needle))
+            .map(|(a, _)| a.clone())
+    };
+    match want {
+        "plan" => first_contains("plan"),
+        "auto-edit" => first_contains("accept"),
+        "ask" => first_contains("default").or_else(|| {
+            advertised
+                .iter()
+                .zip(&lower)
+                .find(|(_, l)| !l.contains("plan"))
+                .map(|(a, _)| a.clone())
+        }),
+        "full-auto" => first_contains("bypass").or_else(|| advertised.last().cloned()),
+        _ => None,
+    }
+}
+
+/// Pick the config-option value for an effort: exact, else "high" if offered,
+/// else the first option naming the effort.
+pub fn pick_config_value(effort: Effort, options: &[String]) -> Option<String> {
+    let want = effort.as_str();
+    if options.iter().any(|o| o == want) {
+        return Some(want.to_owned());
+    }
+    if options.iter().any(|o| o == "high") {
+        return Some("high".to_owned());
+    }
+    options
+        .iter()
+        .find(|o| o.to_ascii_lowercase().contains(want))
+        .cloned()
+}
+
 /// Map one `session/update` params object to an event, if it carries one.
 pub fn map_update(params: &Value) -> Option<HarnessEvent> {
     let update = params.get("update")?;
@@ -137,26 +281,55 @@ pub fn map_update(params: &Value) -> Option<HarnessEvent> {
                 message: lines.join("\n"),
             }
         }
+        // Catalogs merge in the TUI: empty fields here mean "unchanged",
+        // not "cleared" — a commands-only update must not wipe the
+        // models/modes/config learned at session start.
         "available_commands_update" => {
-            let names: Vec<String> = update
+            let commands: Vec<CommandInfo> = update
                 .get("availableCommands")
                 .and_then(Value::as_array)
                 .map(|cs| {
                     cs.iter()
-                        .map(|c| {
-                            let d = s(c, "description");
-                            if d.is_empty() {
-                                format!("/{}", s(c, "name"))
+                        .filter_map(|c| {
+                            let name = s(c, "name");
+                            if name.is_empty() {
+                                None
                             } else {
-                                format!("/{} — {}", s(c, "name"), d)
+                                Some(CommandInfo {
+                                    name,
+                                    description: s(c, "description"),
+                                })
                             }
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            HarnessEvent::Notice {
-                message: names.join("\n"),
+            HarnessEvent::Catalog {
+                models: Vec::new(),
+                modes: Vec::new(),
+                commands,
+                config_options: Vec::new(),
             }
+        }
+        "usage_update" => {
+            let first_num =
+                |keys: &[&str]| keys.iter().find_map(|k| update.get(*k).and_then(num_u64));
+            let used = first_num(&["used", "usedTokens", "contextUsed", "used_tokens"]);
+            let size = first_num(&[
+                "size",
+                "totalTokens",
+                "contextWindow",
+                "windowSize",
+                "total",
+            ]);
+            if used.is_none() && size.is_none() {
+                return None;
+            }
+            HarnessEvent::Usage(UsageSnapshot {
+                context_used: used,
+                context_window: size,
+                ..UsageSnapshot::default()
+            })
         }
         "current_mode_update" => HarnessEvent::Notice {
             message: format!("mode: {}", s(update, "currentModeId")),
@@ -173,6 +346,7 @@ pub fn map_update(params: &Value) -> Option<HarnessEvent> {
             }
         }
         HarnessEvent::Notice { message } if message.is_empty() => return None,
+        HarnessEvent::Catalog { commands, .. } if commands.is_empty() => return None,
         _ => {}
     }
     Some(ev)
@@ -195,9 +369,11 @@ pub struct AcpAdapter {
     queued_prompt: Option<String>,
     pending_mode: Option<Mode>,
     pending_model: Option<String>,
+    pending_effort: Option<Effort>,
     notices: Vec<HarnessEvent>,
-    models: Vec<String>,
+    model_infos: Vec<ModelInfo>,
     modes: Vec<String>,
+    config_options: Vec<ConfigOptionInfo>,
     /// Approval request id → offered `(optionId, kind)` pairs.
     approval_options: HashMap<String, Vec<(String, String)>>,
 }
@@ -218,16 +394,23 @@ impl AcpAdapter {
             queued_prompt: None,
             pending_mode: None,
             pending_model: None,
+            pending_effort: None,
             notices: Vec::new(),
-            models: Vec::new(),
+            model_infos: Vec::new(),
             modes: Vec::new(),
+            config_options: Vec::new(),
             approval_options: HashMap::new(),
         }
     }
 
     /// Model ids the agent offered in `session/new` (unstable ACP field).
     pub fn models(&self) -> Vec<String> {
-        self.models.clone()
+        self.model_infos.iter().map(|m| m.id.clone()).collect()
+    }
+
+    /// Config options the agent offered in `session/new` (effort mapping).
+    pub fn config_options(&self) -> Vec<ConfigOptionInfo> {
+        self.config_options.clone()
     }
 
     /// Mode ids the agent offered in `session/new`.
@@ -291,36 +474,22 @@ impl AcpAdapter {
             self.state = AcpState::Closed;
             return;
         }
-        if let Some(ms) = result
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)
-        {
-            self.models = ms
-                .iter()
-                .map(|m| {
-                    let id = s(m, "modelId");
-                    if id.is_empty() { s(m, "id") } else { id }
-                })
-                .filter(|x| !x.is_empty())
-                .collect();
-        }
-        if let Some(ms) = result
-            .pointer("/modes/availableModes")
-            .and_then(Value::as_array)
-        {
-            self.modes = ms
-                .iter()
-                .map(|m| {
-                    let id = s(m, "id");
-                    if id.is_empty() { s(m, "modeId") } else { id }
-                })
-                .filter(|x| !x.is_empty())
-                .collect();
-        }
+        // Store the advertised catalog (session/new and session/load share
+        // this path) for set_mode/set_effort mapping, and emit it so the
+        // TUI pickers stop being empty.
+        self.model_infos = parse_models(result);
+        self.modes = parse_modes(result);
+        self.config_options = parse_config_options(result);
         self.session = Some(SessionId(sid.clone()));
         self.state = AcpState::Ready;
         out.push(HarnessEvent::SessionStarted { id: SessionId(sid) });
-        // Apply a model/mode chosen before the session existed.
+        out.push(HarnessEvent::Catalog {
+            models: self.model_infos.clone(),
+            modes: self.modes.clone(),
+            commands: Vec::new(),
+            config_options: self.config_options.clone(),
+        });
+        // Apply a model/mode/effort chosen before the session existed.
         let sid = self
             .session
             .as_ref()
@@ -334,17 +503,60 @@ impl AcpAdapter {
             );
         }
         if let Some(md) = self.pending_mode.take() {
+            let mode_id =
+                map_mode(md.as_str(), &self.modes).unwrap_or_else(|| md.as_str().to_owned());
             let _ = self.call(
                 "session/set_mode",
-                json!({"sessionId":sid,"modeId":md.as_str()}),
+                json!({"sessionId":sid,"modeId":mode_id}),
                 "set_mode",
             );
+        }
+        if let Some(effort) = self.pending_effort.take()
+            && let Err(e) = self.apply_effort(effort, out)
+        {
+            out.push(HarnessEvent::Error {
+                message: e.to_string(),
+            });
         }
         if let Err(e) = self.flush_prompt() {
             out.push(HarnessEvent::Error {
                 message: e.to_string(),
             });
         }
+    }
+
+    /// Send `session/set_config_option` for the thought/effort option the
+    /// agent advertised, or notice when it advertises none.
+    fn apply_effort(
+        &mut self,
+        effort: Effort,
+        out: &mut Vec<HarnessEvent>,
+    ) -> Result<(), HarnessError> {
+        let picked = self
+            .config_options
+            .iter()
+            .find(|c| {
+                let id = c.id.to_ascii_lowercase();
+                id.contains("thought") || id.contains("effort")
+            })
+            .and_then(|c| pick_config_value(effort, &c.options).map(|v| (c.id.clone(), v)));
+        let Some((config_id, value)) = picked else {
+            out.push(HarnessEvent::Notice {
+                message: "effort not configurable on this agent".into(),
+            });
+            return Ok(());
+        };
+        let sid = self
+            .session
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+        self.call(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": config_id, "value": value}),
+            "set_config_option",
+        )?;
+        Ok(())
     }
 
     fn on_permission_request(&mut self, id: &Value, params: &Value, out: &mut Vec<HarnessEvent>) {
@@ -387,11 +599,22 @@ impl HarnessAdapter for AcpAdapter {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            supports_effort: false,
+            supports_effort: true,
             supports_mode: true,
-            supports_usage: false,
+            supports_usage: true,
             supports_resume: true,
             supports_approvals: true,
+            supports_compact: false,
+            supports_fork: false,
+            supports_rollback: false,
+            // Not steer: trait-default steer is send_prompt, which would put
+            // a second concurrent session/prompt in flight mid-turn. ACP
+            // allows one prompt per session and this adapter does not queue
+            // mid-turn prompts (flush_prompt queues only pre-Ready), so
+            // advertising steer would overpromise.
+            supports_steer: false,
+            supports_rate_limits: false,
+            supports_user_input: false,
         }
     }
 
@@ -409,6 +632,7 @@ impl HarnessAdapter for AcpAdapter {
         };
         self.pending_model = cfg.model.clone();
         self.pending_mode = Some(cfg.mode);
+        self.pending_effort = Some(cfg.effort);
         self.session = cfg.resume.clone();
         let resume = cfg.resume.clone();
         self.state = AcpState::Starting;
@@ -474,13 +698,16 @@ impl HarnessAdapter for AcpAdapter {
     }
 
     fn set_effort(&mut self, _id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
-        self.notices.push(HarnessEvent::Notice {
-            message: format!(
-                "effort {} not supported by ACP agents; ignored",
-                effort.as_str()
-            ),
-        });
-        Ok(())
+        self.pending_effort = Some(effort);
+        if self.state == AcpState::Ready && self.session.is_some() {
+            let effort = self.pending_effort.take().expect("just set");
+            let mut out = Vec::new();
+            let r = self.apply_effort(effort, &mut out);
+            self.notices.extend(out);
+            r
+        } else {
+            Ok(())
+        }
     }
 
     fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
@@ -490,9 +717,12 @@ impl HarnessAdapter for AcpAdapter {
                 .as_ref()
                 .map(|s| s.0.clone())
                 .unwrap_or_default();
+            // No advertised list (or no rule match) → send our own id, as before.
+            let mode_id =
+                map_mode(mode.as_str(), &self.modes).unwrap_or_else(|| mode.as_str().to_owned());
             self.call(
                 "session/set_mode",
-                json!({"sessionId":sid,"modeId":mode.as_str()}),
+                json!({"sessionId":sid,"modeId":mode_id}),
                 "set_mode",
             )?;
         } else {
@@ -568,6 +798,25 @@ impl HarnessAdapter for AcpAdapter {
         self.notify("session/cancel", json!({"sessionId": sid}))
     }
 
+    fn stop(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        // Cancel an in-flight prompt, then end the process gracefully
+        // (SIGINT → grace → kill) instead of leaving an orphan behind.
+        let turn_active = self.pending.values().any(|p| p == "prompt");
+        if turn_active {
+            let sid = self
+                .session
+                .as_ref()
+                .map(|s| s.0.clone())
+                .unwrap_or_default();
+            let _ = self.notify("session/cancel", json!({"sessionId": sid}));
+        }
+        if let Some(mut p) = self.proc.take() {
+            p.terminate_graceful(Duration::from_millis(500));
+        }
+        self.state = AcpState::Closed;
+        Ok(())
+    }
+
     fn poll_events(&mut self) -> Vec<HarnessEvent> {
         let mut out = std::mem::take(&mut self.notices);
         let Some(p) = self.proc.as_ref() else {
@@ -614,6 +863,8 @@ impl HarnessAdapter for AcpAdapter {
                         }
                         Some("session") => self.on_session_result(&result, &mut out),
                         Some("prompt") => {
+                            // Nonstandard usage in the prompt result is ignored;
+                            // usage_update notifications are the usage channel.
                             let stop = result
                                 .get("stopReason")
                                 .and_then(Value::as_str)
@@ -725,8 +976,14 @@ mod tests {
         );
         assert_eq!(
             cmds,
-            Some(HarnessEvent::Notice {
-                message: "/compact — shrink".into()
+            Some(HarnessEvent::Catalog {
+                models: Vec::new(),
+                modes: Vec::new(),
+                commands: vec![CommandInfo {
+                    name: "compact".into(),
+                    description: "shrink".into(),
+                }],
+                config_options: Vec::new(),
             })
         );
         let mode = map_update(
@@ -798,6 +1055,189 @@ for line in sys.stdin:
         assert!(sent, "session never started");
         assert!(saw_text, "no pong chunk received");
         assert!(saw_done, "no Done received");
+    }
+
+    #[test]
+    fn session_new_result_emits_catalog_and_stores_it() {
+        let mut a = AcpAdapter::new(HarnessId::Acp, "unused", &[]);
+        let result = json!({
+            "sessionId": "s1",
+            "models": {"availableModels": [
+                {"modelId": "gpt-x", "name": "GPT X"},
+                {"id": "claude-y"}
+            ]},
+            "modes": {"availableModes": [
+                {"id": "default"}, {"modeId": "plan-mode"}, {"id": "accept-edits"}
+            ]},
+            "configOptions": [
+                {"id": "thought_level", "options": [
+                    {"value": "low", "name": "Low"}, {"value": "high"}
+                ]},
+                {"id": "theme", "options": ["light", "dark"]}
+            ]
+        });
+        let mut out = Vec::new();
+        a.on_session_result(&result, &mut out);
+        assert_eq!(a.models(), ["gpt-x", "claude-y"]);
+        assert_eq!(a.modes(), ["default", "plan-mode", "accept-edits"]);
+        assert_eq!(a.config_options().len(), 2);
+        assert_eq!(
+            out,
+            vec![
+                HarnessEvent::SessionStarted {
+                    id: SessionId("s1".into())
+                },
+                HarnessEvent::Catalog {
+                    models: vec![
+                        ModelInfo {
+                            id: "gpt-x".into(),
+                            label: "GPT X".into()
+                        },
+                        ModelInfo {
+                            id: "claude-y".into(),
+                            label: "claude-y".into()
+                        },
+                    ],
+                    modes: vec![
+                        "default".to_string(),
+                        "plan-mode".into(),
+                        "accept-edits".into()
+                    ],
+                    commands: Vec::new(),
+                    config_options: vec![
+                        ConfigOptionInfo {
+                            id: "thought_level".into(),
+                            options: vec!["low".into(), "high".into()],
+                        },
+                        ConfigOptionInfo {
+                            id: "theme".into(),
+                            options: vec!["light".into(), "dark".into()],
+                        },
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_parsers_tolerate_missing_fields() {
+        assert!(parse_models(&json!({})).is_empty());
+        assert!(parse_modes(&json!({"modes": {}})).is_empty());
+        assert!(parse_config_options(&json!({"configOptions": [{"options": []}]})).is_empty());
+        // Object option without value falls back to id/name; empty strings drop.
+        let opts = parse_config_options(&json!({"configOptions": [
+            {"id": "effort", "options": [{"id": "a"}, {"name": "b"}, "", {"value": ""}]}
+        ]}));
+        assert_eq!(opts[0].options, ["a", "b"]);
+    }
+
+    #[test]
+    fn map_mode_table() {
+        let adv: Vec<String> = ["default", "accept-edits", "plan", "bypass-perms"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for (want, got) in [
+            ("plan", Some("plan")),
+            ("auto-edit", Some("accept-edits")),
+            ("ask", Some("default")),
+            ("full-auto", Some("bypass-perms")),
+            ("bogus", None),
+        ] {
+            assert_eq!(map_mode(want, &adv).as_deref(), got, "{want}");
+        }
+        // Ask falls back to first non-plan; full-auto to last.
+        let no_default: Vec<String> = ["x-plan", "edit-anything"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            map_mode("ask", &no_default).as_deref(),
+            Some("edit-anything")
+        );
+        assert_eq!(
+            map_mode("full-auto", &no_default).as_deref(),
+            Some("edit-anything")
+        );
+        assert_eq!(map_mode("plan", &no_default).as_deref(), Some("x-plan"));
+        // No rule match → None (caller sends the original id).
+        let only_plan = vec!["plan".to_string()];
+        assert_eq!(map_mode("auto-edit", &only_plan), None);
+        assert_eq!(map_mode("ask", &only_plan), None);
+        assert_eq!(map_mode("ask", &[]), None);
+    }
+
+    #[test]
+    fn pick_config_value_table() {
+        let opts: Vec<String> = ["low", "medium", "high"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for (effort, want) in [
+            (Effort::Low, Some("low")),
+            (Effort::Medium, Some("medium")),
+            (Effort::High, Some("high")),
+            (Effort::Max, Some("high")), // no exact "max" → high if present
+        ] {
+            assert_eq!(
+                pick_config_value(effort, &opts).as_deref(),
+                want,
+                "{effort:?}"
+            );
+        }
+        // No "high": first option naming the effort (case-insensitive).
+        let named: Vec<String> = ["thinking-max", "fast"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            pick_config_value(Effort::Max, &named).as_deref(),
+            Some("thinking-max")
+        );
+        assert_eq!(pick_config_value(Effort::Low, &named), None);
+        assert_eq!(pick_config_value(Effort::High, &[]), None);
+    }
+
+    #[test]
+    fn usage_update_maps_context_fields() {
+        let ev = map_update(
+            &json!({"update":{"sessionUpdate":"usage_update","used":1200,"size":200000}}),
+        );
+        assert_eq!(
+            ev,
+            Some(HarnessEvent::Usage(UsageSnapshot {
+                context_used: Some(1200),
+                context_window: Some(200000),
+                ..UsageSnapshot::default()
+            }))
+        );
+        // Variant key spellings.
+        let ev = map_update(
+            &json!({"update":{"sessionUpdate":"usage_update","usedTokens":42,"totalTokens":1000}}),
+        );
+        assert_eq!(
+            ev,
+            Some(HarnessEvent::Usage(UsageSnapshot {
+                context_used: Some(42),
+                context_window: Some(1000),
+                ..UsageSnapshot::default()
+            }))
+        );
+        // Neither field present → no event.
+        assert_eq!(
+            map_update(&json!({"update":{"sessionUpdate":"usage_update"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn capabilities_match_acp_reality() {
+        let a = AcpAdapter::new(HarnessId::Acp, "unused", &[]);
+        let c = a.capabilities();
+        assert!(c.supports_effort && c.supports_mode && c.supports_usage);
+        assert!(c.supports_resume && c.supports_approvals);
+        assert!(!c.supports_compact && !c.supports_fork && !c.supports_rollback);
+        assert!(!c.supports_steer && !c.supports_rate_limits && !c.supports_user_input);
     }
 
     #[test]
