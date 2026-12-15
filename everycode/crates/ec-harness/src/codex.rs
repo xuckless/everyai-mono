@@ -9,8 +9,14 @@
 //! `clientInfo{name,version}`; `thread/start` takes `approvalPolicy`
 //! (`AskForApproval`: `untrusted|on-request|never|{granular}`) and `model`;
 //! `turn/start` takes `input`, `model`, `effort` (string); usage arrives on
-//! `thread/tokenUsage/updated` (`tokenUsage.last`); approval decisions are
+//! `thread/tokenUsage/updated` as thread-CUMULATIVE `tokenUsage.total`
+//! (`tokenUsage.last` is only the last model call); approval decisions are
 //! `accept|acceptForSession|decline|cancel`.
+//!
+//! Usage semantics: `parse_line` emits the raw cumulative totals, and
+//! `poll_events` converts each `Usage` into a per-event delta (see
+//! `CodexAdapter::usage_delta`) before pushing it out, so accumulating
+//! consumers never double-count Codex's cumulative numbers.
 
 use std::collections::HashMap;
 
@@ -49,9 +55,14 @@ fn approval_policy(mode: Mode) -> &'static str {
 
 fn usage_from(v: &Value) -> Option<UsageSnapshot> {
     // Accept TokenUsageBreakdown-shaped objects at any tested nesting.
+    // `thread/tokenUsage/updated` carries both `total` (thread-cumulative)
+    // and `last` (single model call); prefer `total` — it is the cumulative
+    // value `usage_delta` diffs against. Fall back to `last` only when no
+    // `total` is present.
     let node = v
         .get("tokenUsage")
-        .and_then(|t| t.get("last"))
+        .and_then(|t| t.get("total"))
+        .or_else(|| v.get("tokenUsage").and_then(|t| t.get("last")))
         .or_else(|| v.get("usage"))
         .or_else(|| v.get("tokenUsage"))
         .unwrap_or(v);
@@ -76,6 +87,11 @@ fn usage_from(v: &Value) -> Option<UsageSnapshot> {
 /// `ApprovalRequest`s; responses/notifications the state machine needs
 /// (thread id, turn completion) also surface here for tests, while
 /// `poll_events` drives the lifecycle transitions.
+///
+/// `Usage` events carry Codex's raw CUMULATIVE totals; `poll_events`
+/// converts them into deltas (see `CodexAdapter::usage_delta`) before
+/// pushing them out, so this function's output must not be accumulated
+/// directly.
 pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
@@ -239,6 +255,10 @@ pub struct CodexAdapter {
     /// Thread id whose `SessionStarted` was already emitted (the
     /// `thread/started` notification and the `thread/start` result race).
     emitted_started: Option<String>,
+    /// Last cumulative usage totals seen (tokens only; Codex reports no
+    /// cost). `usage_delta` diffs each new cumulative snapshot against
+    /// this; reset to zero when the thread id changes.
+    prev_usage: UsageSnapshot,
 }
 
 impl CodexAdapter {
@@ -261,6 +281,35 @@ impl CodexAdapter {
             notices: Vec::new(),
             pending_approvals: HashMap::new(),
             emitted_started: None,
+            prev_usage: UsageSnapshot::default(),
+        }
+    }
+
+    /// Convert one cumulative Codex usage snapshot into the delta since
+    /// the previously seen snapshot (per component), and remember the new
+    /// cumulative totals. A component that went DOWN (cur < prev, e.g. a
+    /// new/resumed thread restarting its counters) is treated as fresh:
+    /// its delta is the current value itself. Cost is always `None` —
+    /// Codex usage carries no cost. `prev_usage` then becomes `cur`, so
+    /// the next delta is measured from the reset point.
+    fn usage_delta(&mut self, u: UsageSnapshot) -> UsageSnapshot {
+        let comp = |cur: u64, prev: u64| if cur < prev { cur } else { cur - prev };
+        let delta = UsageSnapshot {
+            prompt_tokens: comp(u.prompt_tokens, self.prev_usage.prompt_tokens),
+            completion_tokens: comp(u.completion_tokens, self.prev_usage.completion_tokens),
+            cached_tokens: comp(u.cached_tokens, self.prev_usage.cached_tokens),
+            cost_usd: None,
+        };
+        self.prev_usage = u;
+        delta
+    }
+
+    /// `Usage` events from `parse_line` are cumulative; rewrite them as
+    /// deltas. All other events pass through unchanged.
+    fn as_delta(&mut self, ev: HarnessEvent) -> HarnessEvent {
+        match ev {
+            HarnessEvent::Usage(u) => HarnessEvent::Usage(self.usage_delta(u)),
+            other => other,
         }
     }
 
@@ -331,6 +380,10 @@ impl CodexAdapter {
             });
         match tid {
             Some(tid) => {
+                // A different thread restarts cumulative usage counters.
+                if self.thread_id.as_deref() != Some(tid.as_str()) {
+                    self.prev_usage = UsageSnapshot::default();
+                }
                 self.thread_id = Some(tid.clone());
                 self.state = CodexState::Ready;
                 self.push_started(&tid, out);
@@ -494,7 +547,7 @@ impl HarnessAdapter for CodexAdapter {
                 if let Some(id) = v.get("id") {
                     self.pending_approvals.insert(id.to_string(), id.clone());
                 }
-                out.extend(parse_line(line));
+                out.extend(parse_line(line).into_iter().map(|ev| self.as_delta(ev)));
                 continue;
             }
             if let Some(id) = v.get("id").and_then(Value::as_u64) {
@@ -556,6 +609,8 @@ impl HarnessAdapter for CodexAdapter {
             for ev in parse_line(line) {
                 match ev {
                     HarnessEvent::SessionStarted { id } => self.push_started(&id.0, &mut out),
+                    // Codex usage is cumulative; emit only the delta.
+                    HarnessEvent::Usage(u) => out.push(HarnessEvent::Usage(self.usage_delta(u))),
                     other => out.push(other),
                 }
             }
@@ -699,6 +754,85 @@ mod tests {
                     id: SessionId("t2".into())
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn usage_delta_diffs_cumulative_totals() {
+        fn snap(p: u64, c: u64, t: u64, cost: Option<f64>) -> UsageSnapshot {
+            UsageSnapshot {
+                prompt_tokens: p,
+                completion_tokens: c,
+                cached_tokens: t,
+                cost_usd: cost,
+            }
+        }
+        // (cumulative input, expected delta): 100 -> 150 -> 150 emits
+        // 100, 50, 0; a component dropping (reset) emits its current
+        // value, and the next delta is measured from the reset point.
+        let cases: &[(UsageSnapshot, UsageSnapshot)] = &[
+            (snap(100, 50, 20, None), snap(100, 50, 20, None)),
+            (snap(150, 80, 20, None), snap(50, 30, 0, None)),
+            (snap(150, 80, 20, Some(1.5)), snap(0, 0, 0, None)),
+            (snap(10, 5, 100, None), snap(10, 5, 80, None)),
+            (snap(15, 5, 100, None), snap(5, 0, 0, None)),
+        ];
+        let mut a = CodexAdapter::new(Some("codex"));
+        for (i, (cur, want)) in cases.iter().enumerate() {
+            assert_eq!(a.usage_delta(*cur), *want, "case {i}");
+        }
+    }
+
+    #[test]
+    fn usage_delta_resets_on_thread_change() {
+        fn snap(p: u64) -> UsageSnapshot {
+            UsageSnapshot {
+                prompt_tokens: p,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                cost_usd: None,
+            }
+        }
+        let mut a = CodexAdapter::new(Some("codex"));
+        let mut out = Vec::new();
+        a.on_thread_result(&json!({"thread": {"id": "thr_1"}}), &mut out);
+        assert_eq!(a.usage_delta(snap(100)), snap(100));
+        // Same thread again: no reset, delta is against the previous total.
+        a.on_thread_result(&json!({"thread": {"id": "thr_1"}}), &mut out);
+        assert_eq!(a.usage_delta(snap(150)), snap(50));
+        // New thread: counters restart, so the full cumulative value emits.
+        a.on_thread_result(&json!({"thread": {"id": "thr_2"}}), &mut out);
+        assert_eq!(a.usage_delta(snap(150)), snap(150));
+    }
+
+    #[test]
+    fn parse_token_usage_prefers_cumulative_total() {
+        // `last` (last model call) != `total` (thread cumulative): the raw
+        // parse_line event is the cumulative total that poll_events diffs.
+        let u = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thr_1","turnId":"turn_1","tokenUsage":{"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":3,"totalTokens":12},"total":{"inputTokens":200,"outputTokens":40,"cachedInputTokens":60,"totalTokens":240}}}}"#,
+        );
+        assert_eq!(
+            u,
+            vec![HarnessEvent::Usage(UsageSnapshot {
+                prompt_tokens: 200,
+                completion_tokens: 40,
+                cached_tokens: 60,
+                cost_usd: None,
+            })]
+        );
+        // Without `total`, fall back to `last`.
+        let u = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thr_1","turnId":"turn_1","tokenUsage":{"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":3,"totalTokens":12}}}}"#,
+        );
+        assert_eq!(
+            u,
+            vec![HarnessEvent::Usage(UsageSnapshot {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                cached_tokens: 3,
+                cost_usd: None,
+            })]
         );
     }
 
