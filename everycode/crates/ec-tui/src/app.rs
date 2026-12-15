@@ -155,6 +155,8 @@ pub struct App {
     pub overlay: Overlay,
     pub composer: String,
     pub cursor: usize,
+    /// Composer undo stack: (text, cursor) snapshots before each edit.
+    pub undo: Vec<(String, usize)>,
     pub yank: String,
     pub notice: Option<String>,
     pub quit: bool,
@@ -192,6 +194,7 @@ impl App {
             overlay: Overlay::None,
             composer: String::new(),
             cursor: 0,
+            undo: Vec::new(),
             yank: String::new(),
             notice: None,
             quit: false,
@@ -267,26 +270,41 @@ impl App {
             .unwrap_or(self.composer.len())
     }
 
+    /// Snapshot before an edit (Ctrl+Z restores; capped, oldest dropped).
+    fn push_undo(&mut self) {
+        self.undo.push((self.composer.clone(), self.cursor));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+    }
+
     fn insert_char(&mut self, c: char) {
+        self.push_undo();
         let at = self.byte_at_cursor();
         self.composer.insert(at, c);
         self.cursor += 1;
     }
 
     fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !c.is_control() || *c == '\n') {
-            if c == '\n' {
-                self.insert_char(' ');
-            } else {
-                self.insert_char(c);
-            }
+        let cleaned: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .map(|c| if c == '\n' { ' ' } else { c })
+            .collect();
+        if cleaned.is_empty() {
+            return;
         }
+        self.push_undo();
+        let at = self.byte_at_cursor();
+        self.cursor += cleaned.chars().count();
+        self.composer.insert_str(at, &cleaned);
     }
 
     fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
         }
+        self.push_undo();
         self.cursor -= 1;
         let at = self.byte_at_cursor();
         self.composer.remove(at);
@@ -296,8 +314,19 @@ impl App {
         if self.cursor >= self.composer.chars().count() {
             return;
         }
+        self.push_undo();
         let at = self.byte_at_cursor();
         self.composer.remove(at);
+    }
+
+    fn undo_edit(&mut self) {
+        match self.undo.pop() {
+            Some((text, cursor)) => {
+                self.composer = text;
+                self.cursor = cursor.min(self.composer.chars().count());
+            }
+            None => self.notice("nothing to undo"),
+        }
     }
 
     pub fn on_paste(&mut self, text: String) {
@@ -808,6 +837,7 @@ impl App {
     fn submit_composer(&mut self) -> Option<EditorRequest> {
         let text = std::mem::take(&mut self.composer);
         self.cursor = 0;
+        self.undo.clear();
         let text = text.trim().to_string();
         if text.is_empty() {
             return None;
@@ -1038,6 +1068,10 @@ impl App {
                     } else {
                         self.insert_str(&y);
                     }
+                    None
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z') => {
+                    self.undo_edit();
                     None
                 }
                 _ => None,
@@ -1542,6 +1576,43 @@ fn walk_shallow(root: &Path, limit: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_undo_walks_back_edits() {
+        fn cfg() -> TuiConfig {
+            TuiConfig {
+                cwd: std::env::current_dir().unwrap(),
+                harness: HarnessId::Acp,
+                binary: None,
+                model: None,
+                effort: Effort::Medium,
+                mode: Mode::Ask,
+                seed_prompt: None,
+            }
+        }
+        let mut app = App::new(cfg(), 0);
+        let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        for c in "abc".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.composer, "abc");
+        app.on_key(z);
+        assert_eq!(app.composer, "ab");
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer, "");
+        // One bulk paste = one undo step.
+        app.on_paste("hello world".into());
+        assert_eq!(app.composer, "hello world");
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer, "");
+        // Backspace is undoable too.
+        app.insert_str("xy");
+        app.backspace();
+        assert_eq!(app.composer, "x");
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer, "xy");
+    }
 
     #[test]
     fn slash_table() {
