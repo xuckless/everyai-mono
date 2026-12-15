@@ -745,6 +745,61 @@ mod tests {
         assert_eq!(map_update(&json!({})), None);
     }
 
+    /// End-to-end over real stdio against a fake ACP agent (python3):
+    /// initialize → session/new → prompt → chunk + stopReason.
+    #[test]
+    fn stdio_round_trip_with_fake_agent() {
+        // (spawn failure below returns early when python3 is unavailable)
+        const FAKE: &str = r"
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' not in m:
+        continue
+    meth = m.get('method', '')
+    rid = m['id']
+    if meth == 'session/prompt':
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'fake-1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'pong'}}}}), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)
+    elif meth == 'session/new':
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'fake-1','modes':{'availableModes':[]},'models':{'availableModels':[]}}}), flush=True)
+    elif meth == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{},'authMethods':[],'agentInfo':{'name':'fake','version':'0'}}}), flush=True)
+    else:
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}), flush=True)
+";
+        let mut a = AcpAdapter::new(HarnessId::Acp, "python3", &["-c", FAKE]);
+        let cfg = SessionConfig::new(HarnessId::Acp, ".");
+        let handle = match a.start_session(cfg) {
+            Ok(h) => h,
+            Err(HarnessError::Spawn(_)) => return, // no python3 on this machine
+            Err(e) => panic!("start_session: {e}"),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut sent = false;
+        let mut saw_text = false;
+        let mut saw_done = false;
+        while std::time::Instant::now() < deadline && !saw_done {
+            for ev in a.poll_events() {
+                match ev {
+                    HarnessEvent::SessionStarted { .. } if !sent => {
+                        a.send_prompt(&handle.id, "ping").expect("send prompt");
+                        sent = true;
+                    }
+                    HarnessEvent::Text { text } if text == "pong" => saw_text = true,
+                    HarnessEvent::Done { .. } => saw_done = true,
+                    HarnessEvent::Error { message } => panic!("adapter error: {message}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = a.interrupt(&handle.id);
+        assert!(sent, "session never started");
+        assert!(saw_text, "no pong chunk received");
+        assert!(saw_done, "no Done received");
+    }
+
     #[test]
     fn generic_acp_needs_binary() {
         let mut a = AcpAdapter::new(HarnessId::Acp, "", &[]);
