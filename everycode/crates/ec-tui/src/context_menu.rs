@@ -156,6 +156,13 @@ pub fn menu_for(spot: Spot, facts: &Facts) -> Vec<&'static Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menubar::Dropdown;
+    use crate::theme::Theme;
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        layout::Position,
+    };
 
     const SPOTS: [Spot; 8] = [
         Spot::Tab,
@@ -167,6 +174,25 @@ mod tests {
         Spot::Composer,
         Spot::StatusBar,
     ];
+
+    #[test]
+    fn context_dropdown_keeps_frame_margins_at_corner() {
+        // Context menus render through Dropdown (app.rs draw_overlay);
+        // its render clamps position, so `at` needs no clamp in app.rs.
+        let entries = menu_for(Spot::Tab, &Facts::default());
+        let mut dd = Dropdown::new(entries.into_iter());
+        let theme = Theme::new(true);
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        term.draw(|f| {
+            dd.render(f, &theme, Position { x: 39, y: 11 }, 0);
+        })
+        .unwrap();
+        let r = dd.rect();
+        assert!(r.x >= 1, "left margin: {r:?}");
+        assert!(r.y >= 1, "top margin: {r:?}");
+        assert!(r.right() <= 39, "right margin: {r:?}");
+        assert!(r.bottom() <= 11, "bottom margin: {r:?}");
+    }
 
     #[test]
     fn every_spot_has_an_always_entry() {

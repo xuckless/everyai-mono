@@ -7,7 +7,7 @@ use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     layout::{Position, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
@@ -293,6 +293,19 @@ impl Dropdown {
         self.rect
     }
 
+    /// Pointer over a non-separator entry highlights it; true when the
+    /// highlight moved. Separators have no hit row and never take it.
+    pub fn hover(&mut self, pos: Position) -> bool {
+        let Some(i) = self.entry_at(pos) else {
+            return false;
+        };
+        if i == self.item {
+            return false;
+        }
+        self.item = i;
+        true
+    }
+
     pub fn click(&mut self, ev: MouseEvent) -> Option<DropKey> {
         let MouseEventKind::Down(MouseButton::Left) = ev.kind else {
             return None;
@@ -310,21 +323,40 @@ impl Dropdown {
 
     pub fn render(&mut self, frame: &mut Frame, t: &Theme, at: Position, min_y: u16) {
         let full = frame.area();
+        // Label (+ " ▸" for submenus) + 1 space each side + border.
+        // No key-hint field exists on Entry, so nothing to reserve for one.
         let lw = self
             .entries
             .iter()
-            .map(|e| e.label.width())
+            .map(|e| e.label.width() + if e.sub.is_empty() { 0 } else { 2 })
             .max()
             .unwrap_or(4);
-        let width = ((lw + 6) as u16).min(full.width);
-        let height = ((self.entries.len() as u16 + 2).min(full.bottom().saturating_sub(min_y)))
+        // Never full-bleed: at least 1 col from the right (and bottom) edge.
+        let width = ((lw + 4) as u16)
+            .min(full.width.saturating_sub(1).max(1))
+            .min(full.width.max(1));
+        let height = ((self.entries.len() as u16 + 2)
+            .min(full.bottom().saturating_sub(min_y).saturating_sub(1)))
             .max(3)
             .min(full.height);
+        // Keep >=1 margin from frame edges where the frame is big enough.
+        let left = full.x + 1;
+        let top = (full.y + 1).max(min_y);
+        let hi_x = full.right().saturating_sub(1).saturating_sub(width);
+        let hi_y = full.bottom().saturating_sub(1).saturating_sub(height);
+        let x = if hi_x >= left {
+            at.x.clamp(left, hi_x)
+        } else {
+            at.x.min(hi_x).max(full.x)
+        };
+        let y = if hi_y >= top {
+            at.y.clamp(top, hi_y)
+        } else {
+            at.y.clamp(min_y, hi_y.max(min_y))
+        };
         let rect = Rect {
-            x: at.x.min(full.right().saturating_sub(width)),
-            y: at
-                .y
-                .clamp(min_y, full.bottom().saturating_sub(height).max(min_y)),
+            x,
+            y,
             width,
             height,
         };
@@ -364,13 +396,17 @@ impl Dropdown {
             self.hits.push((y, i));
             let selected = i == self.item;
             let bg = t.c(if selected { t.bg_sel } else { t.bg_popup });
-            let suffix = if entry.sub.is_empty() { "" } else { " ›" };
+            let suffix = if entry.sub.is_empty() { "" } else { " ▸" };
+            let mut style = Style::new()
+                .fg(t.c(if selected { t.fg } else { t.dim }))
+                .bg(bg);
+            if selected {
+                style = style.add_modifier(Modifier::BOLD);
+            }
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    format!(" {}{}", entry.label, suffix),
-                    Style::new()
-                        .fg(t.c(if selected { t.fg } else { t.dim }))
-                        .bg(bg),
+                    format!(" {}{} ", entry.label, suffix),
+                    style,
                 )))
                 .style(Style::new().bg(bg)),
                 row,
@@ -384,6 +420,8 @@ pub struct Menu {
     pub bar: Bar,
     pub menu: usize,
     levels: Vec<Dropdown>,
+    /// Bar-title x-ranges, captured in `render` (shifted from `Bar::titles`).
+    titles: Vec<(u16, u16, usize)>,
 }
 
 impl Menu {
@@ -394,6 +432,7 @@ impl Menu {
             bar,
             menu,
             levels: vec![Dropdown::new(menus[menu].1.iter())],
+            titles: Vec::new(),
         }
     }
 
@@ -406,6 +445,33 @@ impl Menu {
 
     pub fn switch(&mut self, idx: usize) {
         *self = Menu::new(self.bar, idx);
+    }
+
+    /// Hover applies to the top (deepest) level. While open, hovering
+    /// another bar title (row 0, ranges captured at render) switches to
+    /// that menu. Before the first render there are no ranges to hit.
+    pub fn hover(&mut self, pos: Position) {
+        if let Some(top) = self.levels.last_mut() {
+            let hit = top.entry_at(pos).is_some();
+            if hit {
+                top.hover(pos);
+                return;
+            }
+        }
+        if pos.y != 0 {
+            return;
+        }
+        let hit = self
+            .titles
+            .iter()
+            .find(|(x0, x1, _)| (*x0..*x1).contains(&pos.x))
+            .map(|(_, _, i)| *i)
+            .filter(|idx| *idx != self.menu);
+        if let Some(idx) = hit {
+            let titles = std::mem::take(&mut self.titles);
+            self.switch(idx);
+            self.titles = titles;
+        }
     }
 
     /// Pop one submenu level; false when already at the bar menu.
@@ -460,6 +526,22 @@ impl Menu {
     }
 
     pub fn render(&mut self, frame: &mut Frame, t: &Theme, x: u16) {
+        // `x` is this menu's title x0; shift `Bar::titles` so hover can
+        // hit every title, not only the open one.
+        let base = self.bar.titles(0);
+        if let Some(cur) = base.get(self.menu) {
+            let shift = x as i32 - cur.0 as i32;
+            self.titles = base
+                .iter()
+                .map(|(a, b, i)| {
+                    (
+                        (*a as i32 + shift).max(0) as u16,
+                        (*b as i32 + shift).max(0) as u16,
+                        *i,
+                    )
+                })
+                .collect();
+        }
         // Each level drawn right of the previous one's anchor; simple stack.
         let mut at = Position { x, y: 1 };
         for (idx, level) in self.levels.iter_mut().enumerate() {
@@ -514,6 +596,86 @@ mod tests {
         assert_eq!(Bar::Folded.menus()[0].0, "≡");
         // Folded menu's entries are submenus named after the full menus.
         assert_eq!(Bar::Folded.menus()[0].1[0].label, "File");
+    }
+
+    fn render_dropdown(d: &mut Dropdown) -> ratatui::buffer::Buffer {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let backend = TestBackend::new(60, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| d.render(f, &theme, Position { x: 2, y: 1 }, 1))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn dropdown_hover_sets_item_and_ignores_seps_and_outside() {
+        let mut d = Dropdown::new(MENUS[0].1.iter()); // File
+        let buf = render_dropdown(&mut d);
+        // Inner starts at y=2; rows: New, Close, CloseOthers, sep, Reopen, sep, Quit.
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains('─'), "separator row must draw ─:\n{text}");
+        let sep_pos = Position { x: 3, y: 5 };
+        assert!(!d.hover(sep_pos), "separator must not take the highlight");
+        assert_eq!(d.item, 0);
+        assert!(!d.hover(Position { x: 59, y: 19 }), "outside must not hover");
+        assert!(d.hover(Position { x: 3, y: 4 })); // Close other tabs
+        assert_eq!(d.entries[d.item].label, "Close other tabs");
+        assert!(!d.hover(Position { x: 3, y: 4 }), "same row: no change");
+        assert!(d.hover(Position { x: 3, y: 6 })); // Reopen closed tab
+        assert_eq!(d.entries[d.item].label, "Reopen closed tab");
+    }
+
+    #[test]
+    fn submenu_entries_get_trailing_marker() {
+        let mut d = Dropdown::new(MENUS[3].1.iter()); // Session has a submenu
+        let buf = render_dropdown(&mut d);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains('▸'), "submenu entry must show ▸:\n{text}");
+    }
+
+    #[test]
+    fn menu_hover_switches_item_then_bar_title() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let session_x = Bar::Full.titles(0)[3].0;
+        let mut m = Menu::new(Bar::Full, 3); // Session
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| m.render(f, &theme, session_x)).unwrap();
+        // Menu::hover on an entry in the open (top) level.
+        m.hover(Position { x: session_x + 1, y: 2 });
+        assert_eq!(
+            m.levels()[0].entries[m.levels()[0].item].label,
+            "New tab"
+        );
+        // Hover the File bar title (row 0) switches menus.
+        let file_x = Bar::Full.titles(0)[0].0 + 1;
+        m.hover(Position { x: file_x, y: 0 });
+        assert_eq!(m.menu, 0);
+    }
+
+    #[test]
+    fn menu_hover_prefers_deepest_level() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let session_x = Bar::Full.titles(0)[3].0;
+        let mut m = Menu::new(Bar::Full, 3);
+        for _ in 0..2 {
+            m.key(key(KeyCode::Down));
+        }
+        m.key(key(KeyCode::Enter)); // opens Hand off submenu
+        assert_eq!(m.levels().len(), 2);
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| m.render(f, &theme, session_x)).unwrap();
+        // Move submenu highlight down, then hover its first row back.
+        m.last().move_item(1);
+        assert_eq!(m.last().item, 1);
+        let sub_rect = m.levels()[1].rect();
+        m.hover(Position {
+            x: sub_rect.x + 2,
+            y: sub_rect.y + 1,
+        });
+        assert_eq!(m.last().item, 0, "hover must apply to the deepest level");
     }
 
     #[test]

@@ -4,7 +4,8 @@
 use crate::theme::Theme;
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Position, Rect},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
@@ -44,6 +45,8 @@ pub struct Picker {
     pub items: Vec<PickerItem>,
     pub selected: usize,
     pub ranked: Vec<usize>,
+    /// (row rect, ranked index) per visible row, filled by `render`.
+    hits: Vec<(Rect, usize)>,
 }
 
 fn prepare(query: &str) -> Vec<char> {
@@ -112,6 +115,28 @@ fn align_from(q: &[char], t: &[char], start: usize) -> Option<(i64, Vec<usize>)>
     (qi == q.len()).then_some((score, pos))
 }
 
+/// Truncate `s` to at most `max` columns, ending in `…` when cut.
+fn ellipsize(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<PickerItem>) -> Self {
         let ranked: Vec<usize> = (0..items.len()).collect();
@@ -121,6 +146,7 @@ impl Picker {
             items,
             selected: 0,
             ranked,
+            hits: Vec::new(),
         }
     }
 
@@ -163,16 +189,33 @@ impl Picker {
         self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
     }
 
+    /// Select ranked index `ranked_idx`, clamped to the ranked list.
+    pub fn select(&mut self, ranked_idx: usize) {
+        self.selected = ranked_idx.min(self.ranked.len().saturating_sub(1));
+    }
+
+    /// Ranked index whose rendered row contains `pos`, if any.
+    pub fn item_at(&self, pos: Position) -> Option<usize> {
+        self.hits
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, i)| *i)
+    }
+
     pub fn selected_item(&self) -> Option<&PickerItem> {
         self.ranked.get(self.selected).map(|&i| &self.items[i])
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let width = (area.width * 3 / 5).max(20).min(area.width);
+        // Centered modal: at most 72 wide, at least 2 cols of margin.
+        let width = 72u16
+            .min(area.width.saturating_sub(4).max(area.width.min(4)))
+            .min(area.width.max(1));
         let height = (self.ranked.len() as u16 + 5).min(area.height.saturating_sub(2).max(5));
+        let height = height.min(area.height.max(1));
         let rect = Rect {
-            x: area.x + (area.width - width) / 2,
-            y: area.y + (area.height - height) / 2,
+            x: area.x + (area.width.saturating_sub(width)) / 2,
+            y: area.y + (area.height.saturating_sub(height)) / 2,
             width,
             height,
         };
@@ -181,47 +224,109 @@ impl Picker {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme.purple())
-            .style(ratatui::style::Style::new().bg(theme.c(theme.bg_popup)))
-            .title(format!(" {} ", self.title));
+            .style(Style::new().bg(theme.c(theme.bg_popup)))
+            .title(Line::from(Span::styled(
+                format!(" {} ", self.title),
+                theme.purple(),
+            )));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
-        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+        self.hits.clear();
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let input_row = Rect {
+            height: 1,
+            ..inner
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("> ", theme.purple()),
                 Span::styled(self.input.clone(), theme.fg()),
                 Span::styled("▏", theme.dim()),
             ])),
-            rows[0],
+            input_row,
         );
-        let show = (rows[1].height as usize).min(self.ranked.len());
-        let lines: Vec<Line<'static>> = (0..show)
-            .map(|i| {
-                let item = &self.items[self.ranked[i]];
-                let marker = if i == self.selected { "▸ " } else { "  " };
-                let text = if item.detail.is_empty() {
-                    format!("{marker}{}", item.label)
-                } else {
-                    format!("{marker}{}  {}", item.label, item.detail)
-                };
-                let _ = text.width();
-                Line::from(Span::styled(
-                    text,
-                    if i == self.selected {
-                        theme.fg()
-                    } else {
-                        theme.dim()
-                    },
-                ))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), rows[1]);
+        // Footer only when there is a row to spare for it.
+        let footer = inner.height >= 3;
+        let list_rows = inner.height - 1 - if footer { 1 } else { 0 };
+        // Keep the selection visible without extra scroll state.
+        let show = (list_rows as usize).min(self.ranked.len());
+        let start = if self.selected >= show && show > 0 {
+            self.selected + 1 - show
+        } else {
+            0
+        };
+        let start = start.min(self.ranked.len().saturating_sub(show));
+        let avail = inner.width as usize;
+        for a in 0..show {
+            let i = start + a;
+            let row = Rect {
+                y: inner.y + 1 + a as u16,
+                height: 1,
+                ..inner
+            };
+            self.hits.push((row, i));
+            let item = &self.items[self.ranked[i]];
+            let selected = i == self.selected;
+            let marker = if selected { "▸ " } else { "  " };
+            let label = ellipsize(&format!("{marker}{}", item.label), avail);
+            let used = label.width();
+            let detail = if item.detail.is_empty() || used >= avail {
+                String::new()
+            } else {
+                ellipsize(&format!("  {}", item.detail), avail - used)
+            };
+            let bg = theme.c(if selected { theme.bg_sel } else { theme.bg_popup });
+            let mut label_style = Style::new()
+                .fg(theme.c(if selected { theme.fg } else { theme.dim }))
+                .bg(bg);
+            if selected {
+                label_style = label_style.add_modifier(Modifier::BOLD);
+            }
+            let detail_style = Style::new().fg(theme.c(theme.dim)).bg(bg);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, label_style),
+                    Span::styled(detail, detail_style),
+                ]))
+                .style(Style::new().bg(bg)),
+                row,
+            );
+        }
+        if footer {
+            let foot = Rect {
+                y: inner.y + inner.height - 1,
+                height: 1,
+                ..inner
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    ellipsize("↑↓ move · enter pick · esc close", avail),
+                    Style::new().fg(theme.c(theme.dim)).bg(theme.c(theme.bg_popup)),
+                )))
+                .style(Style::new().bg(theme.c(theme.bg_popup))),
+                foot,
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render_picker(p: &mut Picker, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let theme = Theme::new(true);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            p.render(f, area, &theme);
+        })
+        .unwrap();
+        term.backend().buffer().clone()
+    }
 
     #[test]
     fn filename_hit_beats_path_hit() {
@@ -240,6 +345,45 @@ mod tests {
         assert!(a > b, "{a} > {b}");
         let (_, pos) = rank_positions("ed", "editor.rs").unwrap();
         assert_eq!(pos, vec![0, 1]);
+    }
+
+    #[test]
+    fn picker_render_hits_and_item_at_ranked() {
+        let mut p = Picker::new(
+            "files",
+            vec![
+                PickerItem::with_detail("alpha.rs", "src", "alpha.rs"),
+                PickerItem::with_detail("beta.rs", "src", "beta.rs"),
+                PickerItem::new("gamma.rs", "gamma.rs"),
+            ],
+        );
+        p.type_str("a"); // all contain a; order by score
+        let buf = render_picker(&mut p, 80, 24);
+        assert!(!p.hits.is_empty(), "render must populate hits");
+        // item_at uses the stored rects, and returns ranked indices.
+        for (rect, ranked_idx) in p.hits.clone() {
+            let pos = Position {
+                x: rect.x + 1,
+                y: rect.y,
+            };
+            assert_eq!(p.item_at(pos), Some(ranked_idx));
+        }
+        assert_eq!(p.item_at(Position { x: 0, y: 0 }), None);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("move"), "footer hint missing:\n{text}");
+        // select clamps to the ranked list.
+        p.select(999);
+        assert_eq!(p.selected, p.ranked.len() - 1);
+        p.select(0);
+        assert_eq!(p.selected, 0);
+    }
+
+    #[test]
+    fn picker_select_clamps_empty() {
+        let mut p = Picker::new("none", vec![]);
+        p.select(3);
+        assert_eq!(p.selected, 0);
+        assert_eq!(p.item_at(Position { x: 1, y: 1 }), None);
     }
 
     #[test]
