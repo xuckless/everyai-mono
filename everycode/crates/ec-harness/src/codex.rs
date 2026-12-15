@@ -1,0 +1,666 @@
+//! Codex `app-server` adapter: NDJSON JSON-RPC over stdio (`codex app-server
+//! --stdio`, verified against the installed binary), thread/turn lifecycle,
+//! approval replies, token usage.
+//!
+//! Logic per `everycode/TODO.md` §3B (from T3 Code's `CodexAdapter.ts`
+//! design; implemented from the spec — see `lib.rs` header). Protocol shapes
+//! verified against the installed binary's generated schema
+//! (`codex app-server generate-json-schema`): `initialize` needs
+//! `clientInfo{name,version}`; `thread/start` takes `approvalPolicy`
+//! (`AskForApproval`: `untrusted|on-request|never|{granular}`) and `model`;
+//! `turn/start` takes `input`, `model`, `effort` (string); usage arrives on
+//! `thread/tokenUsage/updated` (`tokenUsage.last`); approval decisions are
+//! `accept|acceptForSession|decline|cancel`.
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+
+use crate::process::Process;
+use crate::{
+    Approval, Capabilities, Effort, HarnessAdapter, HarnessError, HarnessEvent, HarnessId, Mode,
+    SessionConfig, SessionHandle, SessionId, UsageSnapshot,
+};
+
+/// Codex client state machine (one explicit value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexState {
+    Starting,
+    Initializing,
+    ThreadStarting,
+    Ready,
+    Closed,
+}
+
+fn s(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn approval_policy(mode: Mode) -> &'static str {
+    // Verified `AskForApproval` enum spellings (see module header).
+    match mode {
+        Mode::Ask | Mode::AutoEdit | Mode::Plan => "on-request",
+        Mode::FullAuto => "never",
+    }
+}
+
+fn usage_from(v: &Value) -> Option<UsageSnapshot> {
+    // Accept TokenUsageBreakdown-shaped objects at any tested nesting.
+    let node = v
+        .get("tokenUsage")
+        .and_then(|t| t.get("last"))
+        .or_else(|| v.get("usage"))
+        .or_else(|| v.get("tokenUsage"))
+        .unwrap_or(v);
+    let pick = |k: &str| node.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let (p, c, cached) = (
+        pick("inputTokens"),
+        pick("outputTokens"),
+        pick("cachedInputTokens"),
+    );
+    if p == 0 && c == 0 && cached == 0 && node.get("inputTokens").is_none() {
+        return None;
+    }
+    Some(UsageSnapshot {
+        prompt_tokens: p,
+        completion_tokens: c,
+        cached_tokens: cached,
+        cost_usd: None,
+    })
+}
+
+/// Parse one app-server line into events. Server *requests* become
+/// `ApprovalRequest`s; responses/notifications the state machine needs
+/// (thread id, turn completion) also surface here for tests, while
+/// `poll_events` drives the lifecycle transitions.
+pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = v.get("params").cloned().unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    match method {
+        "item/agentMessage/delta" => {
+            let t = s(&params, "delta");
+            if !t.is_empty() {
+                out.push(HarnessEvent::Text { text: t });
+            }
+        }
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" | "item/reasoning/delta" => {
+            let t = s(&params, "delta");
+            if !t.is_empty() {
+                out.push(HarnessEvent::Reasoning { text: t });
+            }
+        }
+        "item/started" | "item/completed" => {
+            if let Some(item) = params.get("item") {
+                let kind = s(item, "type");
+                if !kind.is_empty() && kind != "agentMessage" && kind != "reasoning" {
+                    let title = {
+                        let cmd = item
+                            .get("command")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| s(item, "command"));
+                        if cmd.is_empty() { kind.clone() } else { cmd }
+                    };
+                    out.push(HarnessEvent::ToolCall {
+                        id: s(item, "id"),
+                        title,
+                        kind: kind.clone(),
+                        status: if method == "item/started" {
+                            "running".into()
+                        } else {
+                            "completed".into()
+                        },
+                    });
+                    if method == "item/completed" {
+                        let output = s(item, "aggregatedOutput");
+                        if !output.is_empty() {
+                            out.push(HarnessEvent::ToolResult {
+                                id: s(item, "id"),
+                                output,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            if let Some(u) = usage_from(&params) {
+                out.push(HarnessEvent::Usage(u));
+            }
+        }
+        "turn/completed" => {
+            let turn = params.get("turn").cloned().unwrap_or(Value::Null);
+            if let Some(u) = usage_from(&turn) {
+                out.push(HarnessEvent::Usage(u));
+            }
+            let status = s(&turn, "status");
+            if status == "failed" {
+                let msg = turn
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("codex turn failed")
+                    .to_owned();
+                out.push(HarnessEvent::Error { message: msg });
+            } else {
+                out.push(HarnessEvent::Done {
+                    stop: if status.is_empty() {
+                        "completed".into()
+                    } else {
+                        status
+                    },
+                });
+            }
+        }
+        "thread/started" => {
+            if let Some(id) = params.pointer("/thread/id").and_then(Value::as_str) {
+                out.push(HarnessEvent::SessionStarted {
+                    id: SessionId(id.to_owned()),
+                });
+            }
+        }
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "item/permissions/requestApproval" => {
+            let title = approval_title(&params, method);
+            if let Some(id) = v.get("id") {
+                out.push(HarnessEvent::ApprovalRequest {
+                    id: id.to_string(),
+                    title,
+                    options: vec!["accept".into(), "acceptForSession".into(), "decline".into()],
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn approval_title(params: &Value, method: &str) -> String {
+    if let Some(cmd) = params
+        .get("command")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|c| !c.is_empty())
+    {
+        return cmd;
+    }
+    if let Some(changes) = params.get("changes").and_then(Value::as_array) {
+        let paths: Vec<String> = changes
+            .iter()
+            .map(|c| s(c, "path"))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !paths.is_empty() {
+            return format!("file change: {}", paths.join(", "));
+        }
+    }
+    method.rsplit('/').nth(1).unwrap_or(method).to_owned()
+}
+
+/// Codex app-server adapter.
+pub struct CodexAdapter {
+    binary: String,
+    state: CodexState,
+    proc: Option<Process>,
+    next_id: u64,
+    pending: HashMap<u64, String>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    cwd: String,
+    model: Option<String>,
+    effort: Effort,
+    mode: Mode,
+    seed_prompt: Option<String>,
+    resume: Option<String>,
+    queued_prompt: Option<String>,
+    notices: Vec<HarnessEvent>,
+    /// Raw JSON-RPC id (stringified form is the map key) per approval.
+    pending_approvals: HashMap<String, Value>,
+}
+
+impl CodexAdapter {
+    pub fn new(binary: Option<&str>) -> Self {
+        Self {
+            binary: binary.unwrap_or("codex").to_owned(),
+            state: CodexState::Starting,
+            proc: None,
+            next_id: 1,
+            pending: HashMap::new(),
+            thread_id: None,
+            turn_id: None,
+            cwd: ".".into(),
+            model: None,
+            effort: Effort::Medium,
+            mode: Mode::Ask,
+            seed_prompt: None,
+            resume: None,
+            queued_prompt: None,
+            notices: Vec::new(),
+            pending_approvals: HashMap::new(),
+        }
+    }
+
+    pub fn state(&self) -> CodexState {
+        self.state
+    }
+
+    fn send(&mut self, value: Value) -> Result<(), HarnessError> {
+        let p = self.proc.as_ref().ok_or(HarnessError::NotStarted)?;
+        p.write_line(&value.to_string())
+            .map_err(HarnessError::Closed)
+    }
+
+    fn call(&mut self, method: &str, params: Value, purpose: &str) -> Result<u64, HarnessError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.insert(id, purpose.to_owned());
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        Ok(id)
+    }
+
+    fn flush_prompt(&mut self, out: &mut Vec<HarnessEvent>) {
+        if self.state != CodexState::Ready {
+            return;
+        }
+        let Some(mut text) = self.queued_prompt.take() else {
+            return;
+        };
+        if let Some(seed) = self.seed_prompt.take()
+            && !seed.is_empty()
+        {
+            text = format!("{seed}\n\n{text}");
+        }
+        let mut params = json!({
+            "threadId": self.thread_id.clone().unwrap_or_default(),
+            "input": [{"type":"text","text":text}],
+            "effort": self.effort.as_str(),
+        });
+        if let Some(m) = &self.model {
+            params["model"] = json!(m);
+        }
+        if let Err(e) = self.call("turn/start", params, "turn_start") {
+            out.push(HarnessEvent::Error {
+                message: e.to_string(),
+            });
+        }
+    }
+
+    fn on_thread_result(&mut self, result: &Value, out: &mut Vec<HarnessEvent>) {
+        let tid = result
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let t = s(result, "threadId");
+                (!t.is_empty()).then_some(t)
+            });
+        match tid {
+            Some(tid) => {
+                self.thread_id = Some(tid.clone());
+                self.state = CodexState::Ready;
+                out.push(HarnessEvent::SessionStarted { id: SessionId(tid) });
+                self.flush_prompt(out);
+            }
+            None => {
+                out.push(HarnessEvent::Error {
+                    message: "thread/start result has no thread id".into(),
+                });
+                self.state = CodexState::Closed;
+            }
+        }
+    }
+}
+
+impl HarnessAdapter for CodexAdapter {
+    fn kind(&self) -> HarnessId {
+        HarnessId::Codex
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            supports_effort: true,
+            supports_mode: true,
+            supports_usage: true,
+            supports_resume: true,
+            supports_approvals: true,
+        }
+    }
+
+    fn start_session(&mut self, cfg: SessionConfig) -> Result<SessionHandle, HarnessError> {
+        self.cwd = cfg.cwd.to_string_lossy().into_owned();
+        self.model = cfg.model.clone();
+        self.effort = cfg.effort;
+        self.mode = cfg.mode;
+        self.resume = cfg.resume.as_ref().map(|s| s.0.clone());
+        self.seed_prompt = if cfg.resume.is_none() {
+            cfg.seed_prompt.clone()
+        } else {
+            None
+        };
+        self.thread_id = cfg.resume.as_ref().map(|s| s.0.clone());
+        self.state = CodexState::Starting;
+        let env = self
+            .thread_id
+            .clone()
+            .unwrap_or_else(|| "pending-codex".to_owned());
+        self.proc = Some(
+            Process::spawn(
+                &self.binary,
+                &["app-server", "--stdio"],
+                &cfg.cwd,
+                Some(&env),
+            )
+            .map_err(HarnessError::Spawn)?,
+        );
+        self.state = CodexState::Initializing;
+        self.call(
+            "initialize",
+            json!({
+                "clientInfo": {"name":"everycode","version":env!("CARGO_PKG_VERSION")},
+                "capabilities": {"experimentalApi": true}
+            }),
+            "initialize",
+        )?;
+        let id = cfg
+            .resume
+            .unwrap_or_else(|| SessionId("pending-codex".into()));
+        Ok(SessionHandle { id })
+    }
+
+    fn send_prompt(&mut self, _id: &SessionId, text: &str) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        if self.queued_prompt.is_some() {
+            return Err(HarnessError::Other("codex prompt already queued".into()));
+        }
+        self.queued_prompt = Some(text.to_owned());
+        let mut scratch = Vec::new();
+        self.flush_prompt(&mut scratch);
+        self.notices.extend(scratch);
+        Ok(())
+    }
+
+    fn set_model(&mut self, _id: &SessionId, model: &str) -> Result<(), HarnessError> {
+        self.model = Some(model.to_owned());
+        self.notices.push(HarnessEvent::Notice {
+            message: format!("model {model} applies to next prompt"),
+        });
+        Ok(())
+    }
+
+    fn set_effort(&mut self, _id: &SessionId, effort: Effort) -> Result<(), HarnessError> {
+        self.effort = effort;
+        self.notices.push(HarnessEvent::Notice {
+            message: format!("effort {} applies to next prompt", effort.as_str()),
+        });
+        Ok(())
+    }
+
+    fn set_mode(&mut self, _id: &SessionId, mode: Mode) -> Result<(), HarnessError> {
+        self.mode = mode;
+        self.notices.push(HarnessEvent::Notice {
+            message: format!(
+                "mode {} applies to next thread (approvalPolicy is set at thread start)",
+                mode.as_str()
+            ),
+        });
+        Ok(())
+    }
+
+    fn respond_approval(
+        &mut self,
+        _id: &SessionId,
+        req_id: &str,
+        decision: Approval,
+    ) -> Result<(), HarnessError> {
+        let Some(raw_id) = self.pending_approvals.remove(req_id) else {
+            return Err(HarnessError::Other(format!("unknown approval {req_id}")));
+        };
+        let decision = match decision {
+            Approval::Once => "accept",
+            Approval::Always => "acceptForSession",
+            Approval::Reject => "decline",
+        };
+        self.send(json!({
+            "jsonrpc":"2.0","id":raw_id,
+            "result":{"decision":decision}
+        }))
+    }
+
+    fn interrupt(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
+        if self.proc.is_none() {
+            return Err(HarnessError::NotStarted);
+        }
+        let mut params = json!({"threadId": self.thread_id.clone().unwrap_or_default()});
+        if let Some(t) = &self.turn_id {
+            params["turnId"] = json!(t);
+        }
+        self.send(json!({"jsonrpc":"2.0","method":"turn/interrupt","params":params}))
+    }
+
+    fn poll_events(&mut self) -> Vec<HarnessEvent> {
+        let mut out = std::mem::take(&mut self.notices);
+        let Some(p) = self.proc.as_ref() else {
+            return out;
+        };
+        let lines = p.try_drain();
+        for line in &lines {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let method = v
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            // Server request (has method + id): record raw id for replies.
+            if !method.is_empty() && v.get("id").is_some() {
+                if let Some(id) = v.get("id") {
+                    self.pending_approvals.insert(id.to_string(), id.clone());
+                }
+                out.extend(parse_line(line));
+                continue;
+            }
+            if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                let purpose = self.pending.remove(&id);
+                if let Some(err) = v.get("error") {
+                    out.push(HarnessEvent::Error {
+                        message: err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("codex error")
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let result = v.get("result").cloned().unwrap_or(Value::Null);
+                match purpose.as_deref() {
+                    Some("initialize") => {
+                        self.state = CodexState::ThreadStarting;
+                        let mut params = json!({
+                            "cwd": self.cwd,
+                            "approvalPolicy": approval_policy(self.mode),
+                        });
+                        if let Some(m) = &self.model {
+                            params["model"] = json!(m);
+                        }
+                        if let Some(tid) = &self.resume {
+                            params["threadId"] = json!(tid);
+                            let _ = self.call("thread/resume", params, "thread");
+                        } else {
+                            let _ = self.call("thread/start", params, "thread");
+                        }
+                    }
+                    Some("thread") => self.on_thread_result(&result, &mut out),
+                    Some("turn_start") => {
+                        if let Some(t) = result.pointer("/turn/id").and_then(Value::as_str) {
+                            self.turn_id = Some(t.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Notification.
+            if method == "turn/completed" {
+                self.turn_id = None;
+            }
+            if method == "thread/started"
+                && let Some(id) = v.pointer("/params/thread/id").and_then(Value::as_str)
+                && self.thread_id.as_deref() != Some(id)
+            {
+                self.thread_id = Some(id.to_owned());
+                if self.state == CodexState::ThreadStarting {
+                    self.state = CodexState::Ready;
+                    out.push(HarnessEvent::SessionStarted {
+                        id: SessionId(id.to_owned()),
+                    });
+                    self.flush_prompt(&mut out);
+                    continue;
+                }
+            }
+            out.extend(parse_line(line));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_initialize_result_and_thread_started() {
+        // Responses carry no events in parse_line; the lifecycle is driven
+        // by poll_events. Thread-started notifications surface the id.
+        assert!(
+            parse_line(r#"{"jsonrpc":"2.0","id":1,"result":{"userAgent":"codex"}}"#).is_empty()
+        );
+        let ev = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"thr_1","cwd":"/tmp"}}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![HarnessEvent::SessionStarted {
+                id: SessionId("thr_1".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_deltas() {
+        let t = parse_line(
+            r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"i1","delta":"hello"}}"#,
+        );
+        assert_eq!(
+            t,
+            vec![HarnessEvent::Text {
+                text: "hello".into()
+            }]
+        );
+        let r = parse_line(
+            r#"{"jsonrpc":"2.0","method":"item/reasoning/textDelta","params":{"delta":"thinking..."}}"#,
+        );
+        assert_eq!(
+            r,
+            vec![HarnessEvent::Reasoning {
+                text: "thinking...".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_turn_completed_usage_and_token_usage() {
+        let u = parse_line(
+            r#"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thr_1","turnId":"turn_1","tokenUsage":{"last":{"inputTokens":120,"outputTokens":30,"cachedInputTokens":100,"totalTokens":150},"total":{"inputTokens":120,"outputTokens":30,"cachedInputTokens":100,"totalTokens":150}}}}"#,
+        );
+        assert_eq!(
+            u,
+            vec![HarnessEvent::Usage(UsageSnapshot {
+                prompt_tokens: 120,
+                completion_tokens: 30,
+                cached_tokens: 100,
+                cost_usd: None,
+            })]
+        );
+        let done = parse_line(
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}}"#,
+        );
+        assert_eq!(
+            done,
+            vec![HarnessEvent::Done {
+                stop: "completed".into()
+            }]
+        );
+        let failed = parse_line(
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"boom"}}}}"#,
+        );
+        assert_eq!(
+            failed,
+            vec![HarnessEvent::Error {
+                message: "boom".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_approval_request_shapes() {
+        let cmd = parse_line(
+            r#"{"jsonrpc":"2.0","id":42,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"i1","command":["cargo","test"]}}"#,
+        );
+        assert_eq!(
+            cmd,
+            vec![HarnessEvent::ApprovalRequest {
+                id: "42".into(),
+                title: "cargo test".into(),
+                options: vec![
+                    "accept".to_string(),
+                    "acceptForSession".into(),
+                    "decline".into(),
+                ],
+            }]
+        );
+        let fc = parse_line(
+            r#"{"jsonrpc":"2.0","id":"req-9","method":"item/fileChange/requestApproval","params":{"changes":[{"path":"src/lib.rs"}]}}"#,
+        );
+        assert!(
+            matches!(&fc[0], HarnessEvent::ApprovalRequest { id, title, .. } if id=="\"req-9\"" && title.contains("src/lib.rs"))
+        );
+    }
+
+    #[test]
+    fn approval_policy_mapping() {
+        assert_eq!(approval_policy(Mode::Ask), "on-request");
+        assert_eq!(approval_policy(Mode::FullAuto), "never");
+    }
+
+    #[test]
+    fn parse_item_started_tool() {
+        let ev = parse_line(
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"i9","type":"commandExecution","command":["ls"]}}}"#,
+        );
+        assert!(
+            matches!(&ev[0], HarnessEvent::ToolCall { id, kind, status, .. } if id=="i9" && kind=="commandExecution" && status=="running")
+        );
+    }
+}
