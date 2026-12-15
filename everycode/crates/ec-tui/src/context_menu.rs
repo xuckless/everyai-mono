@@ -158,11 +158,7 @@ mod tests {
     use super::*;
     use crate::menubar::Dropdown;
     use crate::theme::Theme;
-    use ratatui::{
-        Terminal,
-        backend::TestBackend,
-        layout::Position,
-    };
+    use ratatui::{Terminal, backend::TestBackend, layout::Position};
 
     const SPOTS: [Spot; 8] = [
         Spot::Tab,

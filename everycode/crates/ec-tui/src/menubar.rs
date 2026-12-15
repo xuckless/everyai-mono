@@ -174,6 +174,8 @@ pub enum DropKey {
     Run(&'static str),
     Open(usize),
     Close,
+    /// Esc at submenu depth: `Menu` already popped one level; keep it open.
+    Pop,
     Used,
     Other,
 }
@@ -228,6 +230,51 @@ impl Dropdown {
             }
         }
         self.item = i as usize;
+        self.ensure_visible();
+    }
+
+    /// One clamped step in `dir`, skipping separators; false at the end.
+    fn step(&mut self, dir: isize) -> bool {
+        let n = self.entries.len() as isize;
+        let mut i = self.item as isize + dir;
+        while (0..n).contains(&i) {
+            if !self.entries[i as usize].label.is_empty() {
+                self.item = i as usize;
+                return true;
+            }
+            i += dir;
+        }
+        false
+    }
+
+    fn move_clamped(&mut self, dir: isize, steps: usize) {
+        for _ in 0..steps {
+            if !self.step(dir) {
+                break;
+            }
+        }
+        self.ensure_visible();
+    }
+
+    /// Rows from the last render rect (all entries before the first render).
+    fn visible_rows(&self) -> usize {
+        if self.rect.height > 2 {
+            usize::from(self.rect.height - 2)
+        } else if self.rect.height == 0 {
+            self.entries.len().max(1)
+        } else {
+            1
+        }
+    }
+
+    fn ensure_visible(&mut self) {
+        let rows = self.visible_rows();
+        if self.item < self.top {
+            self.top = self.item;
+        } else if self.item >= self.top + rows {
+            self.top = self.item + 1 - rows;
+        }
+        self.top = self.top.min(self.entries.len().saturating_sub(rows));
     }
 
     pub fn key(&mut self, ev: KeyEvent) -> DropKey {
@@ -245,8 +292,19 @@ impl Dropdown {
                 self.move_item(1);
                 DropKey::Used
             }
+            KeyCode::PageDown => {
+                let page = self.visible_rows();
+                self.move_clamped(1, page);
+                DropKey::Used
+            }
+            KeyCode::PageUp => {
+                let page = self.visible_rows();
+                self.move_clamped(-1, page);
+                DropKey::Used
+            }
             KeyCode::Home => {
                 self.item = 0;
+                self.ensure_visible();
                 DropKey::Used
             }
             KeyCode::End => {
@@ -271,14 +329,20 @@ impl Dropdown {
                 }) {
                     self.item = i;
                 }
+                self.ensure_visible();
                 DropKey::Used
             }
             _ => DropKey::Other,
         }
     }
 
-    pub fn wheel(&mut self, down: bool) {
-        self.move_item(if down { 1 } else { -1 });
+    /// Scroll by `delta * 3` rows (sign = direction), clamped at the
+    /// ends, skipping separators; `top` follows the selection.
+    pub fn wheel(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        self.move_clamped(delta.signum(), delta.unsigned_abs() * 3);
     }
 
     pub fn entry_at(&self, pos: Position) -> Option<usize> {
@@ -337,8 +401,8 @@ impl Dropdown {
             .min(full.width.max(1));
         let height = ((self.entries.len() as u16 + 2)
             .min(full.bottom().saturating_sub(min_y).saturating_sub(1)))
-            .max(3)
-            .min(full.height);
+        .max(3)
+        .min(full.height);
         // Keep >=1 margin from frame edges where the frame is big enough.
         let left = full.x + 1;
         let top = (full.y + 1).max(min_y);
@@ -370,12 +434,7 @@ impl Dropdown {
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         let rows = usize::from(inner.height).max(1);
-        if self.item < self.top {
-            self.top = self.item;
-        } else if self.item >= self.top + rows {
-            self.top = self.item + 1 - rows;
-        }
-        self.top = self.top.min(self.entries.len().saturating_sub(rows));
+        self.ensure_visible();
         let top = self.top;
         self.hits.clear();
         let entries = &self.entries;
@@ -474,6 +533,18 @@ impl Menu {
         }
     }
 
+    /// (level, entry) at `pos`, deepest level first (submenus overlap
+    /// their parent by one column, so shallowest-first hits the parent).
+    /// Per-level access stays via `levels()[li].entry_at(pos)`.
+    pub fn entry_at(&self, pos: Position) -> Option<(usize, usize)> {
+        for (level, dd) in self.levels.iter().enumerate().rev() {
+            if let Some(i) = dd.entry_at(pos) {
+                return Some((level, i));
+            }
+        }
+        None
+    }
+
     /// Pop one submenu level; false when already at the bar menu.
     pub fn pop(&mut self) -> bool {
         if self.levels.len() > 1 {
@@ -503,14 +574,33 @@ impl Menu {
 
     pub fn key(&mut self, ev: KeyEvent) -> DropKey {
         match ev.code {
+            KeyCode::Esc | KeyCode::F(10) if self.levels.len() > 1 => {
+                self.levels.pop();
+                return DropKey::Pop;
+            }
             KeyCode::Left if self.levels.len() > 1 => {
                 self.levels.pop();
                 return DropKey::Used;
             }
-            KeyCode::Right if self.levels.len() == 1 => {
+            KeyCode::Left => {
                 let n = self.bar.menus().len();
-                self.switch((self.menu + 1) % n);
+                if n > 0 {
+                    self.switch((self.menu + n - 1) % n);
+                }
                 return DropKey::Used;
+            }
+            // At bar level Right opens a submenu when the current entry
+            // has one (delegated below); only a leaf switches menu.
+            KeyCode::Right if self.levels.len() == 1 => {
+                let has_sub = self.levels[0]
+                    .entries
+                    .get(self.levels[0].item)
+                    .is_some_and(|en| !en.sub.is_empty());
+                if !has_sub {
+                    let n = self.bar.menus().len();
+                    self.switch((self.menu + 1) % n);
+                    return DropKey::Used;
+                }
             }
             _ => {}
         }
@@ -542,12 +632,22 @@ impl Menu {
                 })
                 .collect();
         }
-        // Each level drawn right of the previous one's anchor; simple stack.
+        // Cascade: each deeper level hangs off its parent's right edge
+        // (minus the shared border column), aligned with the parent's
+        // selected entry row. Per-level rects are stored by `render`.
         let mut at = Position { x, y: 1 };
-        for (idx, level) in self.levels.iter_mut().enumerate() {
+        for level in self.levels.iter_mut() {
             level.render(frame, t, at, 1);
-            at.x = at.x.saturating_add(10 + idx as u16 * 6);
-            at.y = 1 + (idx + 1) as u16;
+            let r = level.rect();
+            let entry_y = level
+                .hits
+                .iter()
+                .find(|(_, i)| *i == level.item)
+                .map(|(y, _)| *y);
+            at = Position {
+                x: r.x.saturating_add(r.width).saturating_sub(1),
+                y: entry_y.map_or(r.y, |y| y.saturating_sub(1)),
+            };
         }
     }
 }
@@ -618,7 +718,10 @@ mod tests {
         let sep_pos = Position { x: 3, y: 5 };
         assert!(!d.hover(sep_pos), "separator must not take the highlight");
         assert_eq!(d.item, 0);
-        assert!(!d.hover(Position { x: 59, y: 19 }), "outside must not hover");
+        assert!(
+            !d.hover(Position { x: 59, y: 19 }),
+            "outside must not hover"
+        );
         assert!(d.hover(Position { x: 3, y: 4 })); // Close other tabs
         assert_eq!(d.entries[d.item].label, "Close other tabs");
         assert!(!d.hover(Position { x: 3, y: 4 }), "same row: no change");
@@ -643,11 +746,11 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
         term.draw(|f| m.render(f, &theme, session_x)).unwrap();
         // Menu::hover on an entry in the open (top) level.
-        m.hover(Position { x: session_x + 1, y: 2 });
-        assert_eq!(
-            m.levels()[0].entries[m.levels()[0].item].label,
-            "New tab"
-        );
+        m.hover(Position {
+            x: session_x + 1,
+            y: 2,
+        });
+        assert_eq!(m.levels()[0].entries[m.levels()[0].item].label, "New tab");
         // Hover the File bar title (row 0) switches menus.
         let file_x = Bar::Full.titles(0)[0].0 + 1;
         m.hover(Position { x: file_x, y: 0 });
@@ -676,6 +779,136 @@ mod tests {
             y: sub_rect.y + 1,
         });
         assert_eq!(m.last().item, 0, "hover must apply to the deepest level");
+    }
+
+    fn render_menu(m: &mut Menu, x: u16, w: u16) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut term = Terminal::new(TestBackend::new(w, 20)).unwrap();
+        term.draw(|f| m.render(f, &theme, x)).unwrap();
+    }
+
+    #[test]
+    fn submenu_cascades_and_entry_at_is_deepest_first() {
+        let session_x = Bar::Full.titles(0)[3].0;
+        let mut m = Menu::new(Bar::Full, 3); // Session
+        for _ in 0..2 {
+            m.key(key(KeyCode::Down));
+        }
+        m.key(key(KeyCode::Enter)); // opens Hand off submenu
+        render_menu(&mut m, session_x, 100);
+        let (r0, r1) = (m.levels()[0].rect(), m.levels()[1].rect());
+        assert_eq!(r1.x, r0.x + r0.width - 1, "{r0:?} -> {r1:?}");
+        // The shared border column is inside both rects on the parent's
+        // selected row: deepest level must win the hit.
+        let pos = Position {
+            x: r1.x,
+            y: r1.y + 1,
+        };
+        assert!(r0.contains(pos) && r1.contains(pos));
+        assert_eq!(m.levels()[0].entry_at(pos), Some(3)); // Hand off…
+        assert_eq!(m.entry_at(pos), Some((1, 0)));
+        assert_eq!(m.entry_at(Position { x: 99, y: 19 }), None);
+    }
+
+    #[test]
+    fn right_opens_submenu_at_top_but_leaf_switches_left_prev_esc_pops() {
+        // Right on a top-level submenu entry opens it (no menu switch).
+        let mut m = Menu::new(Bar::Full, 3); // Session
+        for _ in 0..2 {
+            m.key(key(KeyCode::Down));
+        }
+        assert_eq!(m.key(key(KeyCode::Right)), DropKey::Used);
+        assert_eq!(m.levels().len(), 2);
+        assert_eq!(m.menu, 3);
+        // Esc pops one level; again at bar level it closes.
+        assert_eq!(m.key(key(KeyCode::Esc)), DropKey::Pop);
+        assert_eq!(m.levels().len(), 1);
+        assert_eq!(m.key(key(KeyCode::Esc)), DropKey::Close);
+        // Right on a leaf at bar level switches to the next menu.
+        let mut m = Menu::new(Bar::Full, 0); // File: New tab (leaf)
+        assert_eq!(m.key(key(KeyCode::Right)), DropKey::Used);
+        assert_eq!(m.menu, 1);
+        // Left at bar level switches to the previous menu, wrapping.
+        let mut m = Menu::new(Bar::Full, 0);
+        assert_eq!(m.key(key(KeyCode::Left)), DropKey::Used);
+        assert_eq!(m.menu, MENUS.len() - 1);
+        // Left with a submenu open pops one level (unchanged).
+        let mut m = Menu::new(Bar::Full, 3);
+        for _ in 0..2 {
+            m.key(key(KeyCode::Down));
+        }
+        m.key(key(KeyCode::Enter));
+        assert_eq!(m.key(key(KeyCode::Left)), DropKey::Used);
+        assert_eq!(m.levels().len(), 1);
+    }
+
+    static MANY: &[Entry] = &[
+        e("Item00", "R00"),
+        e("Item01", "R01"),
+        e("Item02", "R02"),
+        e("Item03", "R03"),
+        e("Item04", "R04"),
+        SEP,
+        e("Item05", "R05"),
+        e("Item06", "R06"),
+        e("Item07", "R07"),
+        e("Item08", "R08"),
+        e("Item09", "R09"),
+        SEP,
+        e("Item10", "R10"),
+        e("Item11", "R11"),
+        e("Item12", "R12"),
+        e("Item13", "R13"),
+        e("Item14", "R14"),
+        e("Item15", "R15"),
+        e("Item16", "R16"),
+        e("Item17", "R17"),
+        e("Item18", "R18"),
+        e("Item19", "R19"),
+    ];
+
+    #[test]
+    fn dropdown_page_and_wheel_clamp_skip_seps_and_follow_top() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut d = Dropdown::new(MANY.iter());
+        // Height 10 -> rect height 8 -> 6 visible rows per page.
+        let mut term = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        term.draw(|f| d.render(f, &theme, Position { x: 2, y: 1 }, 1))
+            .unwrap();
+        assert_eq!(usize::from(d.rect().height - 2), 6);
+        let label = |d: &Dropdown| d.entries[d.item].label;
+        // PageDown steps 6 entries, skipping the separator at index 5.
+        for want in ["Item06", "Item12", "Item18", "Item19", "Item19"] {
+            assert_eq!(d.key(key(KeyCode::PageDown)), DropKey::Used);
+            assert_eq!(label(&d), want, "PageDown must clamp, never wrap");
+            let rows = usize::from(d.rect().height - 2);
+            assert!(
+                d.top <= d.item && d.item < d.top + rows,
+                "top {} must follow item {}",
+                d.top,
+                d.item
+            );
+        }
+        for _ in 0..10 {
+            d.key(key(KeyCode::PageUp));
+            assert!(!label(&d).is_empty(), "PageUp landed on a separator");
+        }
+        assert_eq!(label(&d), "Item00");
+        // Wheel: delta*3 rows, clamped, separators skipped.
+        d.wheel(1);
+        assert_eq!(label(&d), "Item03");
+        d.wheel(1);
+        assert_eq!(label(&d), "Item06"); // sep at 5 skipped within the 3 steps
+        d.wheel(-1);
+        assert_eq!(label(&d), "Item03");
+        d.wheel(100);
+        assert_eq!(label(&d), "Item19");
+        d.wheel(-100);
+        assert_eq!(label(&d), "Item00");
+        d.wheel(0);
+        assert_eq!(label(&d), "Item00");
     }
 
     #[test]
