@@ -14,6 +14,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 use std::cell::RefCell;
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -125,6 +126,29 @@ pub struct LiveSession {
     pub(crate) tool_rows: RefCell<Vec<(usize, Rect)>>,
     /// (item index, first-line rect) for every item, rebuilt each render.
     pub(crate) item_rows: RefCell<Vec<(usize, Rect)>>,
+    /// Visible visual rows of the transcript, rebuilt each render; the
+    /// hit-test basis for drag selection.
+    pub vis_lines: RefCell<Vec<VisRow>>,
+    /// Plain transcript text (see `plain_lines`), rebuilt each render.
+    pub plain_text: RefCell<String>,
+    /// Drag-selection byte offsets into `plain_text`, ordered (start, end).
+    pub sel: Option<(usize, usize)>,
+    pub(crate) sel_anchor: Option<usize>,
+}
+
+/// One visible visual (wrapped) transcript row and where its plain text
+/// lives in `LiveSession::plain_text`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisRow {
+    pub rect: Rect,
+    /// Sanitized plain text of this visual row (a slice of one logical
+    /// plain line; empty for the blank separator row between items).
+    pub text: String,
+    /// Byte offset of `text` in the transcript plain text.
+    pub start: usize,
+    /// Display columns before `text` on this row (the decorative prefix
+    /// on a logical line's first visual row, 0 on continuations).
+    pub col0: u16,
 }
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -169,7 +193,7 @@ pub(crate) fn sanitize(text: &str) -> String {
     out
 }
 
-fn format_cost(cost: f64) -> String {
+pub(crate) fn format_cost(cost: f64) -> String {
     if cost > 0.0 && cost < 0.01 {
         let s = format!("${cost:.4}");
         let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -232,6 +256,10 @@ impl LiveSession {
             scroll: 0,
             tool_rows: RefCell::new(Vec::new()),
             item_rows: RefCell::new(Vec::new()),
+            vis_lines: RefCell::new(Vec::new()),
+            plain_text: RefCell::new(String::new()),
+            sel: None,
+            sel_anchor: None,
         }
     }
 
@@ -720,6 +748,113 @@ impl LiveSession {
         self.cfg.mode = mode;
         Ok(())
     }
+    /// Set the mode by an advertised (harness-native) name. Names that
+    /// `Mode::parse` understands map onto the normalized mode; anything
+    /// else is rejected with an error item. Limitation: an unadvertised
+    /// ACP mode name cannot be sent raw, because
+    /// `HarnessAdapter::set_mode` takes the `Mode` enum — that would
+    /// need an adapter-API change.
+    pub fn set_mode_name(&mut self, name: &str) -> Result<(), String> {
+        match Mode::parse(name) {
+            Some(m) => self.set_mode(m),
+            None => {
+                let msg = format!("unknown mode {name} for this harness");
+                self.items.push(Item::Error(msg.clone()));
+                Err(msg)
+            }
+        }
+    }
+
+    /// Clear the transcript (items, scroll, queued prompt, selection).
+    /// Usage and catalog state are kept.
+    pub fn clear_transcript(&mut self) {
+        self.items.clear();
+        self.scroll = 0;
+        self.queued = None;
+        self.sel_clear();
+        self.vis_lines.borrow_mut().clear();
+        self.plain_text.borrow_mut().clear();
+    }
+
+    pub fn push_notice(&mut self, msg: String) {
+        self.items.push(Item::Notice(msg));
+    }
+
+    /// The pending user-input request (id + questions), if any.
+    pub fn pending_question(&self) -> Option<(String, Vec<QuestionInfo>)> {
+        self.items.iter().rev().find_map(|it| match it {
+            Item::Question {
+                id,
+                questions,
+                answer: None,
+            } => Some((id.clone(), questions.clone())),
+            _ => None,
+        })
+    }
+
+    // ---- transcript drag selection -------------------------------------
+    // Plain text = every item's plain lines (see `plain_lines`) joined
+    // by '\n'; decorative display prefixes (›, ∴, ▸, indents) are NOT in
+    // it, so a copy carries the text without the decoration.
+
+    fn offset_at(&self, pos: Position) -> Option<usize> {
+        let vis = self.vis_lines.borrow();
+        if vis.is_empty() {
+            return None;
+        }
+        let row = vis
+            .iter()
+            .find(|r| r.rect.y == pos.y)
+            .or_else(|| {
+                if pos.y < vis.first().expect("nonempty").rect.y {
+                    vis.first()
+                } else {
+                    vis.last()
+                }
+            })
+            .expect("nonempty");
+        let col = (pos.x.saturating_sub(row.rect.x).saturating_sub(row.col0)) as usize;
+        Some(row.start + col_to_byte(&row.text, col))
+    }
+
+    /// Start a new selection anchored at `pos` (last render's rows).
+    pub fn sel_set(&mut self, pos: Position) {
+        match self.offset_at(pos) {
+            Some(off) => {
+                self.sel_anchor = Some(off);
+                self.sel = Some((off, off));
+            }
+            None => self.sel_clear(),
+        }
+    }
+
+    pub fn sel_extend(&mut self, pos: Position) {
+        let Some(off) = self.offset_at(pos) else {
+            return;
+        };
+        let anchor = self
+            .sel_anchor
+            .or_else(|| self.sel.map(|(s, _)| s))
+            .unwrap_or(off);
+        self.sel_anchor = Some(anchor);
+        self.sel = Some((anchor.min(off), anchor.max(off)));
+    }
+
+    pub fn sel_clear(&mut self) {
+        self.sel = None;
+        self.sel_anchor = None;
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (s, e) = self.sel?;
+        if s >= e {
+            return None;
+        }
+        let pt = self.plain_text.borrow();
+        let (s, e) = (s.min(pt.len()), e.min(pt.len()));
+        pt.get(s..e).filter(|t| !t.is_empty()).map(str::to_string)
+    }
+
     pub fn interrupt(&mut self) -> Result<(), String> {
         self.expire_approvals();
         self.busy = false;
@@ -881,6 +1016,136 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
     }
 }
 
+fn text_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
+/// Byte index of the first char starting at or after display column
+/// `col` in `text` (`text.len()` past the end).
+fn col_to_byte(text: &str, col: usize) -> usize {
+    let mut acc = 0usize;
+    for (b, c) in text.char_indices() {
+        if acc >= col {
+            return b;
+        }
+        acc += UnicodeWidthChar::width(c).unwrap_or(0);
+    }
+    text.len()
+}
+
+/// Display width of the chars before byte offset `byte` in `text`.
+fn byte_to_col(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())]
+        .chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
+/// Plain (copyable) lines of an item, paired with the display-column
+/// width of the decorative prefix `item_lines` puts before each line.
+/// Counts must mirror `item_lines` exactly (render pads defensively).
+/// Plain lines are sanitized and prefix-free: reasoning without `∴`,
+/// tool rows as `title status kind` + output lines without `▸`/indent,
+/// user/agent text bare. The transcript plain text is these lines, for
+/// all items in order, joined by '\n'.
+fn plain_lines(item: &Item) -> Vec<(String, usize)> {
+    match item {
+        Item::User(t) => t.lines().map(|l| (sanitize(l), 2)).collect(),
+        Item::Agent(t) => t.lines().map(|l| (sanitize(l), 0)).collect(),
+        Item::Reasoning(t) => t.lines().map(|l| (sanitize(l), 2)).collect(),
+        Item::Tool {
+            title,
+            kind,
+            status,
+            output,
+            expanded,
+            ..
+        } => {
+            let mut first = sanitize(title);
+            if !status.is_empty() {
+                first.push(' ');
+                first.push_str(&sanitize(status));
+            }
+            if !kind.is_empty() {
+                first.push(' ');
+                first.push_str(&sanitize(kind));
+            }
+            let mut v = vec![(first, 2)];
+            let lines: Box<dyn Iterator<Item = &str>> = if *expanded {
+                Box::new(output.lines())
+            } else {
+                Box::new(output.lines().take(3))
+            };
+            v.extend(lines.map(|l| (sanitize(l), 2)));
+            v
+        }
+        Item::Approval {
+            title,
+            options,
+            resolved,
+            ..
+        } => {
+            let mut v = vec![(format!("Approval: {}", sanitize(title)), 2)];
+            match resolved {
+                Some(d) => v.push((format!("→ {}", sanitize(d)), 2)),
+                None => {
+                    v.push((
+                        "Alt+A approve · Alt+T always · Alt+R deny · right-click options"
+                            .to_string(),
+                        2,
+                    ));
+                    for (i, o) in options.iter().enumerate() {
+                        v.push((format!("[{}] {}", i + 1, sanitize(o)), 2));
+                    }
+                }
+            }
+            v
+        }
+        Item::Question {
+            questions, answer, ..
+        } => {
+            let header = questions
+                .first()
+                .map(|q| {
+                    if q.header.is_empty() {
+                        q.question.clone()
+                    } else {
+                        q.header.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let n_options: usize = questions.iter().map(|q| q.options.len()).sum();
+            let suffix = if answer.is_some() { " · answered" } else { "" };
+            vec![(
+                sanitize(&format!(
+                    "question · {header} · {n_options} options{suffix}"
+                )),
+                2,
+            )]
+        }
+        Item::Notice(t) => {
+            let mut v: Vec<(String, usize)> = t.lines().map(|l| (sanitize(l), 0)).collect();
+            if v.is_empty() {
+                v.push((String::new(), 0));
+            }
+            v
+        }
+        Item::Error(t) => {
+            let mut v: Vec<(String, usize)> = t
+                .lines()
+                .enumerate()
+                .map(|(i, l)| (sanitize(l), if i == 0 { 7 } else { 0 }))
+                .collect();
+            if v.is_empty() {
+                v.push((String::new(), 7));
+            }
+            v
+        }
+    }
+}
+
 pub fn render(
     frame: &mut Frame,
     area: Rect,
@@ -926,26 +1191,70 @@ pub fn render(
         ..layout[0]
     };
     let inner_width = text_area.width.max(1) as usize;
-    let wrapped = |l: &Line<'static>| {
-        let w = l.width();
-        if w == 0 { 1 } else { w.div_ceil(inner_width) }
-    };
     let mut lines: Vec<Line<'static>> = Vec::new();
     // (item idx, wrapped offset of its first line, is_tool)
     let mut firsts: Vec<(usize, usize, bool)> = Vec::new();
-    let mut offset = 0usize;
+    // (wrapped offset, plain segment, plain start, prefix cols)
+    let mut vis_all: Vec<(usize, String, usize, u16)> = Vec::new();
+    let mut plain_all: Vec<String> = Vec::new();
+    let mut offset = 0usize; // wrapped (visual) rows so far
+    let mut plain_off = 0usize; // byte offset of the next plain line
+    let mut prev_plain_end: Option<usize> = None;
     for (idx, item) in session.items.iter().enumerate() {
-        if !lines.is_empty() {
+        if idx > 0 {
             lines.push(Line::from(""));
+            // The blank separator row maps to the '\n' joining the
+            // previous item's last plain line to this item's first.
+            if let Some(end) = prev_plain_end {
+                vis_all.push((offset, String::new(), end, 0));
+            }
             offset += 1;
         }
         firsts.push((idx, offset, matches!(item, Item::Tool { .. })));
-        for l in item_lines(item, theme) {
-            offset += wrapped(&l);
-            lines.push(l);
+        let disp = item_lines(item, theme);
+        let mut plain = plain_lines(item);
+        if plain.len() < disp.len() {
+            for l in &disp[plain.len()..] {
+                let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                plain.push((t, 0));
+            }
+        }
+        plain.truncate(disp.len());
+        for ((pline, prefix), dline) in plain.into_iter().zip(disp) {
+            let disp_w = dline.width();
+            let nchunks = if disp_w == 0 {
+                1
+            } else {
+                disp_w.div_ceil(inner_width)
+            };
+            let plain_w = text_width(&pline);
+            for c in 0..nchunks {
+                let p_start = (c * inner_width).saturating_sub(prefix).min(plain_w);
+                let p_end = ((c + 1) * inner_width)
+                    .saturating_sub(prefix)
+                    .min(plain_w)
+                    .max(p_start);
+                let (b0, b1) = (col_to_byte(&pline, p_start), col_to_byte(&pline, p_end));
+                vis_all.push((
+                    offset,
+                    pline.get(b0..b1).unwrap_or("").to_string(),
+                    plain_off + b0,
+                    if c == 0 {
+                        u16::try_from(prefix).unwrap_or(u16::MAX)
+                    } else {
+                        0
+                    },
+                ));
+                offset += 1;
+            }
+            prev_plain_end = Some(plain_off + pline.len());
+            plain_off += pline.len() + 1; // +1 for the '\n' join
+            plain_all.push(pline);
+            lines.push(dline);
         }
     }
     let total_wrapped = offset;
+    *session.plain_text.borrow_mut() = plain_all.join("\n");
     let para = Paragraph::new(lines)
         .block(Block::new().style(Style::new().bg(theme.c(theme.bg))))
         .wrap(Wrap { trim: false });
@@ -954,7 +1263,8 @@ pub fn render(
     let start = total_wrapped
         .saturating_sub(height)
         .saturating_sub(session.scroll);
-    // Record visible first-line rects for hit-testing (item_at/tool_at).
+    // Record visible first-line rects for hit-testing (item_at/tool_at)
+    // and visible visual rows for drag selection (vis_lines).
     {
         let mut items = Vec::new();
         let mut tools = Vec::new();
@@ -974,12 +1284,50 @@ pub fn render(
         }
         *session.item_rows.borrow_mut() = items;
         *session.tool_rows.borrow_mut() = tools;
+        let vis: Vec<VisRow> = vis_all
+            .into_iter()
+            .filter(|(off, _, _, _)| *off >= start && *off < start + height)
+            .map(|(off, text, start_b, col0)| VisRow {
+                rect: Rect {
+                    x: text_area.x,
+                    y: text_area.y.saturating_add((off - start) as u16),
+                    width: text_area.width,
+                    height: 1,
+                },
+                text,
+                start: start_b,
+                col0,
+            })
+            .collect();
+        *session.vis_lines.borrow_mut() = vis;
     }
     frame.render_widget(Clear, text_area);
     frame.render_widget(
         para.scroll((start.min(u16::MAX as usize) as u16, 0)),
         text_area,
     );
+    // Selection highlight over the rendered text.
+    if let Some((sel_s, sel_e)) = session.sel.filter(|(s, e)| s < e) {
+        let sel_style = Style::new().bg(theme.c(theme.bg_sel));
+        let vis = session.vis_lines.borrow();
+        for row in vis.iter() {
+            let row_end = row.start + row.text.len();
+            let (ov_s, ov_e) = (sel_s.max(row.start), sel_e.min(row_end));
+            if ov_s >= ov_e {
+                continue;
+            }
+            let col_s = row.col0 as usize + byte_to_col(&row.text, ov_s - row.start);
+            let col_e = row.col0 as usize + byte_to_col(&row.text, ov_e - row.start);
+            if col_e > col_s {
+                let rect = Rect {
+                    x: row.rect.x.saturating_add(col_s as u16),
+                    width: (col_e - col_s) as u16,
+                    ..row.rect
+                };
+                frame.buffer_mut().set_style(rect, sel_style);
+            }
+        }
+    }
     if let Some(box_area) = composer_row {
         frame.render_widget(Clear, box_area);
         composer.render(frame, box_area, theme, " message · /commands · @file ");
@@ -1797,5 +2145,103 @@ pub(crate) mod tests {
         s2.cfg.model = Some("m1".into());
         s2.clear_model().unwrap();
         assert_eq!(s2.cfg.model, None);
+    }
+
+    #[test]
+    fn transcript_selection_plain_text_and_offsets() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut s = live();
+        s.items.push(Item::User("hello world".into()));
+        s.items.push(Item::Agent("foo\nbar baz".into()));
+        s.items.push(Item::Reasoning("think hard".into()));
+        s.items.push(Item::Tool {
+            id: "t".into(),
+            title: "run tests".into(),
+            kind: "bash".into(),
+            status: "done".into(),
+            output: "3 passed".into(),
+            expanded: false,
+        });
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 14,
+        };
+        let mut term = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        term.draw(|f| {
+            let _ = render(
+                f,
+                area,
+                &theme,
+                &s,
+                &crate::composer::Composer::new(),
+                false,
+            );
+        })
+        .unwrap();
+        // Plain text: items joined by '\n', decorative prefixes gone.
+        assert_eq!(
+            s.plain_text.borrow().as_str(),
+            "hello world\nfoo\nbar baz\nthink hard\nrun tests done bash\n3 passed"
+        );
+        // Visual rows: user(0), blank(1), foo(2), bar(3), blank(4),
+        // reasoning(5), blank(6), tool(7), output(8). Width 60 ->
+        // margin 1 (x=1); user prefix ›+space = 2 cols.
+        s.sel_set(Position::new(1 + 2 + 6, 0));
+        assert_eq!(s.selected_text(), None, "anchor alone is empty");
+        s.sel_extend(Position::new(1 + 3, 3));
+        assert_eq!(s.selected_text().as_deref(), Some("world\nfoo\nbar"));
+        // Backwards extension orders the offsets around the anchor (6).
+        s.sel_extend(Position::new(1 + 2 + 1, 0));
+        assert_eq!(s.selected_text().as_deref(), Some("ello "));
+        s.sel_clear();
+        assert_eq!(s.sel, None);
+        assert_eq!(s.selected_text(), None);
+    }
+
+    #[test]
+    fn clear_transcript_keeps_usage_and_catalog() {
+        let mut s = live();
+        s.fold(HarnessEvent::Catalog {
+            models: vec![ModelInfo {
+                id: "m1".into(),
+                label: "M1".into(),
+            }],
+            modes: vec![],
+            commands: vec![],
+            config_options: vec![],
+        });
+        s.fold(HarnessEvent::Usage(UsageSnapshot {
+            prompt_tokens: 7,
+            ..Default::default()
+        }));
+        s.items.push(Item::Agent("hi".into()));
+        s.scroll = 4;
+        s.queued = Some("later".into());
+        s.sel = Some((0, 2));
+        s.clear_transcript();
+        assert!(s.items.is_empty());
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.queued, None);
+        assert_eq!(s.sel, None);
+        assert_eq!(s.usage.prompt_tokens, 7);
+        assert_eq!(s.catalog_models().len(), 1);
+    }
+
+    #[test]
+    fn set_mode_name_parses_and_rejects_unknown() {
+        let mut s = live();
+        s.set_mode_name("plan").unwrap();
+        assert_eq!(s.cfg.mode, Mode::Plan);
+        let err = s.set_mode_name("weird-mode").unwrap_err();
+        assert!(err.contains("unknown mode weird-mode"), "{err}");
+        assert_eq!(s.cfg.mode, Mode::Plan, "unknown name changes nothing");
+        assert!(
+            s.items
+                .iter()
+                .any(|i| matches!(i, Item::Error(m) if m.contains("unknown mode weird-mode")))
+        );
     }
 }

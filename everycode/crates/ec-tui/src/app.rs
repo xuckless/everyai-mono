@@ -9,12 +9,14 @@ use crate::diff_view::{DiffCache, diff_rows, render_rows as render_diff_rows};
 use crate::home::{HomeView, render as render_home};
 use crate::menubar::{Bar, DropKey, Dropdown, Menu};
 use crate::picker::{Picker, PickerItem};
-use crate::session_view::{Item, LiveSession, content_margin, render as render_session};
+use crate::session_view::{
+    Item, LiveSession, content_margin, format_cost, render as render_session,
+};
 use crate::splits::{Axis, Drag, PaneId, Panes};
 use crate::tabs::{Tab, TabKind, Tabs};
 use crate::theme::Theme;
 use ec_context::{HarnessId, SessionSummary, Store};
-use ec_harness::{Approval, Effort, Mode, SessionConfig, SessionId, adapter_for};
+use ec_harness::{Approval, Effort, Mode, QuestionInfo, SessionConfig, SessionId, adapter_for};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -23,7 +25,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -251,6 +253,15 @@ pub enum Slash {
     Sync,
     Edit,
     Quit,
+    Clear,
+    Resume,
+    Fork,
+    Rewind(Option<String>),
+    Diff,
+    Skills,
+    Mcp,
+    Doctor,
+    Login,
     Unknown(String),
 }
 
@@ -275,6 +286,15 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         "sync" => Slash::Sync,
         "edit" => Slash::Edit,
         "quit" => Slash::Quit,
+        "clear" => Slash::Clear,
+        "resume" => Slash::Resume,
+        "fork" => Slash::Fork,
+        "rewind" => Slash::Rewind(arg),
+        "diff" => Slash::Diff,
+        "skills" => Slash::Skills,
+        "mcp" => Slash::Mcp,
+        "doctor" => Slash::Doctor,
+        "login" => Slash::Login,
         other => Slash::Unknown(other.to_string()),
     })
 }
@@ -289,6 +309,115 @@ fn edit_draft(text: &str) -> String {
     parts.next().unwrap_or("").trim().to_string()
 }
 
+/// JSON string literal for `s` (hand-rolled: ec-tui carries no
+/// serde_json dependency).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Answers JSON for the question card:
+/// `[{"header":..,"selected":[labels..],"other":..}, …]`.
+fn question_answers_json(questions: &[QuestionInfo], answers: &[QAnswer]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (i, q) in questions.iter().enumerate() {
+        let empty = QAnswer::default();
+        let a = answers.get(i).unwrap_or(&empty);
+        let mut sel: Vec<usize> = a.selected.clone();
+        sel.sort_unstable();
+        let labels: Vec<String> = sel
+            .iter()
+            .filter_map(|&oi| q.options.get(oi))
+            .map(|(label, _)| json_escape(label))
+            .collect();
+        parts.push(format!(
+            "{{\"header\":{},\"selected\":[{}],\"other\":{}}}",
+            json_escape(&q.header),
+            labels.join(","),
+            json_escape(&a.other)
+        ));
+    }
+    format!("[{}]", parts.join(","))
+}
+
+/// Select (single) or toggle (multi) option `opt` of a question.
+fn q_select(q: &QuestionInfo, a: &mut QAnswer, opt: usize) {
+    if opt >= q.options.len() {
+        return;
+    }
+    if q.multi_select {
+        match a.selected.iter().position(|&x| x == opt) {
+            Some(p) => {
+                a.selected.remove(p);
+            }
+            None => a.selected.push(opt),
+        }
+    } else {
+        a.selected = vec![opt];
+    }
+    a.other_active = false;
+}
+
+/// Greedy word wrap to `width` display columns; long words hard-break.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        if raw.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            if disp_width(word) > width {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                let mut chunk = String::new();
+                let mut cw = 0usize;
+                for c in word.chars() {
+                    let w = UnicodeWidthChar::width(c).unwrap_or(0);
+                    if cw + w > width && !chunk.is_empty() {
+                        out.push(std::mem::take(&mut chunk));
+                        cw = 0;
+                    }
+                    chunk.push(c);
+                    cw += w;
+                }
+                cur = chunk;
+            } else if cur.is_empty() {
+                cur = word.to_string();
+            } else if disp_width(&cur) + 1 + disp_width(word) <= width {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut cur));
+                cur = word.to_string();
+            }
+        }
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Command,
@@ -299,6 +428,25 @@ pub enum PickerKind {
     Recall,
     Handoff,
     File,
+    SkillInsert,
+}
+
+/// One question's answers in the question card.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QAnswer {
+    pub selected: Vec<usize>,
+    pub other: String,
+    pub other_active: bool,
+}
+
+/// Clickable parts of the question card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QHit {
+    Option(usize),
+    Other,
+    Next,
+    Submit,
+    Back,
 }
 
 pub enum Overlay {
@@ -310,6 +458,14 @@ pub enum Overlay {
         stack: Vec<Dropdown>,
     },
     Picker(Box<Picker>, PickerKind),
+    Usage,
+    Question {
+        req_id: String,
+        questions: Vec<QuestionInfo>,
+        idx: usize,
+        answers: Vec<QAnswer>,
+        hits: Vec<(Rect, QHit)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +492,15 @@ const COMMAND_ITEMS: &[(&str, &str)] = &[
     ("/sync — resync context links", "/sync"),
     ("/edit — draft in the editor", "/edit"),
     ("/quit — quit everycode", "/quit"),
+    ("/clear — clear transcript / composer", "/clear"),
+    ("/resume — resume a past session", "/resume"),
+    ("/fork — fork this session", "/fork"),
+    ("/rewind — roll back turns", "/rewind"),
+    ("/diff — toggle diff split", "/diff"),
+    ("/skills — insert a skill", "/skills"),
+    ("/mcp — MCP configuration", "/mcp"),
+    ("/doctor — write a doctor report", "/doctor"),
+    ("/login — harness sign-in hint", "/login"),
 ];
 
 #[derive(Default)]
@@ -386,6 +551,13 @@ pub struct App {
     dividers: Vec<crate::splits::Divider>,
     drag_node: Rect,
     draft_path: Option<PathBuf>,
+    /// Request id of a question card dismissed with Esc; the card does
+    /// not reopen for the same id (a new id reopens it).
+    question_dismissed: Option<String>,
+    /// True while a transcript drag-selection is in progress.
+    transcript_drag: bool,
+    /// Last rendered usage-modal rect (outside-click hit test).
+    usage_rect: Option<Rect>,
 }
 
 impl App {
@@ -433,6 +605,9 @@ impl App {
             dividers: Vec::new(),
             drag_node: Rect::default(),
             draft_path: None,
+            question_dismissed: None,
+            transcript_drag: false,
+            usage_rect: None,
         }
     }
 
@@ -529,10 +704,16 @@ impl App {
     }
 
     fn open_command_picker(&mut self) {
-        let items = COMMAND_ITEMS
+        let mut items: Vec<PickerItem> = COMMAND_ITEMS
             .iter()
             .map(|(l, v)| PickerItem::new(*l, *v))
             .collect();
+        if let Some(live) = self.tabs.active_tab().live() {
+            for c in live.catalog_commands() {
+                let name = c.name.trim_start_matches('/');
+                items.push(PickerItem::new(format!("/{name}"), format!("/{name}")));
+            }
+        }
         self.open_picker(Picker::new("commands", items), PickerKind::Command);
     }
 
@@ -545,19 +726,28 @@ impl App {
     }
 
     fn open_model_picker(&mut self) {
-        let mut items = vec![PickerItem::new("default (harness default)", "")];
-        if let Some(m) = &self.cfg.model {
-            items.push(PickerItem::new(m.clone(), m.clone()));
-        }
-        if let Some(s) = self
-            .tabs
-            .active_tab()
-            .live()
-            .and_then(|s| s.cfg.model.clone())
-            && Some(&s) != self.cfg.model.as_ref()
-        {
-            items.push(PickerItem::new(s.clone(), s));
-        }
+        // Live tab: harness-advertised catalog (+ current model when not
+        // advertised). Home: the configured model only.
+        let live_items: Option<Vec<PickerItem>> = self.tabs.active_tab().live().map(|live| {
+            let mut items = vec![PickerItem::new("default (harness default)", "")];
+            for m in live.catalog_models() {
+                items.push(PickerItem::new(m.label.clone(), m.id.clone()));
+            }
+            if let Some(cur) = &live.cfg.model
+                && !cur.is_empty()
+                && !live.catalog_models().iter().any(|m| &m.id == cur)
+            {
+                items.push(PickerItem::new(cur.clone(), cur.clone()));
+            }
+            items
+        });
+        let items = live_items.unwrap_or_else(|| {
+            let mut items = vec![PickerItem::new("default (harness default)", "")];
+            if let Some(m) = &self.cfg.model {
+                items.push(PickerItem::new(m.clone(), m.clone()));
+            }
+            items
+        });
         self.open_picker(Picker::new("model", items), PickerKind::Model);
     }
 
@@ -570,11 +760,59 @@ impl App {
     }
 
     fn open_mode_picker(&mut self) {
-        let items = ["ask", "auto-edit", "plan", "full-auto"]
-            .iter()
-            .map(|m| PickerItem::new(*m, *m))
-            .collect();
+        let catalog: Vec<String> = self
+            .tabs
+            .active_tab()
+            .live()
+            .map(|live| live.catalog_modes().to_vec())
+            .unwrap_or_default();
+        let items: Vec<PickerItem> = if !catalog.is_empty() {
+            catalog
+                .iter()
+                .map(|m| PickerItem::new(m.clone(), m.clone()))
+                .collect()
+        } else {
+            ["ask", "auto-edit", "plan", "full-auto"]
+                .iter()
+                .map(|m| PickerItem::new(*m, *m))
+                .collect()
+        };
         self.open_picker(Picker::new("mode", items), PickerKind::Mode);
+    }
+
+    fn skill_names(&self) -> Vec<String> {
+        let root = ec_context::git_root(&self.cfg.cwd).unwrap_or_else(|| self.cfg.cwd.clone());
+        let mut names: Vec<String> = Vec::new();
+        for dir in [
+            home_dir().join(".everycode").join("skills"),
+            root.join(".everycode").join("skills"),
+        ] {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if e.path().is_dir()
+                        && let Some(n) = e.file_name().to_str()
+                    {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn open_skill_picker(&mut self) {
+        let names = self.skill_names();
+        if names.is_empty() {
+            self.notice("no skills in ~/.everycode/skills or <repo>/.everycode/skills");
+            return;
+        }
+        let items = names
+            .iter()
+            .map(|n| PickerItem::new(n.clone(), n.clone()))
+            .collect();
+        self.open_picker(Picker::new("skills", items), PickerKind::SkillInsert);
     }
 
     fn open_recall_picker(&mut self, query: &str) {
@@ -620,26 +858,68 @@ impl App {
 
     // ---- actions ----------------------------------------------------------
 
+    fn live_handoff_packet(&self) -> Option<String> {
+        let live = self.tabs.active_tab().live()?;
+        let first_user = live.items.iter().find_map(|it| match it {
+            Item::User(t) => Some(t.clone()),
+            _ => None,
+        });
+        let recent: Vec<String> = live.items.iter().map(|it| it.text()).collect();
+        let summary = SessionSummary {
+            harness: live.cfg.kind,
+            session_id: live
+                .session_id()
+                .map(|id| id.0)
+                .unwrap_or_else(|| "live".into()),
+            repo: Some(self.repo.clone()),
+            timestamp: None,
+            title: first_user.unwrap_or_default(),
+            recent_turns: recent,
+            path: self.cfg.cwd.clone(),
+        };
+        Some(ec_context::handoff_packet(&summary))
+    }
+
+    fn do_fork(&mut self) {
+        let Some(kind) = self.tabs.active_tab().live().map(|s| s.cfg.kind) else {
+            self.notice("no live session to fork");
+            return;
+        };
+        let forked = match self.tabs.active_tab_mut().live_mut() {
+            Some(live) => live.fork(),
+            None => return,
+        };
+        if let Err(e) = forked {
+            self.notice(format!("fork: {e}"));
+            return;
+        }
+        let Some(packet) = self.live_handoff_packet() else {
+            self.notice("no session to fork");
+            return;
+        };
+        let src_title = self.tabs.active_tab().title.clone();
+        let title = if src_title.is_empty() {
+            format!("→ {} (fork)", kind.as_str())
+        } else {
+            format!("{src_title} (fork)")
+        };
+        let mut cfg = self.base_config(kind);
+        cfg.seed_prompt = None;
+        let adapter = adapter_for(kind, cfg.binary.as_deref());
+        let live = LiveSession::new(adapter, cfg, Some(packet));
+        self.tabs.push(Tab {
+            title,
+            pinned: false,
+            kind: TabKind::Live(Box::new(live)),
+        });
+        self.pane_contents
+            .insert(self.panes.focused(), PaneContent::Chat);
+        self.notice(format!("fork: new tab on {}", kind.as_str()));
+    }
+
     fn do_handoff(&mut self, target: HarnessId) {
-        let packet = if let Some(live) = self.tabs.active_tab().live() {
-            let first_user = live.items.iter().find_map(|it| match it {
-                Item::User(t) => Some(t.clone()),
-                _ => None,
-            });
-            let recent: Vec<String> = live.items.iter().map(|it| it.text()).collect();
-            let summary = SessionSummary {
-                harness: live.cfg.kind,
-                session_id: live
-                    .session_id()
-                    .map(|id| id.0)
-                    .unwrap_or_else(|| "live".into()),
-                repo: Some(self.repo.clone()),
-                timestamp: None,
-                title: first_user.unwrap_or_default(),
-                recent_turns: recent,
-                path: self.cfg.cwd.clone(),
-            };
-            ec_context::handoff_packet(&summary)
+        let packet = if let Some(packet) = self.live_handoff_packet() {
+            packet
         } else if let Some(s) = self.recent_shown().get(self.home_selected) {
             ec_context::handoff_packet(s)
         } else {
@@ -668,6 +948,151 @@ impl App {
                 self.notice(format!("context synced ({n} links)"));
             }
             Err(e) => self.notice(format!("sync failed: {e}")),
+        }
+    }
+
+    fn usage_lines(&self) -> Option<Vec<String>> {
+        let live = self.tabs.active_tab().live()?;
+        let mut lines = vec![
+            format!("model: {}", live.cfg.model.as_deref().unwrap_or("default")),
+            format!("effort: {}", live.cfg.effort.as_str()),
+            format!("mode: {}", live.cfg.mode.as_str()),
+            format!("prompt tokens: {}", live.usage.prompt_tokens),
+            format!("completion tokens: {}", live.usage.completion_tokens),
+            format!("cached read: {}", live.usage.cached_tokens),
+            format!("cache write: {}", live.usage.cache_write_tokens),
+            format!(
+                "cost: {}",
+                live.usage
+                    .cost_usd
+                    .map(format_cost)
+                    .unwrap_or_else(|| "—".into())
+            ),
+        ];
+        if let Some(window) = live.context_window.filter(|w| *w > 0) {
+            let used = live.context_used.unwrap_or(0);
+            let pct = used.saturating_mul(100) / window;
+            let filled = ((used.saturating_mul(20) / window) as usize).min(20);
+            lines.push(format!("context {used} / {window} ({pct}%)"));
+            lines.push(format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled)));
+        }
+        for w in live.rate_limits() {
+            let resets = w
+                .resets_at
+                .as_deref()
+                .map(|r| format!(" · resets {r}"))
+                .unwrap_or_default();
+            lines.push(format!("{}: {:.0}%{resets}", w.label, w.used_percent));
+        }
+        lines.push("esc close".to_string());
+        Some(lines)
+    }
+
+    fn do_mcp_notice(&mut self) {
+        let home = home_dir();
+        let mut found: Vec<String> = ec_context::detect_harnesses(&home, None)
+            .iter()
+            .filter(|d| d.present)
+            .map(|d| d.config_dir.display().to_string())
+            .collect();
+        let claude_json = home.join(".claude.json");
+        if claude_json.is_file() {
+            found.push(claude_json.display().to_string());
+        }
+        let list = if found.is_empty() {
+            "none".to_string()
+        } else {
+            found.join(", ")
+        };
+        self.notice(format!(
+            "MCP is configured in the harness itself; detected configs: {list}"
+        ));
+    }
+
+    fn do_login_notice(&mut self) {
+        let kind = self
+            .tabs
+            .active_tab()
+            .live()
+            .map(|s| s.cfg.kind)
+            .unwrap_or(self.cfg.harness);
+        let hint = match kind {
+            HarnessId::Claude => "run `claude` to sign in",
+            HarnessId::Codex => "run `codex login` to sign in",
+            HarnessId::OpenCode => "run `opencode auth login` to sign in",
+            HarnessId::Antigravity => "run `agy` and follow its sign-in",
+            HarnessId::Acp => "managed by the agent binary",
+        };
+        let binary = ec_context::detect_harnesses(&home_dir(), None)
+            .into_iter()
+            .find(|d| d.id == kind)
+            .and_then(|d| d.binary);
+        let suffix = binary
+            .as_ref()
+            .map(|b| format!(" ({})", b.display()))
+            .unwrap_or_default();
+        self.notice(format!("{}: {hint}{suffix}", kind.as_str()));
+    }
+
+    fn do_doctor(&mut self) {
+        let home = home_dir();
+        let store = Store::resolve(&home, &self.cfg.cwd);
+        let plans = ec_context::plan_links(&store);
+        let (mut ok, mut create, mut adopt, mut broken, mut conflict) = (0, 0, 0, 0, 0);
+        for p in &plans {
+            match p.action {
+                ec_context::LinkAction::Ok => ok += 1,
+                ec_context::LinkAction::Create => create += 1,
+                ec_context::LinkAction::Adopt => adopt += 1,
+                ec_context::LinkAction::Broken => broken += 1,
+                ec_context::LinkAction::Conflict => conflict += 1,
+            }
+        }
+        let mut report = vec![
+            "# everycode doctor".to_string(),
+            format!("home: {}", home.display()),
+            format!("store global: {}", store.global.display()),
+            format!(
+                "store repo: {}",
+                store
+                    .repo
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |r| r.display().to_string())
+            ),
+            format!(
+                "links: ok={ok} create={create} adopt={adopt} broken={broken} conflict={conflict} ({} planned)",
+                plans.len()
+            ),
+            "harnesses:".to_string(),
+        ];
+        for d in ec_context::detect_harnesses(&home, None) {
+            report.push(format!(
+                "- {}: present={} binary={} config={}",
+                d.id.as_str(),
+                d.present,
+                d.binary
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |b| b.display().to_string()),
+                d.config_dir.display()
+            ));
+        }
+        if let Some(live) = self.tabs.active_tab().live() {
+            report.push(format!("session: {}", live.status_line()));
+        }
+        let root = ec_context::git_root(&self.cfg.cwd).unwrap_or_else(|| self.cfg.cwd.clone());
+        let dir = root.join(".everycode").join("scratch");
+        let path = dir.join("doctor.md");
+        let text = format!("{}\n", report.join("\n"));
+        let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text));
+        match written {
+            Ok(()) => {
+                let first = "# everycode doctor".to_string();
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.push_notice(first);
+                }
+                self.notice(format!("doctor report → {}", path.display()));
+            }
+            Err(e) => self.notice(format!("doctor failed: {e}")),
         }
     }
 
@@ -914,21 +1339,18 @@ impl App {
             "SwitchEffort" => self.open_effort_picker(),
             "SwitchMode" => self.open_mode_picker(),
             "ShowUsage" => {
-                let msg = self
-                    .tabs
-                    .active_tab()
-                    .live()
-                    .map(|s| s.status_line())
-                    .unwrap_or_else(|| "no live session on this tab".into());
-                self.notice(msg);
+                if self.tabs.active_tab().live().is_some() {
+                    self.overlay = Overlay::Usage;
+                } else {
+                    self.notice("no live session on this tab");
+                }
             }
             "Compact" => {
-                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
-                    if let Err(e) = live.compact() {
-                        self.notice(e);
-                    }
-                } else {
-                    self.notice("no live session to compact");
+                let res = self.tabs.active_tab_mut().live_mut().map(|live| live.compact());
+                match res {
+                    Some(Ok(())) => self.notice("compacting…"),
+                    Some(Err(e)) => self.notice(format!("compact: {e}")),
+                    None => self.notice("no live session to compact"),
                 }
             }
             "Interrupt" => {
@@ -1068,9 +1490,31 @@ impl App {
                     }
                     self.notice(format!("mode: {}", m.as_str()));
                 }
-                None => self.notice(format!(
-                    "unknown mode: {arg} (ask|auto-edit|plan|full-auto)"
-                )),
+                None => {
+                    // A harness-advertised mode name that doesn't map to
+                    // the normalized enum goes through set_mode_name.
+                    let advertised = self
+                        .tabs
+                        .active_tab()
+                        .live()
+                        .is_some_and(|s| s.catalog_modes().iter().any(|m| m == &arg));
+                    if advertised {
+                        let res = self
+                            .tabs
+                            .active_tab_mut()
+                            .live_mut()
+                            .map(|live| live.set_mode_name(&arg));
+                        match res {
+                            Some(Ok(())) => self.notice(format!("mode: {arg}")),
+                            Some(Err(e)) => self.notice(e),
+                            None => {}
+                        }
+                    } else {
+                        self.notice(format!(
+                            "unknown mode: {arg} (ask|auto-edit|plan|full-auto)"
+                        ));
+                    }
+                }
             },
             Slash::Usage => {
                 let _ = self.dispatch("ShowUsage");
@@ -1090,8 +1534,56 @@ impl App {
                 return self.draft_content(&draft);
             }
             Slash::Quit => self.quit = true,
+            Slash::Clear => {
+                if self.tabs.active_tab().live().is_some() {
+                    if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                        live.clear_transcript();
+                    }
+                    self.notice("transcript cleared");
+                } else {
+                    self.composer.set_text("");
+                }
+            }
+            Slash::Resume => self.open_recall_picker(""),
+            Slash::Fork => self.do_fork(),
+            Slash::Rewind(arg) => {
+                let n = match arg {
+                    None => 1,
+                    Some(s) => match s.trim().parse::<u32>() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            self.notice(format!("rewind: bad turn count {s}"));
+                            return None;
+                        }
+                    },
+                };
+                let res = self
+                    .tabs
+                    .active_tab_mut()
+                    .live_mut()
+                    .map(|live| live.rollback(n));
+                match res {
+                    Some(Ok(())) => self.notice(format!("rewound {n} turn(s)")),
+                    Some(Err(e)) => self.notice(format!("rewind: {e}")),
+                    None => self.notice("no live session to rewind"),
+                }
+            }
+            Slash::Diff => self.toggle_split(),
+            Slash::Skills => self.open_skill_picker(),
+            Slash::Mcp => self.do_mcp_notice(),
+            Slash::Doctor => self.do_doctor(),
+            Slash::Login => self.do_login_notice(),
             Slash::Unknown(cmd) => {
-                self.notice(format!("unknown command: /{cmd} (Ctrl+K lists them)"))
+                let mut forwarded = false;
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.submit(text);
+                    forwarded = true;
+                }
+                if forwarded {
+                    self.notice(format!("forwarded /{cmd} to harness"));
+                } else {
+                    self.notice(format!("unknown command: /{cmd} (Ctrl+K lists them)"));
+                }
             }
         }
         None
@@ -1117,8 +1609,27 @@ impl App {
         }
         if self.tabs.active_tab().is_home() {
             self.bind_home_submit(&text);
-        } else if let Some(live) = self.tabs.active_tab_mut().live_mut() {
-            live.submit(&text);
+        } else {
+            // Busy live tab: steer into the running turn (steer_submit
+            // records the user item and queues on steer error).
+            let mut steer_err: Option<String> = None;
+            let mut steered = false;
+            if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                if live.busy {
+                    steered = true;
+                    if let Err(e) = live.steer_submit(&text) {
+                        steer_err = Some(e);
+                    }
+                } else {
+                    live.submit(&text);
+                }
+            }
+            if steered {
+                match steer_err {
+                    Some(e) => self.notice(e),
+                    None => self.notice("steered"),
+                }
+            }
         }
         None
     }
@@ -1157,6 +1668,66 @@ impl App {
         self.notice("resumed session (starts on first prompt)");
     }
 
+    /// Open the question card for the active live session's pending
+    /// user-input request, unless an overlay is up or that request was
+    /// Esc-dismissed (a new request id reopens the card).
+    fn maybe_open_question(&mut self) {
+        if !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        let Some((id, questions)) = self
+            .tabs
+            .active_tab()
+            .live()
+            .and_then(|s| s.pending_question())
+        else {
+            return;
+        };
+        if self.question_dismissed.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let answers = questions.iter().map(|_| QAnswer::default()).collect();
+        self.overlay = Overlay::Question {
+            req_id: id,
+            questions,
+            idx: 0,
+            answers,
+            hits: Vec::new(),
+        };
+    }
+
+    fn submit_question(
+        &mut self,
+        req_id: String,
+        questions: Vec<QuestionInfo>,
+        idx: usize,
+        answers: Vec<QAnswer>,
+        hits: Vec<(Rect, QHit)>,
+    ) -> Option<EditorRequest> {
+        let json = question_answers_json(&questions, &answers);
+        let res = match self.tabs.active_tab_mut().live_mut() {
+            Some(live) => live.respond_user_input(&req_id, &json),
+            None => Err("no live session here".to_string()),
+        };
+        match res {
+            Ok(()) => {
+                self.question_dismissed = None;
+                None
+            }
+            Err(e) => {
+                self.notice(e);
+                self.overlay = Overlay::Question {
+                    req_id,
+                    questions,
+                    idx,
+                    answers,
+                    hits,
+                };
+                None
+            }
+        }
+    }
+
     fn picker_submit(&mut self) -> Option<EditorRequest> {
         let Overlay::Picker(picker, kind) = &mut self.overlay else {
             return None;
@@ -1193,14 +1764,30 @@ impl App {
                 }
                 None => None,
             },
-            PickerKind::Mode => match Mode::parse(&item.value) {
-                Some(m) => {
+            PickerKind::Mode => {
+                if let Some(m) = Mode::parse(&item.value) {
                     self.cfg.mode = m;
-                    self.notice(format!("mode: {}", m.as_str()));
-                    None
                 }
-                None => None,
-            },
+                // Live sessions take the (possibly harness-native) name.
+                let res = match self.tabs.active_tab_mut().live_mut() {
+                    Some(live) => Some(live.set_mode_name(&item.value)),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => self.notice(format!("mode: {}", item.value)),
+                    Some(Err(e)) => self.notice(e),
+                    None => {
+                        if Mode::parse(&item.value).is_some() {
+                            self.notice(format!("mode: {}", item.value));
+                        }
+                    }
+                }
+                None
+            }
+            PickerKind::SkillInsert => {
+                self.composer.insert_str(&format!("@skill:{} ", item.value));
+                None
+            }
             PickerKind::Recall => {
                 let found = self
                     .recall_cache
@@ -1311,6 +1898,78 @@ impl App {
                 }
                 return None;
             }
+            Overlay::Usage => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        self.usage_rect = None;
+                    }
+                    _ => self.overlay = Overlay::Usage,
+                }
+                return None;
+            }
+            Overlay::Question {
+                req_id,
+                questions,
+                mut idx,
+                mut answers,
+                hits,
+            } => {
+                let last = questions.len().saturating_sub(1);
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.question_dismissed = Some(req_id.clone());
+                        self.notice("question dismissed — harness still waiting");
+                        return None;
+                    }
+                    KeyCode::Left => idx = idx.saturating_sub(1),
+                    KeyCode::Right => {
+                        if idx < last {
+                            idx += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if idx < last {
+                            idx += 1;
+                        } else {
+                            return self.submit_question(req_id, questions, idx, answers, hits);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(a) = answers.get_mut(idx)
+                            && a.other_active
+                        {
+                            a.other.pop();
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        if answers.get(idx).is_some_and(|a| a.other_active) {
+                            if let Some(a) = answers.get_mut(idx) {
+                                a.other.push(c);
+                            }
+                        } else if ('1'..='9').contains(&c) {
+                            let opt = (c as usize) - ('1' as usize);
+                            if let (Some(q), Some(a)) = (questions.get(idx), answers.get_mut(idx)) {
+                                q_select(q, a, opt);
+                            }
+                        } else if (c == 'o' || c == 'O')
+                            && let Some(a) = answers.get_mut(idx)
+                        {
+                            a.other_active = true;
+                        }
+                    }
+                    _ => {}
+                }
+                self.overlay = Overlay::Question {
+                    req_id,
+                    questions,
+                    idx,
+                    answers,
+                    hits,
+                };
+                return None;
+            }
             Overlay::None => {}
         }
 
@@ -1372,7 +2031,14 @@ impl App {
                     None
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
-                    if let Some(sel) = self.composer.selected_text() {
+                    let transcript_sel = self
+                        .tabs
+                        .active_tab()
+                        .live()
+                        .and_then(|s| s.selected_text());
+                    if let Some(sel) = transcript_sel {
+                        self.copy_text(sel, "selection");
+                    } else if let Some(sel) = self.composer.selected_text() {
                         self.copy_text(sel, "selection");
                     } else if !self.composer.is_empty() {
                         let text = self.composer.text().to_owned();
@@ -1596,22 +2262,29 @@ impl App {
                         return None;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        let mut hit = None;
-                        for li in 0..menu.levels().len() {
-                            if let Some(i) = menu.levels()[li].entry_at(pos) {
-                                hit = Some((li, i));
-                                break;
+                        if let Some((li, i)) = menu.entry_at(pos) {
+                            if let Some(run) = menu.activate(li, i) {
+                                return self.dispatch(run);
                             }
-                        }
-                        if let Some((li, i)) = hit
-                            && let Some(run) = menu.activate(li, i)
+                        } else if self.areas.menubar.contains(pos)
+                            && let Some(&(_, _, idx)) = self
+                                .areas
+                                .menu_title_rects
+                                .iter()
+                                .find(|(x0, x1, _)| (*x0..*x1).contains(&ev.column))
                         {
-                            return self.dispatch(run);
+                            menu.switch(idx);
+                        } else {
+                            // Outside click: close (no restore), swallow.
+                            self.context_tab = None;
+                            return None;
                         }
                     }
                     MouseEventKind::Moved => {
                         menu.hover(pos);
                     }
+                    MouseEventKind::ScrollDown => menu.last().wheel(1),
+                    MouseEventKind::ScrollUp => menu.last().wheel(-1),
                     _ => {}
                 }
                 self.overlay = Overlay::Menu(menu);
@@ -1627,19 +2300,43 @@ impl App {
                     self.open_context(spot, pos, tab);
                     return None;
                 }
-                if matches!(ev.kind, MouseEventKind::Moved) {
+                if matches!(ev.kind, MouseEventKind::Moved)
+                    && let Some(level) = stack.iter().rposition(|dd| dd.rect().contains(pos))
+                {
+                    stack.truncate(level + 1);
                     let _ = stack.last_mut().expect("context stack").hover(pos);
                 }
+                if matches!(ev.kind, MouseEventKind::ScrollDown) {
+                    stack.last_mut().expect("context stack").wheel(1);
+                }
+                if matches!(ev.kind, MouseEventKind::ScrollUp) {
+                    stack.last_mut().expect("context stack").wheel(-1);
+                }
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    let result = stack.last_mut().expect("context stack").click(ev);
-                    match result {
-                        Some(DropKey::Run(run)) => return self.dispatch(run),
-                        Some(DropKey::Open(i)) => {
-                            let entry = stack.last().expect("context stack").entries[i];
-                            stack.push(Dropdown::new(entry.sub.iter()));
+                    // Deepest level with an entry at pos wins; deeper
+                    // levels are dropped before that level handles it.
+                    let mut found: Option<usize> = None;
+                    for (level, dd) in stack.iter().enumerate().rev() {
+                        if dd.entry_at(pos).is_some() {
+                            found = Some(level);
+                            break;
                         }
-                        _ => {
-                            if !stack.last().expect("context stack").rect().contains(pos) {
+                    }
+                    match found {
+                        Some(level) => {
+                            stack.truncate(level + 1);
+                            let result = stack.last_mut().expect("context stack").click(ev);
+                            match result {
+                                Some(DropKey::Run(run)) => return self.dispatch(run),
+                                Some(DropKey::Open(i)) => {
+                                    let entry = stack.last().expect("context stack").entries[i];
+                                    stack.push(Dropdown::new(entry.sub.iter()));
+                                }
+                                _ => {}
+                            }
+                        }
+                        None => {
+                            if !stack.iter().any(|dd| dd.rect().contains(pos)) {
                                 self.context_tab = None;
                                 return None;
                             }
@@ -1662,9 +2359,67 @@ impl App {
                             return self.picker_submit();
                         }
                     }
+                    MouseEventKind::Moved => {
+                        if let Some(ranked_idx) = picker.item_at(pos) {
+                            picker.select(ranked_idx);
+                        }
+                    }
                     _ => {}
                 }
                 self.overlay = Overlay::Picker(picker, kind);
+                return None;
+            }
+            Overlay::Usage => {
+                // Outside click closes; any other event is swallowed.
+                let outside = matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && self.usage_rect.is_none_or(|r| !r.contains(pos));
+                if !outside {
+                    self.overlay = Overlay::Usage;
+                } else {
+                    self.usage_rect = None;
+                }
+                return None;
+            }
+            Overlay::Question {
+                req_id,
+                questions,
+                mut idx,
+                mut answers,
+                hits,
+            } => {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && let Some(hit) = hits.iter().find(|(r, _)| r.contains(pos)).map(|(_, h)| *h)
+                {
+                    let last = questions.len().saturating_sub(1);
+                    match hit {
+                        QHit::Option(opt) => {
+                            if let (Some(q), Some(a)) = (questions.get(idx), answers.get_mut(idx)) {
+                                q_select(q, a, opt);
+                            }
+                        }
+                        QHit::Other => {
+                            if let Some(a) = answers.get_mut(idx) {
+                                a.other_active = true;
+                            }
+                        }
+                        QHit::Next => {
+                            if idx < last {
+                                idx += 1;
+                            }
+                        }
+                        QHit::Back => idx = idx.saturating_sub(1),
+                        QHit::Submit => {
+                            return self.submit_question(req_id, questions, idx, answers, hits);
+                        }
+                    }
+                }
+                self.overlay = Overlay::Question {
+                    req_id,
+                    questions,
+                    idx,
+                    answers,
+                    hits,
+                };
                 return None;
             }
             Overlay::None => {}
@@ -1738,6 +2493,13 @@ impl App {
                         return None;
                     }
                 }
+                if let Some(tr) = self.areas.transcript_rect
+                    && tr.contains(pos)
+                    && let Some(live) = self.tabs.active_tab_mut().live_mut()
+                {
+                    live.sel_set(pos);
+                    self.transcript_drag = true;
+                }
                 if let Some(r) = self.pane_rects.iter().find(|r| r.outer.contains(pos)) {
                     self.panes.focus(r.id);
                 }
@@ -1761,7 +2523,11 @@ impl App {
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.composer_drag {
+                if self.transcript_drag {
+                    if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                        live.sel_extend(pos);
+                    }
+                } else if self.composer_drag {
                     if let Some(r) = self.areas.composer_rect
                         && let Some(at) = self.composer.char_at(r, pos)
                     {
@@ -1775,7 +2541,22 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.panes.drag = Drag::Idle;
-                if self.composer_drag {
+                if self.transcript_drag {
+                    self.transcript_drag = false;
+                    let sel = self
+                        .tabs
+                        .active_tab()
+                        .live()
+                        .and_then(|s| s.selected_text());
+                    if let Some(text) = sel.filter(|t| !t.is_empty()) {
+                        let n = text.chars().count();
+                        self.yank = text.clone();
+                        match crate::clip::set(&text) {
+                            Ok(()) => self.notice(format!("copied {n} chars")),
+                            Err(e) => self.notice(format!("copy failed: {e}")),
+                        }
+                    }
+                } else if self.composer_drag {
                     self.composer_drag = false;
                     if let Some(sel) = self.composer.selected_text() {
                         self.copy_text(sel, "selection");
@@ -1830,6 +2611,7 @@ impl App {
                 live.apply_events(events);
             }
         }
+        self.maybe_open_question();
     }
 
     // ---- rendering --------------------------------------------------------
@@ -1985,6 +2767,7 @@ impl App {
             status_area,
         );
 
+        self.maybe_open_question();
         self.draw_overlay(frame, area);
     }
 
@@ -2152,6 +2935,11 @@ impl App {
     }
 
     fn draw_overlay(&mut self, frame: &mut Frame, area: Rect) {
+        let usage_lines = if matches!(self.overlay, Overlay::Usage) {
+            self.usage_lines()
+        } else {
+            None
+        };
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Menu(menu) => {
@@ -2176,6 +2964,239 @@ impl App {
                 let theme = self.theme;
                 picker.render(frame, area, &theme);
             }
+            Overlay::Usage => {
+                let Some(lines) = usage_lines else {
+                    return;
+                };
+                let theme = self.theme;
+                let width = 64u16
+                    .min(area.width.saturating_sub(4).max(area.width.min(4)))
+                    .min(area.width.max(1));
+                let height = ((lines.len() as u16 + 2).min(area.height.max(1))).max(1);
+                let rect = Rect {
+                    x: area.x + area.width.saturating_sub(width) / 2,
+                    y: area.y + area.height.saturating_sub(height) / 2,
+                    width,
+                    height,
+                };
+                self.usage_rect = Some(rect);
+                frame.render_widget(Clear, rect);
+                let block = Block::new()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.purple())
+                    .style(Style::new().bg(theme.c(theme.bg_popup)))
+                    .title(Line::from(Span::styled(" usage ", theme.purple())));
+                let inner = block.inner(rect);
+                frame.render_widget(block, rect);
+                let last = lines.len().saturating_sub(1);
+                let spans: Vec<Line<'static>> = lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        Line::from(Span::styled(
+                            l,
+                            if i == last { theme.dim() } else { theme.fg() },
+                        ))
+                    })
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(spans).style(Style::new().bg(theme.c(theme.bg_popup))),
+                    inner,
+                );
+            }
+            Overlay::Question {
+                questions,
+                idx,
+                answers,
+                hits,
+                ..
+            } => {
+                let theme = self.theme;
+                render_question(frame, area, &theme, questions, *idx, answers, hits);
+            }
+        }
+    }
+}
+
+/// Centered question-card modal. Content lines are built first (hits
+/// recorded relative to the content origin) so the modal height fits
+/// the current question exactly.
+fn render_question(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    questions: &[QuestionInfo],
+    idx: usize,
+    answers: &[QAnswer],
+    hits: &mut Vec<(Rect, QHit)>,
+) {
+    hits.clear();
+    if area.width == 0 || area.height == 0 || questions.is_empty() {
+        return;
+    }
+    let idx = idx.min(questions.len() - 1);
+    let q = &questions[idx];
+    let empty = QAnswer::default();
+    let ans = answers.get(idx).unwrap_or(&empty);
+    let width = 68u16
+        .min(area.width.saturating_sub(4).max(area.width.min(4)))
+        .min(area.width.max(1));
+    // Border (2) + padding (1 each side).
+    let content_w = width.saturating_sub(4).max(1) as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // (rel_y, rel_x, width, hit)
+    let mut rel_hits: Vec<(u16, u16, u16, QHit)> = Vec::new();
+    let push_hit =
+        |rel_hits: &mut Vec<(u16, u16, u16, QHit)>, y: usize, x: usize, w: usize, h: QHit| {
+            rel_hits.push((
+                u16::try_from(y).unwrap_or(u16::MAX),
+                u16::try_from(x).unwrap_or(u16::MAX),
+                u16::try_from(w.max(1)).unwrap_or(u16::MAX),
+                h,
+            ));
+        };
+
+    // Tabs row: "1/3 · 2/3 · …", current emphasized.
+    {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for i in 0..questions.len() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", theme.dim()));
+            }
+            let style = if i == idx {
+                theme.fg().add_modifier(Modifier::BOLD)
+            } else {
+                theme.dim()
+            };
+            spans.push(Span::styled(
+                format!("{}/{}", i + 1, questions.len()),
+                style,
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    for wl in wrap_text(&q.question, content_w) {
+        lines.push(Line::from(Span::styled(wl, theme.fg())));
+    }
+
+    for (i, (label, desc)) in q.options.iter().enumerate() {
+        let selected = ans.selected.contains(&i);
+        let marker = if q.multi_select {
+            if selected { "(x) " } else { "[ ] " }
+        } else if selected {
+            "(•) "
+        } else {
+            "( ) "
+        };
+        let y = lines.len();
+        lines.push(Line::from(vec![
+            Span::styled(marker, theme.purple()),
+            Span::styled(format!("{}. {label}", i + 1), theme.fg()),
+        ]));
+        push_hit(&mut rel_hits, y, 0, content_w, QHit::Option(i));
+        if !desc.is_empty() {
+            let y = lines.len();
+            lines.push(Line::from(Span::styled(format!("    {desc}"), theme.dim())));
+            push_hit(&mut rel_hits, y, 0, content_w, QHit::Option(i));
+        }
+    }
+
+    // Other row (pencil). When active the free text is shown inline.
+    {
+        let y = lines.len();
+        let text = if ans.other_active {
+            if ans.other.is_empty() {
+                "✎ Other: ".to_string()
+            } else {
+                format!("✎ Other: {}▏", ans.other)
+            }
+        } else if ans.other.is_empty() {
+            "✎ Other".to_string()
+        } else {
+            format!("✎ Other: {}", ans.other)
+        };
+        let style = if ans.other_active {
+            theme.purple().add_modifier(Modifier::BOLD)
+        } else {
+            theme.fg()
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+        push_hit(&mut rel_hits, y, 0, content_w, QHit::Other);
+    }
+
+    // Buttons row with exact hit rects.
+    {
+        let y = lines.len();
+        let segments: [(&str, QHit, Style); 3] = [
+            ("[Back] ", QHit::Back, theme.dim()),
+            ("[Next] ", QHit::Next, theme.fg()),
+            (
+                "[Submit answers]",
+                QHit::Submit,
+                theme.purple().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut x = 0usize;
+        for (text, hit, style) in segments {
+            let w = disp_width(text);
+            push_hit(&mut rel_hits, y, x, w, hit);
+            spans.push(Span::styled(text.to_string(), style));
+            x += w;
+        }
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        trunc_disp(
+            "←→ questions · 1-9 select · enter next · Ctrl+Enter submit",
+            content_w,
+        ),
+        theme.dim(),
+    )));
+
+    let height = ((lines.len() as u16 + 4).min(area.height)).max(1);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let content = Rect {
+        x: rect.x + 2,
+        y: rect.y + 2,
+        width: rect.width.saturating_sub(4),
+        height: rect.height.saturating_sub(4),
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.purple())
+        .style(Style::new().bg(theme.c(theme.bg_popup)))
+        .title(Line::from(Span::styled(
+            " Harness question ",
+            theme.purple(),
+        )));
+    frame.render_widget(block, rect);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::new().bg(theme.c(theme.bg_popup))),
+        content,
+    );
+    for (ry, rx, rw, hit) in rel_hits {
+        if ry < content.height {
+            hits.push((
+                Rect {
+                    x: content.x.saturating_add(rx),
+                    y: content.y.saturating_add(ry),
+                    width: rw.min(content.width.saturating_sub(rx)),
+                    height: 1,
+                },
+                hit,
+            ));
         }
     }
 }
@@ -2613,9 +3634,29 @@ mod tests {
         let backend = TestBackend::new(100, 30);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
-        // First command row of the centered picker (rendered): "/harness …"
-        // submits and opens the harness picker.
-        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 20, 9));
+        // The "/harness …" row of the centered picker (rendered):
+        // clicking it submits and opens the harness picker. Locate the
+        // row in the buffer (picker height depends on item count).
+        let (row_y, col_x) = {
+            let buf = term.backend().buffer().clone();
+            let w = buf.area().width as usize;
+            let mut found = (9u16, 20u16);
+            'outer: for y in 0..buf.area().height {
+                let line: String = (0..w)
+                    .map(|x| buf.content()[y as usize * w + x].symbol())
+                    .collect();
+                if let Some(x) = line.find("/harness") {
+                    found = (y, x as u16);
+                    break 'outer;
+                }
+            }
+            found
+        };
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            col_x + 2,
+            row_y,
+        ));
         match &app.overlay {
             Overlay::Picker(p, kind) => {
                 assert_eq!(p.title, "harness");
@@ -3081,5 +4122,559 @@ mod tests {
         // Exact match through the fs-wiring wrapper.
         let cwd = std::env::current_dir().unwrap();
         assert!(same_project(Some(&cwd.to_string_lossy()), &cwd));
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn app_with_calls() -> (
+        App,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let (live, sent, calls) = crate::session_view::tests::live_with_calls(Default::default());
+        let mut app = App::new(test_cfg(), 0);
+        app.tabs.active_tab_mut().kind = TabKind::Live(Box::new(live));
+        app.tabs.active_tab_mut().title = "work".into();
+        (app, sent, calls)
+    }
+
+    fn draw_text(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn catalog_pickers_live_tab_and_mode_submit_rejects_unmapped() {
+        let mut app = live_app();
+        {
+            let live = app.tabs.active_tab_mut().live_mut().unwrap();
+            live.fold(ec_harness::HarnessEvent::Catalog {
+                models: vec![ec_harness::ModelInfo {
+                    id: "m1".into(),
+                    label: "Model One".into(),
+                }],
+                modes: vec!["weird-mode".into()],
+                commands: vec![ec_harness::CommandInfo {
+                    name: "deploy".into(),
+                    description: "ship it".into(),
+                }],
+                config_options: vec![],
+            });
+            live.cfg.model = Some("current-x".into());
+        }
+        app.open_model_picker();
+        match &app.overlay {
+            Overlay::Picker(p, PickerKind::Model) => {
+                let values: Vec<&str> = p.items.iter().map(|i| i.value.as_str()).collect();
+                assert_eq!(values, ["", "m1", "current-x"]);
+                assert_eq!(p.items[1].label, "Model One");
+            }
+            _ => panic!("expected model picker"),
+        }
+        app.overlay = Overlay::None;
+        app.open_mode_picker();
+        match &app.overlay {
+            Overlay::Picker(p, PickerKind::Mode) => {
+                assert_eq!(p.items.len(), 1);
+                assert_eq!(p.items[0].value, "weird-mode");
+            }
+            _ => panic!("expected mode picker"),
+        }
+        // Submitting an unmapped advertised mode errors via the notice.
+        let _ = app.picker_submit();
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown mode weird-mode"),
+            "notice: {:?}",
+            app.notice
+        );
+        assert!(matches!(app.overlay, Overlay::None));
+        app.open_command_picker();
+        match &app.overlay {
+            Overlay::Picker(p, PickerKind::Command) => {
+                assert!(
+                    p.items
+                        .iter()
+                        .any(|i| i.value == "/deploy" && i.label == "/deploy"),
+                    "catalog command appended: {:?}",
+                    p.items.iter().map(|i| &i.value).collect::<Vec<_>>()
+                );
+            }
+            _ => panic!("expected command picker"),
+        }
+    }
+
+    #[test]
+    fn usage_modal_opens_renders_context_bar_and_esc_closes() {
+        let mut app = live_app();
+        {
+            let live = app.tabs.active_tab_mut().live_mut().unwrap();
+            live.fold(ec_harness::HarnessEvent::Usage(ec_harness::UsageSnapshot {
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cached_tokens: 10,
+                cache_write_tokens: 5,
+                cost_usd: Some(0.01),
+                context_window: Some(1000),
+                context_used: Some(250),
+            }));
+            live.fold(ec_harness::HarnessEvent::RateLimits {
+                windows: vec![ec_harness::RateWindow {
+                    label: "5h".into(),
+                    used_percent: 42.0,
+                    resets_at: Some("soon".into()),
+                }],
+            });
+        }
+        app.composer.set_text("/usage");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Usage), "usage modal opens");
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("250 / 1000 (25%)"), "context line:\n{text}");
+        assert!(text.contains("█████"), "context bar:\n{text}");
+        assert!(text.contains("5h"), "rate window:\n{text}");
+        assert!(text.contains("esc close"), "footer:\n{text}");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None), "esc closes");
+        // No live session: existing notice fallback.
+        let mut home = App::new(test_cfg(), 0);
+        home.composer.set_text("/usage");
+        home.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(home.overlay, Overlay::None));
+        assert_eq!(home.notice.as_deref(), Some("no live session on this tab"));
+    }
+
+    #[test]
+    fn compact_fork_rewind_dispatch_to_live() {
+        let (mut app, _sent, calls) = app_with_calls();
+        let _ = app.handle_slash("/compact");
+        assert!(calls.lock().unwrap().iter().any(|c| c == "compact"));
+        assert_eq!(app.notice.as_deref(), Some("compacting…"));
+        let _ = app.handle_slash("/rewind 2");
+        assert!(calls.lock().unwrap().iter().any(|c| c == "rollback:2"));
+        let tabs_before = app.tabs.tabs.len();
+        let _ = app.handle_slash("/fork");
+        assert!(calls.lock().unwrap().iter().any(|c| c == "fork"));
+        assert_eq!(app.tabs.tabs.len(), tabs_before + 1);
+        let forked = app.tabs.active_tab();
+        assert!(forked.title.ends_with("(fork)"), "title: {}", forked.title);
+        assert_eq!(
+            forked.live().unwrap().cfg.kind,
+            ec_harness::HarnessId::Claude,
+            "fork opens on the same harness"
+        );
+    }
+
+    #[test]
+    fn busy_submit_steers_and_unknown_slash_forwards() {
+        let (mut app, sent, calls) = app_with_calls();
+        app.tabs
+            .active_tab_mut()
+            .live_mut()
+            .unwrap()
+            .fold(ec_harness::HarnessEvent::Text {
+                text: "working".into(),
+            });
+        assert!(app.tabs.active_tab().live().unwrap().busy);
+        app.composer.set_text("steer this");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "steer:steer this"),
+            "steer recorded: {:?}",
+            calls.lock().unwrap()
+        );
+        assert_eq!(app.notice.as_deref(), Some("steered"));
+        assert!(
+            app.tabs
+                .active_tab()
+                .live()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::User(t) if t == "steer this"))
+        );
+        sent.lock().unwrap().clear();
+        // Idle the turn first (while busy, submit() queues by design).
+        app.tabs
+            .active_tab_mut()
+            .live_mut()
+            .unwrap()
+            .fold(ec_harness::HarnessEvent::Done { stop: "end".into() });
+        let _ = app.handle_slash("/bogus hello");
+        assert!(
+            sent.lock().unwrap().iter().any(|t| t == "/bogus hello"),
+            "unknown slash forwarded as prompt: {:?}",
+            sent.lock().unwrap()
+        );
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("forwarded /bogus"),
+            "{:?}",
+            app.notice
+        );
+        // Home tab: unknown slash stays a notice, nothing sent.
+        let mut home = App::new(test_cfg(), 0);
+        let _ = home.handle_slash("/bogus");
+        assert!(
+            home.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown command")
+        );
+    }
+
+    #[test]
+    fn slash_clear_live_and_home_and_diff_toggles() {
+        let mut app = live_app();
+        app.tabs
+            .active_tab_mut()
+            .live_mut()
+            .unwrap()
+            .items
+            .push(Item::Agent("hi".into()));
+        let _ = app.handle_slash("/clear");
+        assert!(app.tabs.active_tab().live().unwrap().items.is_empty());
+        let mut home = App::new(test_cfg(), 0);
+        home.composer.set_text("draft");
+        let _ = home.handle_slash("/clear");
+        assert_eq!(home.composer.text(), "");
+        let _ = home.handle_slash("/diff");
+        assert_eq!(home.focused_content(), PaneContent::Diff);
+    }
+
+    #[test]
+    fn builtin_mcp_login_notices_and_doctor_writes_report() {
+        let mut app = App::new(test_cfg(), 0);
+        let _ = app.handle_slash("/mcp");
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("MCP is configured in the harness itself"),
+            "{:?}",
+            app.notice
+        );
+        let _ = app.handle_slash("/login");
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("acp: managed by the agent binary"),
+            "test_cfg harness is acp: {:?}",
+            app.notice
+        );
+        // Doctor writes <cwd>/.everycode/scratch/doctor.md (no git root
+        // under the temp dir, so cwd is the fallback root).
+        let root =
+            std::env::temp_dir().join(format!("everycode-doctor-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        app.cfg.cwd = root.clone();
+        let _ = app.handle_slash("/doctor");
+        let path = root.join(".everycode/scratch/doctor.md");
+        let report = std::fs::read_to_string(&path).expect("doctor report written");
+        assert!(report.starts_with("# everycode doctor"), "{report}");
+        assert!(report.contains("harnesses:"), "{report}");
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("doctor report →"),
+            "{:?}",
+            app.notice
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skills_picker_inserts_skill_token() {
+        let root =
+            std::env::temp_dir().join(format!("everycode-skills-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".everycode/skills/myskill")).unwrap();
+        let mut app = App::new(test_cfg(), 0);
+        app.cfg.cwd = root.clone();
+        let _ = app.handle_slash("/skills");
+        match &mut app.overlay {
+            Overlay::Picker(p, PickerKind::SkillInsert) => {
+                let pos = p
+                    .ranked
+                    .iter()
+                    .position(|&i| p.items[i].value == "myskill")
+                    .expect("myskill listed");
+                p.select(pos);
+            }
+            _ => panic!("expected skills picker"),
+        }
+        let _ = app.picker_submit();
+        assert!(
+            app.composer.text().contains("@skill:myskill "),
+            "composer: {:?}",
+            app.composer.text()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn question(id: &str, header: &str, options: Vec<(&str, &str)>) -> ec_harness::HarnessEvent {
+        ec_harness::HarnessEvent::UserInputRequest {
+            id: id.into(),
+            questions: vec![ec_harness::QuestionInfo {
+                header: header.into(),
+                question: "Which one?".into(),
+                options: options
+                    .into_iter()
+                    .map(|(l, d)| (l.to_string(), d.to_string()))
+                    .collect(),
+                multi_select: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn question_card_auto_open_digit_enter_submit_and_esc_dismiss() {
+        let (live, _sent, calls) = crate::session_view::tests::live_with_calls(Default::default());
+        let mut app = App::new(test_cfg(), 0);
+        app.tabs.active_tab_mut().kind = TabKind::Live(Box::new(live));
+        app.tabs.active_tab_mut().live_mut().unwrap().fold(
+            ec_harness::HarnessEvent::UserInputRequest {
+                id: "q1".into(),
+                questions: vec![
+                    ec_harness::QuestionInfo {
+                        header: "Pick".into(),
+                        question: "Which one?".into(),
+                        options: vec![("a".into(), "Alpha".into()), ("b".into(), "Beta".into())],
+                        multi_select: false,
+                    },
+                    ec_harness::QuestionInfo {
+                        header: "Second".into(),
+                        question: "And this?".into(),
+                        options: vec![("x".into(), String::new()), ("y".into(), String::new())],
+                        multi_select: false,
+                    },
+                ],
+            },
+        );
+        app.drain_events();
+        assert!(
+            matches!(&app.overlay, Overlay::Question { req_id, .. } if req_id == "q1"),
+            "question card auto-opens"
+        );
+        let text = draw_text(&mut app, 100, 30);
+        assert!(text.contains("Harness question"), "card header:\n{text}");
+        // Digit 2 selects option b; Enter advances; digit 1; Enter submits.
+        app.on_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        match &app.overlay {
+            Overlay::Question { answers, .. } => {
+                assert_eq!(answers[0].selected, vec![1]);
+            }
+            _ => panic!("card stays open after select"),
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Overlay::Question { idx, .. } => assert_eq!(*idx, 1, "enter advances"),
+            _ => panic!("card stays open after advance"),
+        }
+        app.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None), "submit closes");
+        let recorded = calls.lock().unwrap().clone();
+        let resp = recorded
+            .iter()
+            .find(|c| c.starts_with("respond_user_input:q1:"))
+            .expect("respond_user_input called");
+        assert!(resp.contains("\"selected\":[\"b\"]"), "json: {resp}");
+        assert!(resp.contains("\"selected\":[\"x\"]"), "json: {resp}");
+        // Esc dismiss: a fresh request opens, Esc closes and it stays
+        // closed for the same id across drain/draw.
+        app.tabs.active_tab_mut().live_mut().unwrap().fold(question(
+            "q2",
+            "Again",
+            vec![("a", "")],
+        ));
+        app.drain_events();
+        assert!(matches!(
+            &app.overlay,
+            Overlay::Question { req_id, .. } if req_id == "q2"
+        ));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.question_dismissed.as_deref(), Some("q2"));
+        assert!(
+            app.notice.as_deref().unwrap_or("").contains("dismissed"),
+            "{:?}",
+            app.notice
+        );
+        app.drain_events();
+        assert!(matches!(app.overlay, Overlay::None), "no reopen same id");
+        draw_app(&mut app, 100, 30);
+        assert!(matches!(app.overlay, Overlay::None), "draw does not reopen");
+    }
+
+    #[test]
+    fn transcript_drag_selection_auto_copies_and_ctrl_c_prefers_it() {
+        let mut app = live_app();
+        {
+            let live = app.tabs.active_tab_mut().live_mut().unwrap();
+            live.items.push(Item::User("hello world".into()));
+            live.items.push(Item::Agent("foo\nbar baz".into()));
+        }
+        draw_app(&mut app, 60, 14);
+        // Transcript starts at body y=2, margin x=1 (width 60); the user
+        // row carries a 2-col › prefix, the agent "bar" row is 3 below
+        // the blank separator pattern (user, blank, foo, bar).
+        app.composer.set_text("composer text");
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 9, 2));
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 5));
+        assert_eq!(
+            app.tabs
+                .active_tab()
+                .live()
+                .unwrap()
+                .selected_text()
+                .as_deref(),
+            Some("world\nfoo\nbar")
+        );
+        // Ctrl+C prefers the transcript selection over the composer.
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.yank, "world\nfoo\nbar");
+        // Mouse-up auto-copies with the "copied N chars" notice.
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 5));
+        assert_eq!(app.yank, "world\nfoo\nbar");
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("copied 13 chars"),
+            "{:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn menubar_title_click_switches_outside_closes_wheel_scrolls() {
+        let mut app = App::new(test_cfg(), 0);
+        draw_app(&mut app, 100, 24);
+        app.on_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        assert!(matches!(&app.overlay, Overlay::Menu(m) if m.menu == 0));
+        // Click another bar title: switch menu, stay open.
+        let (x0, _, _) = app.areas.menu_title_rects[1];
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x0 + 1, 0));
+        assert!(
+            matches!(&app.overlay, Overlay::Menu(m) if m.menu == 1),
+            "title click switches menu"
+        );
+        // Outside click: closes and is swallowed (no tab switch etc.).
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 90, 20));
+        assert!(matches!(app.overlay, Overlay::None), "outside click closes");
+        // Wheel over the open menu scrolls its dropdown.
+        app.on_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        let before = match &app.overlay {
+            Overlay::Menu(m) => m.levels()[0].item,
+            _ => panic!("menu open"),
+        };
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 10, 10));
+        match &app.overlay {
+            Overlay::Menu(m) => {
+                assert!(
+                    m.levels()[0].item > before,
+                    "wheel moved selection {} -> {}",
+                    before,
+                    m.levels()[0].item
+                );
+            }
+            _ => panic!("menu survives wheel"),
+        }
+    }
+
+    #[test]
+    fn context_parent_level_click_truncates_and_activates() {
+        let mut app = app_with_titles(&["alpha"]);
+        draw_app(&mut app, 100, 24);
+        let r = app.areas.tab_rects[0].1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            r.x + 1,
+            r.y,
+        ));
+        assert!(matches!(app.overlay, Overlay::Context { .. }));
+        // Open the "Hand off…" submenu (3rd index after New/Rename/Pin).
+        for _ in 0..3 {
+            app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match &app.overlay {
+            Overlay::Context { stack, .. } => assert_eq!(stack.len(), 2, "submenu open"),
+            _ => panic!("context open"),
+        }
+        let tabs_before = app.tabs.tabs.len();
+        draw_app(&mut app, 100, 24); // populate level rects/hits
+        let parent_first = match &app.overlay {
+            Overlay::Context { stack, .. } => {
+                let rect = stack[0].rect();
+                (rect.x + 2, rect.y + 1)
+            }
+            _ => panic!("context open"),
+        };
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            parent_first.0,
+            parent_first.1,
+        ));
+        assert_eq!(
+            app.tabs.tabs.len(),
+            tabs_before + 1,
+            "parent entry (New tab) activated"
+        );
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn picker_moved_hover_selects_row() {
+        let mut app = App::new(test_cfg(), 0);
+        app.open_command_picker();
+        // Locate the "/model" row in the rendered buffer (row by row).
+        let (y, x) = {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let w = buf.area().width as usize;
+            let mut found = None;
+            for row_y in 0..buf.area().height {
+                let line: String = (0..w)
+                    .map(|cx| buf.content()[row_y as usize * w + cx].symbol())
+                    .collect();
+                if let Some(cx) = line.find("/model") {
+                    found = Some((row_y, cx as u16));
+                    break;
+                }
+            }
+            found.expect("/model row rendered")
+        };
+        app.on_mouse(mouse(MouseEventKind::Moved, x + 2, y));
+        match &app.overlay {
+            Overlay::Picker(p, PickerKind::Command) => {
+                assert_eq!(
+                    p.selected_item().map(|it| it.value.as_str()),
+                    Some("/model"),
+                    "hover selects the row under the pointer"
+                );
+            }
+            _ => panic!("picker stays open on hover"),
+        }
     }
 }

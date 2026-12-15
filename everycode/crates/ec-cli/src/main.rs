@@ -555,6 +555,33 @@ fn cmd_headless(
                     println!("started {id}");
                     session_id = id;
                 }
+                HarnessEvent::Catalog {
+                    models,
+                    modes,
+                    commands,
+                    config_options,
+                } => println!(
+                    "catalog models={} modes={} commands={} config_options={}",
+                    models.len(),
+                    modes.len(),
+                    commands.len(),
+                    config_options.len()
+                ),
+                HarnessEvent::RateLimits { windows } => {
+                    for w in windows {
+                        println!(
+                            "rate-limit {} used={:.0}% resets={}",
+                            w.label,
+                            w.used_percent,
+                            w.resets_at.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                HarnessEvent::UserInputRequest { id, questions } => {
+                    println!("user-input {id}: {} question(s)", questions.len())
+                }
+                HarnessEvent::Compacted {} => println!("compacted"),
+                HarnessEvent::Rewound { turns } => println!("rewound {turns}"),
             }
         }
         if done {
