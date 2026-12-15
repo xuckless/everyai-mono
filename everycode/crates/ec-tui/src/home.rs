@@ -2,20 +2,21 @@
 //! quick-selector chips, recent sessions.
 //!
 //! Everything lives in one centered column (max [`COLUMN_MAX_WIDTH`]):
-//! banner, blank, badge, blank, composer (3), blank, chips, blank,
-//! `Recent` header, then one row per recent session. [`layout`] is the
-//! single source of those rects — mouse hit-testing in `app.rs` must use
-//! it so clicks land on the pixels drawn here.
+//! banner, blank, badge, blank, composer (`composer_h` rows, variable),
+//! blank, chips, blank, `Recent` header, then one row per recent session.
+//! [`layout`] is the single source of those rects — mouse hit-testing in
+//! `app.rs` must use it so clicks land on the pixels drawn here.
 
 use crate::banner::banner_lines;
+use crate::composer::Composer;
 use crate::theme::Theme;
 use ec_context::SessionSummary;
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::Paragraph,
 };
 use std::collections::HashSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -37,25 +38,30 @@ pub struct HomeView<'a> {
     pub chips: &'a str,
     pub recent: &'a [SessionSummary],
     pub selected: usize,
-    pub composer: &'a str,
+    pub composer: &'a Composer,
 }
 
 /// Pure rect math for the home column. `recent_shown` rows are requested;
 /// only rows whose y falls inside `area` are returned (shrink from the
 /// bottom). The composer rect is the full column width at its slot:
-/// banner, 1 blank, badge, 1 blank, composer.
-pub fn layout(area: Rect, banner_h: u16, recent_shown: usize) -> HomeLayout {
+/// banner, 1 blank, badge, 1 blank, composer. `composer_h` is the
+/// composer's wanted height (see `Composer::height_for`); it is clamped
+/// so banner + composer fit inside `area` when there is room at all (0
+/// when the banner alone fills the area), so hit-testing with the same
+/// arguments always matches the pixels drawn.
+pub fn layout(area: Rect, banner_h: u16, composer_h: u16, recent_shown: usize) -> HomeLayout {
     let col_w = area.width.min(COLUMN_MAX_WIDTH);
     let x = area.x.saturating_add((area.width - col_w) / 2);
     let composer_y = area.y.saturating_add(banner_h).saturating_add(3);
+    let room = area.height.saturating_sub(banner_h.saturating_add(3));
     let composer = Rect {
         x,
         y: composer_y,
         width: col_w,
-        height: 3,
+        height: composer_h.min(room),
     };
-    // composer (3) + blank + chips + blank + header = first row at +7.
-    let first_row = composer_y.saturating_add(7);
+    // composer + blank + chips + blank + header = first row at +4 below it.
+    let first_row = composer_y.saturating_add(composer.height).saturating_add(4);
     let bottom = area.y.saturating_add(area.height);
     let recent_rows = (0..recent_shown)
         .map(|i| Rect {
@@ -93,7 +99,12 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, view: &HomeView) {
         }
     }
 
-    let lay = layout(area, banner_h, shown.len());
+    // The composer height depends on the column width, which layout also
+    // derives from area alone — compute it the same way here, then hand
+    // both to layout (the single source of rects) which clamps to fit.
+    let col_w = area.width.min(COLUMN_MAX_WIDTH);
+    let composer_h = view.composer.height_for(col_w);
+    let lay = layout(area, banner_h, composer_h, shown.len());
     let col = Rect {
         x: lay.composer.x,
         y: area.y,
@@ -125,27 +136,18 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, view: &HomeView) {
         );
     }
     if let Some(r) = visible(lay.composer) {
-        frame.render_widget(
-            Paragraph::new(format!("{}▏", view.composer)).block(
-                Block::new()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(theme.purple())
-                    .title(Line::from(Span::styled(
-                        " message · /commands · @file ",
-                        theme.purple().add_modifier(Modifier::DIM),
-                    ))),
-            ),
-            r,
-        );
+        view.composer
+            .render(frame, r, theme, " message · /commands · @file ");
     }
-    if let Some(r) = visible(slot(lay.composer.y.saturating_add(4), 1)) {
+    // Below the composer: blank, chips, blank, Recent header, first row.
+    let below = lay.composer.y.saturating_add(lay.composer.height);
+    if let Some(r) = visible(slot(below.saturating_add(1), 1)) {
         frame.render_widget(
             Paragraph::new(Span::styled(view.chips.to_string(), theme.dim())),
             r,
         );
     }
-    if let Some(r) = visible(slot(lay.composer.y.saturating_add(6), 1)) {
+    if let Some(r) = visible(slot(below.saturating_add(3), 1)) {
         frame.render_widget(Paragraph::new(Span::styled("Recent", theme.dim())), r);
     }
 
@@ -218,7 +220,7 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, view: &HomeView) {
         );
     }
     if shown.is_empty() {
-        let row = slot(lay.composer.y.saturating_add(7), 1);
+        let row = slot(below.saturating_add(4), 1);
         if let Some(r) = visible(row) {
             frame.render_widget(
                 Paragraph::new(Span::styled(
@@ -269,7 +271,7 @@ mod tests {
             width: 100,
             height: 30,
         };
-        let lay = layout(area, 7, 3);
+        let lay = layout(area, 7, 3, 3);
         // Column 76 wide centered: x = 10 + (100-76)/2 = 22; composer under
         // banner(7) + blank + badge + blank, rows start 7 below composer top.
         assert_eq!(
@@ -295,6 +297,7 @@ mod tests {
                 height: 30,
             },
             4,
+            3,
             1,
         );
         assert_eq!(narrow.composer.x, 3);
@@ -310,13 +313,14 @@ mod tests {
                 height: 19,
             },
             7,
+            3,
             8,
         );
         assert_eq!(short.recent_rows.len(), 2);
         assert_eq!(short.recent_rows[1].y, 18);
 
         // Zero height: nothing fits.
-        assert!(layout(Rect::default(), 7, 8).recent_rows.is_empty());
+        assert!(layout(Rect::default(), 7, 3, 8).recent_rows.is_empty());
     }
 
     #[test]
@@ -327,6 +331,7 @@ mod tests {
             summary("Add tests", Some("2026-01-05T08:00:00Z")),
             summary("Undated", None),
         ];
+        let composer = Composer::new();
         let view = HomeView {
             repo: "everyai-mono",
             branch: "main",
@@ -334,7 +339,7 @@ mod tests {
             chips: "claude · default · medium · ask",
             recent: &recent,
             selected: 1,
-            composer: "",
+            composer: &composer,
         };
         let (text, cells) = render_text(
             Rect {
@@ -364,6 +369,7 @@ mod tests {
 
     #[test]
     fn render_empty_recent_shows_placeholder() {
+        let composer = Composer::new();
         let view = HomeView {
             repo: "everyai-mono",
             branch: "main",
@@ -371,7 +377,7 @@ mod tests {
             chips: "",
             recent: &[],
             selected: 0,
-            composer: "",
+            composer: &composer,
         };
         let (text, _) = render_text(
             Rect {
@@ -392,6 +398,7 @@ mod tests {
     fn render_truncates_long_title_with_ellipsis() {
         let long = "x".repeat(200);
         let recent = vec![summary(&long, Some("2026-12-15T10:30:00Z"))];
+        let composer = Composer::new();
         let view = HomeView {
             repo: "r",
             branch: "b",
@@ -399,7 +406,7 @@ mod tests {
             chips: "",
             recent: &recent,
             selected: 0,
-            composer: "",
+            composer: &composer,
         };
         let (text, _) = render_text(
             Rect {
@@ -413,5 +420,100 @@ mod tests {
         assert!(text.contains('…'), "{text}");
         assert!(text.contains("claude · Dec 15"), "{text}");
         assert!(!text.contains(&"x".repeat(80)), "title overflowed column");
+    }
+
+    #[test]
+    fn layout_tall_composer_shifts_rows_down() {
+        let area = Rect {
+            x: 10,
+            y: 5,
+            width: 100,
+            height: 40,
+        };
+        // composer_h 6 (vs 3): same top, rows start 3 lower (15 + 6 + 4).
+        let lay = layout(area, 7, 6, 2);
+        assert_eq!(lay.composer.height, 6);
+        assert_eq!(lay.composer.y, 15);
+        assert_eq!(lay.recent_rows[0].y, 25);
+        assert_eq!(lay.recent_rows[1].y, 26);
+    }
+
+    #[test]
+    fn layout_clamps_composer_so_banner_and_composer_fit() {
+        // Area height 12, banner 7 + 3 blanks = 10, so only 2 rows of
+        // composer fit; no recent row can follow.
+        let lay = layout(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 12,
+            },
+            7,
+            10,
+            4,
+        );
+        assert_eq!(lay.composer.height, 2);
+        assert!(lay.recent_rows.is_empty());
+        // Banner alone fills the area: composer collapses to 0.
+        let lay = layout(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 9,
+            },
+            7,
+            3,
+            4,
+        );
+        assert_eq!(lay.composer.height, 0);
+        assert!(lay.recent_rows.is_empty());
+    }
+
+    #[test]
+    fn render_tall_multiline_composer_shifts_recent_header() {
+        // 200 chars in a 74-wide inner column wraps to 3 rows -> box 5.
+        let mut composer = Composer::new();
+        composer.set_text(&"x".repeat(200));
+        let recent = vec![summary("A session", None)];
+        let view = HomeView {
+            repo: "r",
+            branch: "b",
+            links_synced: 0,
+            chips: "chips",
+            recent: &recent,
+            selected: 0,
+            composer: &composer,
+        };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 40,
+        };
+        let theme = Theme::new(true);
+        let banner_h = banner_lines(area.width, view.repo, view.branch, &theme).len() as u16;
+        let want_h = composer.height_for(COLUMN_MAX_WIDTH);
+        assert_eq!(want_h, 5);
+        let lay = layout(area, banner_h, want_h, 1);
+        assert_eq!(lay.composer.height, 5);
+
+        let backend = TestBackend::new(area.width, area.height);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, area, &theme, &view)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let at = |x: u16, y: u16| buf[(x, y)].symbol().to_string();
+        // Recent row sits below the tall box; the wrapped text is inside it.
+        let row_y = lay.recent_rows[0].y;
+        assert_eq!(at(lay.composer.x + 2, row_y), "A", "recent row at {row_y}");
+        assert_eq!(at(lay.composer.x + 1, lay.composer.y + 2), "x");
+        // And with a 3-high box the same row would be 2 higher.
+        let lay3 = layout(area, banner_h, 3, 1);
+        assert_eq!(row_y, lay3.recent_rows[0].y + 2);
+        // The terminal cursor sits at the end of the composer's last row:
+        // 200 = 74 + 74 + 52, so col 52 on the third text row.
+        term.backend_mut()
+            .assert_cursor_position((lay.composer.x + 1 + 52, lay.composer.y + 3));
     }
 }

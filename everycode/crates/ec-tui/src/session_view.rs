@@ -3,15 +3,17 @@
 
 use crate::theme::Theme;
 use ec_harness::{
-    Effort, HarnessAdapter, HarnessEvent, Mode, SessionConfig, SessionHandle, UsageSnapshot,
+    CommandInfo, ConfigOptionInfo, Effort, HarnessAdapter, HarnessError, HarnessEvent, Mode,
+    ModelInfo, QuestionInfo, RateWindow, SessionConfig, SessionHandle, UsageSnapshot,
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Clear, Paragraph, Wrap},
 };
+use std::cell::RefCell;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -31,6 +33,11 @@ pub enum Item {
         title: String,
         options: Vec<String>,
         resolved: Option<String>,
+    },
+    Question {
+        id: String,
+        questions: Vec<QuestionInfo>,
+        answer: Option<String>,
     },
     Notice(String),
     Error(String),
@@ -52,11 +59,39 @@ impl Item {
                 }
             }
             Item::Approval { title, .. } => title.clone(),
+            Item::Question {
+                questions, answer, ..
+            } => {
+                let header = questions
+                    .first()
+                    .map(|q| {
+                        if q.header.is_empty() {
+                            q.question.clone()
+                        } else {
+                            q.header.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                let n_options: usize = questions.iter().map(|q| q.options.len()).sum();
+                let mut line = if header.is_empty() {
+                    "∴ question".to_string()
+                } else {
+                    format!("∴ question · {header} · {n_options} options")
+                };
+                if answer.is_some() {
+                    line.push_str(" · answered");
+                }
+                line
+            }
         }
     }
     pub fn markdown(&self) -> String {
         match self {
-            Item::User(t) => format!("> {t}"),
+            Item::User(t) => t
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Item::Agent(t) => t.clone(),
             Item::Reasoning(t) => format!("_{t}_"),
             other => other.text(),
@@ -70,10 +105,88 @@ pub struct LiveSession {
     pub cfg: SessionConfig,
     pub items: Vec<Item>,
     pub usage: UsageSnapshot,
+    pub catalog_models: Vec<ModelInfo>,
+    pub catalog_modes: Vec<String>,
+    pub catalog_commands: Vec<CommandInfo>,
+    pub catalog_config_options: Vec<ConfigOptionInfo>,
+    pub rate_limits: Vec<RateWindow>,
+    pub context_window: Option<u64>,
+    pub context_used: Option<u64>,
     pub pending_seed: Option<String>,
     pub busy: bool,
+    /// One prompt submitted while busy (or before start); sent when the
+    /// current turn finishes (Done) or the session starts.
+    pub queued: Option<String>,
+    pub tick_count: u64,
     /// Wrapped lines scrolled up from the bottom; 0 = stick to bottom.
     pub scroll: usize,
+    /// (item index, first-line rect) for Tool items, rebuilt each render.
+    /// `RefCell` because `render` takes `&LiveSession`.
+    pub(crate) tool_rows: RefCell<Vec<(usize, Rect)>>,
+    /// (item index, first-line rect) for every item, rebuilt each render.
+    pub(crate) item_rows: RefCell<Vec<(usize, Rect)>>,
+}
+
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Strip ANSI escapes (`ESC [ … final`, `ESC ] … BEL|ST`), expand tabs to
+/// 4 spaces, drop other control chars (keeping `\n`). Render-only.
+pub(crate) fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push_str("    "),
+            c if c.is_control() && c != '\n' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_cost(cost: f64) -> String {
+    if cost > 0.0 && cost < 0.01 {
+        let s = format!("${cost:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        s.to_string()
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut s: String = text.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
 }
 
 /// Content-column inset shared by tab bar / status bar / transcript.
@@ -105,9 +218,20 @@ impl LiveSession {
             cfg,
             items: Vec::new(),
             usage: UsageSnapshot::default(),
+            catalog_models: Vec::new(),
+            catalog_modes: Vec::new(),
+            catalog_commands: Vec::new(),
+            catalog_config_options: Vec::new(),
+            rate_limits: Vec::new(),
+            context_window: None,
+            context_used: None,
             pending_seed,
             busy: false,
+            queued: None,
+            tick_count: 0,
             scroll: 0,
+            tool_rows: RefCell::new(Vec::new()),
+            item_rows: RefCell::new(Vec::new()),
         }
     }
 
@@ -134,6 +258,9 @@ impl LiveSession {
                 if let Some(seed) = self.pending_seed.take() {
                     self.send_raw(&seed);
                 }
+                if !self.busy {
+                    self.flush_queued();
+                }
                 Ok(())
             }
             Err(e) => {
@@ -149,26 +276,61 @@ impl LiveSession {
         let Some(id) = self.session_id() else { return };
         match self.adapter.send_prompt(&id, text) {
             Ok(()) => self.busy = true,
-            Err(e) => {
-                self.items.push(Item::Error(e.to_string()));
-                self.busy = false;
+            // busy is driven by events, not sends: a failed send while idle
+            // leaves busy false; while a turn runs it must stay true.
+            Err(e) => self.items.push(Item::Error(e.to_string())),
+        }
+    }
+
+    fn flush_queued(&mut self) {
+        if let Some(q) = self.queued.take() {
+            self.send_raw(&q);
+        }
+    }
+
+    fn expire_approvals(&mut self) {
+        for item in &mut self.items {
+            if let Item::Approval { resolved, .. } = item
+                && resolved.is_none()
+            {
+                *resolved = Some("expired".into());
             }
         }
     }
 
-    /// Push the user turn, start if needed, and send.
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.saturating_add(1);
+    }
+
+    /// Push the user turn, start if needed, and send — or queue the prompt
+    /// (one slot) when a turn is running / the session has not started.
     pub fn submit(&mut self, text: &str) {
         self.scroll = 0;
         self.items.push(Item::User(text.to_string()));
-        if self.ensure_started().is_ok() {
-            self.send_raw(text);
+        if self.busy {
+            self.queued = Some(text.to_string());
+            return;
         }
+        if self.handle.is_none() && self.ensure_started().is_err() {
+            self.queued = Some(text.to_string());
+            return;
+        }
+        if self.busy {
+            // ensure_started sent the pending seed (or flushed an older
+            // queued prompt): this one waits for Done.
+            self.queued = Some(text.to_string());
+            return;
+        }
+        self.send_raw(text);
     }
 
     pub fn fold(&mut self, ev: HarnessEvent) {
         match ev {
             HarnessEvent::SessionStarted { id } => {
                 self.handle = Some(SessionHandle { id });
+                if !self.busy {
+                    self.flush_queued();
+                }
             }
             HarnessEvent::Text { text } => {
                 self.busy = true;
@@ -177,48 +339,103 @@ impl LiveSession {
                     _ => self.items.push(Item::Agent(text)),
                 }
             }
-            HarnessEvent::Reasoning { text } => match self.items.last_mut() {
-                Some(Item::Reasoning(s)) => s.push_str(&text),
-                _ => self.items.push(Item::Reasoning(text)),
-            },
+            HarnessEvent::Reasoning { text } => {
+                self.busy = true;
+                match self.items.last_mut() {
+                    Some(Item::Reasoning(s)) => s.push_str(&text),
+                    _ => self.items.push(Item::Reasoning(text)),
+                }
+            }
             HarnessEvent::ToolCall {
                 id,
                 title,
                 kind,
                 status,
             } => {
-                self.items.push(Item::Tool {
-                    id,
-                    title,
-                    kind,
-                    status,
-                    output: String::new(),
-                    expanded: false,
-                });
-            }
-            HarnessEvent::ToolResult { id, output } => {
-                if let Some(Item::Tool { output: out, .. }) = self
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| matches!(it, Item::Tool { id: tid, .. } if *tid == id))
+                self.busy = true;
+                if !id.is_empty()
+                    && let Some(Item::Tool {
+                        title: t,
+                        kind: k,
+                        status: s,
+                        ..
+                    }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| matches!(it, Item::Tool { id: tid, .. } if *tid == id))
                 {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(&output);
+                    *t = title;
+                    *k = kind;
+                    *s = status;
                 } else {
                     self.items.push(Item::Tool {
                         id,
-                        title: String::new(),
-                        kind: String::new(),
-                        status: "done".into(),
-                        output,
+                        title,
+                        kind,
+                        status,
+                        output: String::new(),
                         expanded: false,
                     });
                 }
             }
-            HarnessEvent::Usage(u) => self.usage = u,
+            HarnessEvent::ToolResult { id, output } => {
+                let found = !id.is_empty()
+                    && self
+                        .items
+                        .iter()
+                        .rev()
+                        .any(|it| matches!(it, Item::Tool { id: tid, .. } if *tid == id));
+                if found {
+                    if let Some(Item::Tool {
+                        status,
+                        output: out,
+                        ..
+                    }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| matches!(it, Item::Tool { id: tid, .. } if *tid == id))
+                    {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&output);
+                        *status = "done".into();
+                    }
+                } else {
+                    self.items.push(Item::Notice(format!(
+                        "tool output: {}",
+                        truncate(&output, 500)
+                    )));
+                }
+            }
+            HarnessEvent::Usage(u) => {
+                self.usage.prompt_tokens = self.usage.prompt_tokens.saturating_add(u.prompt_tokens);
+                self.usage.completion_tokens = self
+                    .usage
+                    .completion_tokens
+                    .saturating_add(u.completion_tokens);
+                self.usage.cached_tokens = self.usage.cached_tokens.saturating_add(u.cached_tokens);
+                self.usage.cache_write_tokens = self
+                    .usage
+                    .cache_write_tokens
+                    .saturating_add(u.cache_write_tokens);
+                if let Some(w) = u.context_window {
+                    self.context_window = Some(w);
+                    self.usage.context_window = Some(w);
+                }
+                if let Some(used) = u.context_used {
+                    self.context_used = Some(used);
+                    self.usage.context_used = Some(used);
+                }
+                self.usage.cost_usd = match (self.usage.cost_usd, u.cost_usd) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            }
             HarnessEvent::ApprovalRequest { id, title, options } => {
                 self.items.push(Item::Approval {
                     id,
@@ -229,13 +446,53 @@ impl LiveSession {
             }
             HarnessEvent::Done { stop } => {
                 self.busy = false;
+                self.expire_approvals();
                 self.items.push(Item::Notice(format!("done ({stop})")));
+                self.flush_queued();
             }
             HarnessEvent::Error { message } => {
                 self.busy = false;
+                self.expire_approvals();
                 self.items.push(Item::Error(message));
             }
             HarnessEvent::Notice { message } => self.items.push(Item::Notice(message)),
+            HarnessEvent::Catalog {
+                models,
+                modes,
+                commands,
+                config_options,
+            } => {
+                if !models.is_empty() {
+                    self.catalog_models = models;
+                }
+                if !modes.is_empty() {
+                    self.catalog_modes = modes;
+                }
+                if !commands.is_empty() {
+                    self.catalog_commands = commands;
+                }
+                if !config_options.is_empty() {
+                    self.catalog_config_options = config_options;
+                }
+            }
+            HarnessEvent::RateLimits { windows } => {
+                self.rate_limits = windows;
+            }
+            HarnessEvent::UserInputRequest { id, questions } => {
+                self.busy = true;
+                self.items.push(Item::Question {
+                    id,
+                    questions,
+                    answer: None,
+                });
+            }
+            HarnessEvent::Compacted {} => {
+                self.items.push(Item::Notice("context compacted".into()));
+            }
+            HarnessEvent::Rewound { turns } => {
+                self.items
+                    .push(Item::Notice(format!("rewound {turns} turn(s)")));
+            }
         }
     }
 
@@ -252,6 +509,121 @@ impl LiveSession {
             } => Some(id.as_str()),
             _ => None,
         })
+    }
+
+    pub fn catalog_models(&self) -> &[ModelInfo] {
+        &self.catalog_models
+    }
+
+    pub fn catalog_modes(&self) -> &[String] {
+        &self.catalog_modes
+    }
+
+    pub fn catalog_commands(&self) -> &[CommandInfo] {
+        &self.catalog_commands
+    }
+
+    pub fn catalog_config_options(&self) -> &[ConfigOptionInfo] {
+        &self.catalog_config_options
+    }
+
+    pub fn rate_limits(&self) -> &[RateWindow] {
+        &self.rate_limits
+    }
+
+    pub fn pending_user_input(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|it| match it {
+            Item::Question {
+                id, answer: None, ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn respond_user_input(&mut self, req_id: &str, answers: &str) -> Result<(), String> {
+        self.ensure_started()?;
+        let id = self.session_id().ok_or("session not started")?;
+        self.adapter
+            .respond_user_input(&id, req_id, answers)
+            .map_err(|e| e.to_string())?;
+        if let Some(Item::Question { answer, .. }) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|it| matches!(it, Item::Question { id: qid, .. } if *qid == req_id))
+        {
+            *answer = Some(truncate(answers, 60));
+        }
+        Ok(())
+    }
+
+    pub fn compact(&mut self) -> Result<(), String> {
+        self.ensure_started()?;
+        let id = self.session_id().ok_or("session not started")?;
+        self.adapter.compact(&id).map_err(|e| e.to_string())
+    }
+
+    /// Fork; the returned native id is discarded (Codex adopts it async).
+    pub fn fork(&mut self) -> Result<(), String> {
+        self.ensure_started()?;
+        let id = self.session_id().ok_or("session not started")?;
+        self.adapter
+            .fork(&id)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn rollback(&mut self, turns: u32) -> Result<(), String> {
+        self.ensure_started()?;
+        let id = self.session_id().ok_or("session not started")?;
+        self.adapter.rollback(&id, turns).map_err(|e| e.to_string())
+    }
+
+    /// Record a user item like `submit`, then steer; on steer error the
+    /// text goes to the one-slot queue and this returns Ok (queueing is
+    /// always possible).
+    pub fn steer_submit(&mut self, text: &str) -> Result<(), String> {
+        self.scroll = 0;
+        self.items.push(Item::User(text.to_string()));
+        if self.handle.is_none() && self.ensure_started().is_err() {
+            self.queued = Some(text.to_string());
+            return Ok(());
+        }
+        let Some(id) = self.session_id() else {
+            self.queued = Some(text.to_string());
+            return Ok(());
+        };
+        if self.adapter.steer(&id, text).is_err() {
+            self.queued = Some(text.to_string());
+        }
+        Ok(())
+    }
+
+    /// Best-effort stop; the adapter result is ignored.
+    pub fn stop(&mut self) {
+        if let Some(id) = self.session_id() {
+            let _ = self.adapter.stop(&id);
+        }
+        self.busy = false;
+    }
+
+    /// Clear the model: `cfg.model` is cleared first, then the adapter is
+    /// told `""`. `Unsupported` is treated as Ok; other errors return Err
+    /// but `cfg.model` stays cleared.
+    pub fn clear_model(&mut self) -> Result<(), String> {
+        self.cfg.model = None;
+        if let Some(id) = self.session_id() {
+            match self.adapter.set_model(&id, "") {
+                Ok(()) => {}
+                Err(HarnessError::Unsupported(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scroll_reset(&mut self) {
+        self.scroll = 0;
     }
 
     pub fn respond_pending(&mut self, decision: ec_harness::Approval) -> Result<(), String> {
@@ -280,50 +652,80 @@ impl LiveSession {
         })
     }
 
-    pub fn toggle_last_tool(&mut self) -> bool {
-        if let Some(Item::Tool { expanded, .. }) = self
-            .items
-            .iter_mut()
-            .rev()
-            .find(|it| matches!(it, Item::Tool { .. }))
-        {
-            *expanded = !*expanded;
-            true
-        } else {
-            false
+    /// Toggle expansion of the Tool item at transcript index `idx`.
+    /// Returns false when out of bounds or not a Tool.
+    pub fn toggle_tool(&mut self, idx: usize) -> bool {
+        match self.items.get_mut(idx) {
+            Some(Item::Tool { expanded, .. }) => {
+                *expanded = !*expanded;
+                true
+            }
+            _ => false,
         }
     }
 
-    pub fn set_model(&mut self, model: &str) -> Result<(), String> {
-        self.cfg.model = Some(model.to_string());
-        let Some(id) = self.session_id() else {
-            return Ok(());
+    pub fn toggle_last_tool(&mut self) -> bool {
+        let Some(idx) = self
+            .items
+            .iter()
+            .rposition(|it| matches!(it, Item::Tool { .. }))
+        else {
+            return false;
         };
-        self.adapter
-            .set_model(&id, model)
-            .map_err(|e| e.to_string())
+        self.toggle_tool(idx)
+    }
+
+    /// Item index whose first-line row (from the last `render`) contains `pos`.
+    pub fn item_at(&self, pos: Position) -> Option<usize> {
+        self.item_rows
+            .borrow()
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(i, _)| *i)
+    }
+
+    /// Tool item index whose first-line row (from the last `render`) contains `pos`.
+    pub fn tool_at(&self, pos: Position) -> Option<usize> {
+        self.tool_rows
+            .borrow()
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(i, _)| *i)
+    }
+
+    pub fn set_model(&mut self, model: &str) -> Result<(), String> {
+        if let Some(id) = self.session_id() {
+            self.adapter
+                .set_model(&id, model)
+                .map_err(|e| e.to_string())?;
+        }
+        self.cfg.model = Some(model.to_string());
+        Ok(())
     }
     pub fn set_effort(&mut self, effort: Effort) -> Result<(), String> {
+        if let Some(id) = self.session_id() {
+            self.adapter
+                .set_effort(&id, effort)
+                .map_err(|e| e.to_string())?;
+        }
         self.cfg.effort = effort;
-        let Some(id) = self.session_id() else {
-            return Ok(());
-        };
-        self.adapter
-            .set_effort(&id, effort)
-            .map_err(|e| e.to_string())
+        Ok(())
     }
     pub fn set_mode(&mut self, mode: Mode) -> Result<(), String> {
+        if let Some(id) = self.session_id() {
+            self.adapter
+                .set_mode(&id, mode)
+                .map_err(|e| e.to_string())?;
+        }
         self.cfg.mode = mode;
-        let Some(id) = self.session_id() else {
-            return Ok(());
-        };
-        self.adapter.set_mode(&id, mode).map_err(|e| e.to_string())
+        Ok(())
     }
     pub fn interrupt(&mut self) -> Result<(), String> {
+        self.expire_approvals();
+        self.busy = false;
         let Some(id) = self.session_id() else {
             return Ok(());
         };
-        self.busy = false;
         self.adapter.interrupt(&id).map_err(|e| e.to_string())
     }
 
@@ -331,9 +733,9 @@ impl LiveSession {
         let cost = self
             .usage
             .cost_usd
-            .map(|c| format!("${c:.2}"))
+            .map(format_cost)
             .unwrap_or_else(|| "—".into());
-        format!(
+        let base = format!(
             "{} · {} · {} · {} · {} in / {} out tok · {}",
             self.cfg.kind.as_str(),
             self.cfg.model.as_deref().unwrap_or("default"),
@@ -342,7 +744,13 @@ impl LiveSession {
             self.usage.prompt_tokens,
             self.usage.completion_tokens,
             cost
-        )
+        );
+        if self.busy {
+            let glyph = SPINNER[(self.tick_count % 8) as usize];
+            format!("{glyph} working · {base}")
+        } else {
+            base
+        }
     }
 }
 
@@ -370,25 +778,29 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
         } => {
             let mut v = vec![Line::from(vec![
                 Span::styled("▸ ", theme.dim()),
-                Span::styled(title.clone(), theme.dim()),
-                Span::styled(format!(" {status}"), theme.dim()),
+                Span::styled(sanitize(title), theme.dim()),
+                Span::styled(format!(" {}", sanitize(status)), theme.dim()),
                 Span::styled(
                     if kind.is_empty() {
                         String::new()
                     } else {
-                        format!(" {kind}")
+                        format!(" {}", sanitize(kind))
                     },
                     theme.dim(),
                 ),
             ])];
             if *expanded {
                 v.extend(
-                    output
-                        .lines()
-                        .map(|l| Line::from(Span::styled(format!("  {l}"), theme.dim()))),
+                    output.lines().map(|l| {
+                        Line::from(Span::styled(format!("  {}", sanitize(l)), theme.dim()))
+                    }),
                 );
-            } else if let Some(first) = output.lines().next() {
-                v.push(Line::from(Span::styled(format!("  {first}"), theme.dim())));
+            } else {
+                v.extend(
+                    output.lines().take(3).map(|l| {
+                        Line::from(Span::styled(format!("  {}", sanitize(l)), theme.dim()))
+                    }),
+                );
             }
             v
         }
@@ -406,7 +818,7 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
                 Some(d) => v.push(Line::from(Span::styled(format!("  → {d}"), theme.dim()))),
                 None => {
                     v.push(Line::from(Span::styled(
-                        "  Alt+A approve · Alt+R deny · right-click for options",
+                        "  Alt+A approve · Alt+T always · Alt+R deny · right-click options",
                         theme.dim(),
                     )));
                     for (i, o) in options.iter().enumerate() {
@@ -419,8 +831,53 @@ fn item_lines(item: &Item, theme: &Theme) -> Vec<Line<'static>> {
             }
             v
         }
-        Item::Notice(t) => vec![Line::from(Span::styled(t.clone(), theme.dim()))],
-        Item::Error(t) => vec![Line::from(Span::styled(format!("error: {t}"), theme.red()))],
+        Item::Question {
+            questions, answer, ..
+        } => {
+            let header = questions
+                .first()
+                .map(|q| {
+                    if q.header.is_empty() {
+                        q.question.clone()
+                    } else {
+                        q.header.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let n_options: usize = questions.iter().map(|q| q.options.len()).sum();
+            let suffix = if answer.is_some() { " · answered" } else { "" };
+            vec![Line::from(Span::styled(
+                format!("∴ question · {header} · {n_options} options{suffix}"),
+                theme.dim(),
+            ))]
+        }
+        Item::Notice(t) => {
+            let mut v: Vec<Line<'static>> = t
+                .lines()
+                .map(|l| Line::from(Span::styled(sanitize(l), theme.dim())))
+                .collect();
+            if v.is_empty() {
+                v.push(Line::from(""));
+            }
+            v
+        }
+        Item::Error(t) => {
+            let mut v: Vec<Line<'static>> = t
+                .lines()
+                .enumerate()
+                .map(|(i, l)| {
+                    let txt = sanitize(l);
+                    Line::from(Span::styled(
+                        if i == 0 { format!("error: {txt}") } else { txt },
+                        theme.red(),
+                    ))
+                })
+                .collect();
+            if v.is_empty() {
+                v.push(Line::from(Span::styled("error: ", theme.red())));
+            }
+            v
+        }
     }
 }
 
@@ -429,14 +886,21 @@ pub fn render(
     area: Rect,
     theme: &Theme,
     session: &LiveSession,
-    composer: &str,
+    composer: &crate::composer::Composer,
     show_composer: bool,
-) {
+) -> Option<Rect> {
     // Rows: transcript, [composer], dim separator, status strip.
+    let composer_h = if show_composer {
+        composer
+            .height_for(area.width)
+            .min(area.height.saturating_sub(2))
+    } else {
+        3
+    };
     let layout = if show_composer {
         Layout::vertical([
             Constraint::Min(0),
-            Constraint::Length(3),
+            Constraint::Length(composer_h),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -454,13 +918,6 @@ pub fn render(
     } else {
         (None, layout[1], layout[2])
     };
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for item in &session.items {
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
-        }
-        lines.extend(item_lines(item, theme));
-    }
     // Transcript left margin aligns with the app's content column.
     let margin = content_margin(area.width).min(2);
     let text_area = Rect {
@@ -469,13 +926,26 @@ pub fn render(
         ..layout[0]
     };
     let inner_width = text_area.width.max(1) as usize;
-    let total_wrapped: usize = lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 { 1 } else { w.div_ceil(inner_width) }
-        })
-        .sum();
+    let wrapped = |l: &Line<'static>| {
+        let w = l.width();
+        if w == 0 { 1 } else { w.div_ceil(inner_width) }
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // (item idx, wrapped offset of its first line, is_tool)
+    let mut firsts: Vec<(usize, usize, bool)> = Vec::new();
+    let mut offset = 0usize;
+    for (idx, item) in session.items.iter().enumerate() {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+            offset += 1;
+        }
+        firsts.push((idx, offset, matches!(item, Item::Tool { .. })));
+        for l in item_lines(item, theme) {
+            offset += wrapped(&l);
+            lines.push(l);
+        }
+    }
+    let total_wrapped = offset;
     let para = Paragraph::new(lines)
         .block(Block::new().style(Style::new().bg(theme.c(theme.bg))))
         .wrap(Wrap { trim: false });
@@ -484,6 +954,27 @@ pub fn render(
     let start = total_wrapped
         .saturating_sub(height)
         .saturating_sub(session.scroll);
+    // Record visible first-line rects for hit-testing (item_at/tool_at).
+    {
+        let mut items = Vec::new();
+        let mut tools = Vec::new();
+        for (idx, off, is_tool) in firsts {
+            if off >= start && off < start + height {
+                let rect = Rect {
+                    x: text_area.x,
+                    y: text_area.y.saturating_add((off - start) as u16),
+                    width: text_area.width,
+                    height: 1,
+                };
+                items.push((idx, rect));
+                if is_tool {
+                    tools.push((idx, rect));
+                }
+            }
+        }
+        *session.item_rows.borrow_mut() = items;
+        *session.tool_rows.borrow_mut() = tools;
+    }
     frame.render_widget(Clear, text_area);
     frame.render_widget(
         para.scroll((start.min(u16::MAX as usize) as u16, 0)),
@@ -491,18 +982,7 @@ pub fn render(
     );
     if let Some(box_area) = composer_row {
         frame.render_widget(Clear, box_area);
-        frame.render_widget(
-            Paragraph::new(format!("{composer}▏"))
-                .block(
-                    Block::new()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.purple())
-                        .title(" message · /commands · @file "),
-                )
-                .wrap(Wrap { trim: false }),
-            box_area,
-        );
+        composer.render(frame, box_area, theme, " message · /commands · @file ");
     }
     let sep_label = if session.scroll > 0 {
         " scrolled up — End for latest "
@@ -514,7 +994,9 @@ pub fn render(
         .take(sep_row.width as usize)
         .collect();
     frame.render_widget(Paragraph::new(Span::styled(sep_text, theme.dim())), sep_row);
-    let status_style = if composer_row.is_some() {
+    let status_style = if session.busy {
+        theme.purple()
+    } else if composer_row.is_some() {
         theme.blue()
     } else {
         theme.dim()
@@ -526,6 +1008,7 @@ pub fn render(
         )),
         status_row,
     );
+    composer_row
 }
 
 #[cfg(test)]
@@ -533,8 +1016,18 @@ pub(crate) mod tests {
     use super::*;
     use ec_context::HarnessId;
     use ec_harness::{Capabilities, HarnessError};
+    use std::sync::{Arc, Mutex};
 
-    pub(crate) struct Stub;
+    #[derive(Default)]
+    pub(crate) struct Stub {
+        pub sent: Arc<Mutex<Vec<String>>>,
+        pub calls: Arc<Mutex<Vec<String>>>,
+        pub fail_model: bool,
+        pub fail_model_unsupported: bool,
+        pub fail_send: bool,
+        pub fail_start: bool,
+        pub fail_steer: bool,
+    }
     impl HarnessAdapter for Stub {
         fn kind(&self) -> HarnessId {
             HarnessId::Claude
@@ -543,6 +1036,9 @@ pub(crate) mod tests {
             Capabilities::default()
         }
         fn start_session(&mut self, _cfg: SessionConfig) -> Result<SessionHandle, HarnessError> {
+            if self.fail_start {
+                return Err(HarnessError::Other("no start".into()));
+            }
             Ok(SessionHandle {
                 id: ec_harness::SessionId("s1".into()),
             })
@@ -550,11 +1046,22 @@ pub(crate) mod tests {
         fn send_prompt(
             &mut self,
             _id: &ec_harness::SessionId,
-            _t: &str,
+            t: &str,
         ) -> Result<(), HarnessError> {
+            if self.fail_send {
+                return Err(HarnessError::Other("boom".into()));
+            }
+            self.sent.lock().unwrap().push(t.to_string());
             Ok(())
         }
-        fn set_model(&mut self, _i: &ec_harness::SessionId, _m: &str) -> Result<(), HarnessError> {
+        fn set_model(&mut self, _i: &ec_harness::SessionId, m: &str) -> Result<(), HarnessError> {
+            self.calls.lock().unwrap().push(format!("set_model:{m}"));
+            if self.fail_model_unsupported {
+                return Err(HarnessError::Unsupported("no model switch".into()));
+            }
+            if self.fail_model {
+                return Err(HarnessError::Other("bad model".into()));
+            }
             Ok(())
         }
         fn set_effort(
@@ -581,13 +1088,84 @@ pub(crate) mod tests {
         fn poll_events(&mut self) -> Vec<HarnessEvent> {
             Vec::new()
         }
+        fn compact(&mut self, _i: &ec_harness::SessionId) -> Result<(), HarnessError> {
+            self.calls.lock().unwrap().push("compact".into());
+            Ok(())
+        }
+        fn fork(
+            &mut self,
+            _i: &ec_harness::SessionId,
+        ) -> Result<ec_harness::SessionId, HarnessError> {
+            self.calls.lock().unwrap().push("fork".into());
+            Ok(ec_harness::SessionId("fork1".into()))
+        }
+        fn rollback(&mut self, _i: &ec_harness::SessionId, turns: u32) -> Result<(), HarnessError> {
+            self.calls.lock().unwrap().push(format!("rollback:{turns}"));
+            Ok(())
+        }
+        fn steer(&mut self, _i: &ec_harness::SessionId, t: &str) -> Result<(), HarnessError> {
+            self.calls.lock().unwrap().push(format!("steer:{t}"));
+            if self.fail_steer {
+                return Err(HarnessError::Other("no steer".into()));
+            }
+            Ok(())
+        }
+        fn respond_user_input(
+            &mut self,
+            _i: &ec_harness::SessionId,
+            req: &str,
+            answers: &str,
+        ) -> Result<(), HarnessError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("respond_user_input:{req}:{answers}"));
+            Ok(())
+        }
+        fn stop(&mut self, _i: &ec_harness::SessionId) -> Result<(), HarnessError> {
+            self.calls.lock().unwrap().push("stop".into());
+            Ok(())
+        }
     }
 
     pub(crate) fn live() -> LiveSession {
         LiveSession::new(
-            Box::new(Stub),
+            Box::new(Stub::default()),
             SessionConfig::new(HarnessId::Claude, "."),
             None,
+        )
+    }
+
+    fn live_with(stub: Stub) -> (LiveSession, Arc<Mutex<Vec<String>>>) {
+        let sent = stub.sent.clone();
+        (
+            LiveSession::new(
+                Box::new(stub),
+                SessionConfig::new(HarnessId::Claude, "."),
+                None,
+            ),
+            sent,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn live_with_calls(
+        stub: Stub,
+    ) -> (
+        LiveSession,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let sent = stub.sent.clone();
+        let calls = stub.calls.clone();
+        (
+            LiveSession::new(
+                Box::new(stub),
+                SessionConfig::new(HarnessId::Claude, "."),
+                None,
+            ),
+            sent,
+            calls,
         )
     }
 
@@ -614,6 +1192,7 @@ pub(crate) mod tests {
                 completion_tokens: 5,
                 cached_tokens: 0,
                 cost_usd: Some(0.01),
+                ..Default::default()
             }),
             HarnessEvent::ApprovalRequest {
                 id: "a1".into(),
@@ -673,8 +1252,17 @@ pub(crate) mod tests {
         let text_of = |sess: &LiveSession| {
             let backend = TestBackend::new(40, 8);
             let mut term = Terminal::new(backend).unwrap();
-            term.draw(|f| render(f, area, &theme, sess, "", false))
-                .unwrap();
+            term.draw(|f| {
+                let _ = render(
+                    f,
+                    area,
+                    &theme,
+                    sess,
+                    &crate::composer::Composer::new(),
+                    false,
+                );
+            })
+            .unwrap();
             term.backend()
                 .buffer()
                 .content()
@@ -700,5 +1288,514 @@ pub(crate) mod tests {
             stop: "end_turn".into(),
         });
         assert!(!s.busy);
+    }
+
+    #[test]
+    fn reasoning_and_toolcall_set_busy() {
+        let mut s = live();
+        s.fold(HarnessEvent::Reasoning { text: "t".into() });
+        assert!(s.busy);
+        let mut s = live();
+        s.fold(HarnessEvent::ToolCall {
+            id: "t1".into(),
+            title: "x".into(),
+            kind: "bash".into(),
+            status: "running".into(),
+        });
+        assert!(s.busy);
+    }
+
+    #[test]
+    fn submit_while_busy_queues_and_done_flushes() {
+        let (mut s, sent) = live_with(Stub::default());
+        s.submit("first");
+        assert_eq!(*sent.lock().unwrap(), vec!["first".to_string()]);
+        assert!(s.busy);
+        s.submit("second");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec!["first".to_string()],
+            "queued, not sent"
+        );
+        assert_eq!(s.queued.as_deref(), Some("second"));
+        assert_eq!(s.items[1], Item::User("second".into()));
+        s.fold(HarnessEvent::Done { stop: "end".into() });
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert_eq!(s.queued, None);
+        assert!(s.busy, "flush send succeeded");
+    }
+
+    #[test]
+    fn queued_before_start_flushes_on_session_started() {
+        let (mut s, sent) = live_with(Stub {
+            fail_start: true,
+            ..Default::default()
+        });
+        s.submit("early");
+        assert_eq!(s.queued.as_deref(), Some("early"));
+        assert!(sent.lock().unwrap().is_empty());
+        s.fold(HarnessEvent::SessionStarted {
+            id: ec_harness::SessionId("s9".into()),
+        });
+        assert_eq!(*sent.lock().unwrap(), vec!["early".to_string()]);
+    }
+
+    #[test]
+    fn send_failure_idle_keeps_busy_false_and_running_keeps_true() {
+        let (mut s, _sent) = live_with(Stub {
+            fail_send: true,
+            ..Default::default()
+        });
+        s.submit("hi");
+        assert!(!s.busy);
+        assert!(matches!(s.items.last(), Some(Item::Error(_))));
+        // While busy (turn running), a failed queued flush keeps busy via
+        // events: send_raw must not clear it. Simulate by folding Text.
+        let (mut s2, _s2) = live_with(Stub::default());
+        s2.submit("ok");
+        s2.fold(HarnessEvent::Text { text: "x".into() });
+        assert!(s2.busy);
+        s2.fold(HarnessEvent::Done { stop: "e".into() });
+        assert!(!s2.busy);
+    }
+
+    #[test]
+    fn tool_call_upserts_by_id_and_result_marks_done() {
+        let mut s = live();
+        s.fold(HarnessEvent::ToolCall {
+            id: "t1".into(),
+            title: "old".into(),
+            kind: "bash".into(),
+            status: "running".into(),
+        });
+        s.fold(HarnessEvent::ToolCall {
+            id: "t1".into(),
+            title: "new".into(),
+            kind: "read".into(),
+            status: "ok".into(),
+        });
+        assert_eq!(s.items.len(), 1);
+        match &s.items[0] {
+            Item::Tool {
+                title,
+                kind,
+                status,
+                ..
+            } => {
+                assert_eq!(
+                    (title.as_str(), kind.as_str(), status.as_str()),
+                    ("new", "read", "ok")
+                );
+            }
+            o => panic!("{o:?}"),
+        }
+        s.fold(HarnessEvent::ToolResult {
+            id: "t1".into(),
+            output: "out".into(),
+        });
+        match &s.items[0] {
+            Item::Tool { output, status, .. } => {
+                assert_eq!(output, "out");
+                assert_eq!(status, "done");
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_tool_result_is_notice_not_tool() {
+        let mut s = live();
+        s.fold(HarnessEvent::ToolResult {
+            id: "nope".into(),
+            output: "xyz".into(),
+        });
+        assert_eq!(s.items, vec![Item::Notice("tool output: xyz".into())]);
+    }
+
+    #[test]
+    fn usage_accumulates_and_cost_formats() {
+        let mut s = live();
+        s.fold(HarnessEvent::Usage(UsageSnapshot {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cached_tokens: 2,
+            cache_write_tokens: 7,
+            context_window: Some(200_000),
+            context_used: Some(1_000),
+            cost_usd: Some(0.001),
+        }));
+        s.fold(HarnessEvent::Usage(UsageSnapshot {
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            cached_tokens: 1,
+            cache_write_tokens: 3,
+            cost_usd: None,
+            ..Default::default()
+        }));
+        assert_eq!(
+            (
+                s.usage.prompt_tokens,
+                s.usage.completion_tokens,
+                s.usage.cached_tokens
+            ),
+            (13, 9, 3)
+        );
+        assert_eq!(s.usage.cost_usd, Some(0.001));
+        assert_eq!(s.usage.cache_write_tokens, 10);
+        assert_eq!(s.context_window, Some(200_000));
+        assert_eq!(s.context_used, Some(1_000));
+        assert!(s.status_line().contains("$0.001"), "{}", s.status_line());
+        s.fold(HarnessEvent::Usage(UsageSnapshot {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            cost_usd: Some(0.02),
+            ..Default::default()
+        }));
+        assert!(s.status_line().contains("$0.02"), "{}", s.status_line());
+        // All-None stays None.
+        let mut s2 = live();
+        s2.fold(HarnessEvent::Usage(UsageSnapshot::default()));
+        assert_eq!(s2.usage.cost_usd, None);
+        assert!(s2.status_line().contains("—"));
+    }
+
+    #[test]
+    fn approvals_expire_on_done_error_and_interrupt() {
+        for ev in [
+            HarnessEvent::Done { stop: "e".into() },
+            HarnessEvent::Error {
+                message: "m".into(),
+            },
+        ] {
+            let mut s = live();
+            s.fold(HarnessEvent::ApprovalRequest {
+                id: "a1".into(),
+                title: "run?".into(),
+                options: vec!["once".into()],
+            });
+            s.fold(ev);
+            match &s.items[0] {
+                Item::Approval { resolved, .. } => assert_eq!(resolved.as_deref(), Some("expired")),
+                o => panic!("{o:?}"),
+            }
+            assert_eq!(s.pending_approval(), None);
+            assert!(s.respond_pending(ec_harness::Approval::Once).is_err());
+        }
+        let mut s = live();
+        s.fold(HarnessEvent::ApprovalRequest {
+            id: "a2".into(),
+            title: "run?".into(),
+            options: vec!["once".into()],
+        });
+        s.interrupt().unwrap();
+        match &s.items[0] {
+            Item::Approval { resolved, .. } => assert_eq!(resolved.as_deref(), Some("expired")),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn setter_rollback_on_adapter_error() {
+        let (mut s, _sent) = live_with(Stub {
+            fail_model: true,
+            ..Default::default()
+        });
+        s.ensure_started().unwrap();
+        let before = s.cfg.model.clone();
+        assert!(s.set_model("nope").is_err());
+        assert_eq!(s.cfg.model, before);
+        // Success path assigns.
+        let mut s2 = live();
+        s2.set_model("m1").unwrap();
+        assert_eq!(s2.cfg.model.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn sanitize_table() {
+        assert_eq!(sanitize("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(sanitize("\x1b[1;2Hpos"), "pos");
+        assert_eq!(sanitize("\x1b]0;title\x07after"), "after");
+        assert_eq!(sanitize("\x1b]8;;http://x\x1b\\link"), "link");
+        assert_eq!(sanitize("a\tb"), "a    b");
+        assert_eq!(sanitize("a\x00\x01\x07\x7fb"), "ab");
+        assert_eq!(sanitize("keep\nnewline"), "keep\nnewline");
+        assert_eq!(sanitize("a\rb"), "ab");
+    }
+
+    #[test]
+    fn markdown_quotes_every_user_line() {
+        assert_eq!(Item::User("one\ntwo".into()).markdown(), "> one\n> two");
+    }
+
+    #[test]
+    fn toggle_tool_by_idx() {
+        let mut s = live();
+        s.items.push(Item::Agent("a".into()));
+        s.items.push(Item::Tool {
+            id: "t".into(),
+            title: "x".into(),
+            kind: String::new(),
+            status: "done".into(),
+            output: "o".into(),
+            expanded: false,
+        });
+        assert!(s.toggle_tool(1));
+        assert!(matches!(&s.items[1], Item::Tool { expanded: true, .. }));
+        assert!(!s.toggle_tool(0));
+        assert!(!s.toggle_tool(99));
+        assert!(s.toggle_last_tool());
+        assert!(matches!(
+            &s.items[1],
+            Item::Tool {
+                expanded: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn busy_status_line_shows_spinner_and_working() {
+        let mut s = live();
+        assert!(!s.status_line().contains("working"));
+        s.fold(HarnessEvent::Text { text: "x".into() });
+        assert!(s.status_line().contains("⠋ working"), "{}", s.status_line());
+        s.tick();
+        assert!(s.status_line().contains("⠙ working"), "{}", s.status_line());
+    }
+
+    #[test]
+    fn collapsed_tool_shows_three_lines_and_rows_hit_test() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut s = live();
+        s.items.push(Item::Tool {
+            id: "t".into(),
+            title: "run".into(),
+            kind: "bash".into(),
+            status: "done".into(),
+            output: "l1\nl2\nl3\nl4".into(),
+            expanded: false,
+        });
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 10,
+        };
+        let backend = TestBackend::new(40, 10);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let _ = render(
+                f,
+                area,
+                &theme,
+                &s,
+                &crate::composer::Composer::new(),
+                false,
+            );
+        })
+        .unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            text.contains("l1") && text.contains("l2") && text.contains("l3"),
+            "{text}"
+        );
+        assert!(!text.contains("l4"), "collapsed hides 4th line:\n{text}");
+        // First tool row is at the top (y=0, x offset by margin 1? width 40 -> margin 1)
+        let pos = Position::new(3, 0);
+        assert_eq!(s.tool_at(pos), Some(0));
+        assert_eq!(s.item_at(pos), Some(0));
+        assert_eq!(s.tool_at(Position::new(3, 9)), None);
+    }
+
+    #[test]
+    fn notice_and_error_render_multiline_sanitized() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let mut s = live();
+        s.items.push(Item::Notice("one\n\x1b[31mtwo\x1b[0m".into()));
+        s.items.push(Item::Error("e1\ne2".into()));
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 12,
+        };
+        let backend = TestBackend::new(40, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| {
+            let _ = render(
+                f,
+                area,
+                &theme,
+                &s,
+                &crate::composer::Composer::new(),
+                false,
+            );
+        })
+        .unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("one") && text.contains("two"), "{text}");
+        assert!(text.contains("e1") && text.contains("e2"), "{text}");
+        assert!(!text.contains('\x1b'), "escape leaked:\n{text:?}");
+    }
+    #[test]
+    fn catalog_merge_keeps_nonempty_fields() {
+        let mut s = live();
+        s.fold(HarnessEvent::Catalog {
+            models: vec![ModelInfo {
+                id: "m1".into(),
+                label: "M1".into(),
+            }],
+            modes: vec!["ask".into()],
+            commands: vec![],
+            config_options: vec![],
+        });
+        s.fold(HarnessEvent::Catalog {
+            models: vec![],
+            modes: vec![],
+            commands: vec![CommandInfo {
+                name: "compact".into(),
+                description: "c".into(),
+            }],
+            config_options: vec![ConfigOptionInfo {
+                id: "effort".into(),
+                options: vec!["low".into()],
+            }],
+        });
+        assert_eq!(s.catalog_models().len(), 1);
+        assert_eq!(s.catalog_models()[0].id, "m1");
+        assert_eq!(s.catalog_modes(), ["ask".to_string()].as_slice());
+        assert_eq!(s.catalog_commands().len(), 1);
+        assert_eq!(s.catalog_config_options().len(), 1);
+        s.fold(HarnessEvent::RateLimits {
+            windows: vec![RateWindow {
+                label: "5h".into(),
+                used_percent: 42.0,
+                resets_at: None,
+            }],
+        });
+        assert_eq!(s.rate_limits().len(), 1);
+        assert_eq!(s.rate_limits()[0].label, "5h");
+    }
+
+    #[test]
+    fn question_item_and_respond_marks_answer() {
+        let (mut s, _sent, calls) = live_with_calls(Stub::default());
+        s.fold(HarnessEvent::UserInputRequest {
+            id: "q1".into(),
+            questions: vec![QuestionInfo {
+                header: "Pick".into(),
+                question: "Which?".into(),
+                options: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                multi_select: false,
+            }],
+        });
+        assert_eq!(s.pending_user_input(), Some("q1"));
+        match &s.items[0] {
+            Item::Question { answer, .. } => assert_eq!(*answer, None),
+            o => panic!("{o:?}"),
+        }
+        assert!(s.items[0].markdown().contains("Pick"));
+        s.respond_user_input("q1", "a").unwrap();
+        assert_eq!(s.pending_user_input(), None);
+        match &s.items[0] {
+            Item::Question { answer, .. } => assert_eq!(answer.as_deref(), Some("a")),
+            o => panic!("{o:?}"),
+        }
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "respond_user_input:q1:a")
+        );
+        // Long answers truncate.
+        let (mut s2, _s, _c) = live_with_calls(Stub::default());
+        s2.fold(HarnessEvent::UserInputRequest {
+            id: "q2".into(),
+            questions: vec![],
+        });
+        s2.respond_user_input("q2", &"x".repeat(100)).unwrap();
+        match &s2.items[0] {
+            Item::Question { answer, .. } => {
+                assert!(answer.as_deref().unwrap().chars().count() <= 61)
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn compacted_and_rewound_notices() {
+        let mut s = live();
+        s.fold(HarnessEvent::Compacted {});
+        s.fold(HarnessEvent::Rewound { turns: 2 });
+        assert_eq!(s.items[0], Item::Notice("context compacted".into()));
+        assert_eq!(s.items[1], Item::Notice("rewound 2 turn(s)".into()));
+    }
+
+    #[test]
+    fn compact_fork_rollback_delegate_and_steer_queues_on_error() {
+        let (mut s, _sent, calls) = live_with_calls(Stub::default());
+        s.compact().unwrap();
+        s.fork().unwrap();
+        s.rollback(3).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "compact".to_string(),
+                "fork".to_string(),
+                "rollback:3".to_string()
+            ]
+        );
+        s.steer_submit("steer me").unwrap();
+        assert!(calls.lock().unwrap().iter().any(|c| c == "steer:steer me"));
+        assert_eq!(s.items.last(), Some(&Item::User("steer me".into())));
+        let (mut s2, _sent2, _calls2) = live_with_calls(Stub {
+            fail_steer: true,
+            ..Default::default()
+        });
+        s2.steer_submit("queued steer").unwrap();
+        assert_eq!(s2.queued.as_deref(), Some("queued steer"));
+        assert_eq!(s2.items.last(), Some(&Item::User("queued steer".into())));
+    }
+
+    #[test]
+    fn stop_and_clear_model() {
+        let (mut s, _sent, calls) = live_with_calls(Stub::default());
+        s.ensure_started().unwrap();
+        s.cfg.model = Some("m1".into());
+        s.busy = true;
+        s.stop();
+        assert!(!s.busy);
+        assert!(calls.lock().unwrap().iter().any(|c| c == "stop"));
+        s.clear_model().unwrap();
+        assert_eq!(s.cfg.model, None);
+        assert!(calls.lock().unwrap().iter().any(|c| c == "set_model:"));
+        // Unsupported treated as Ok, cfg stays cleared.
+        let (mut s2, _sent2, _c2) = live_with_calls(Stub {
+            fail_model_unsupported: true,
+            ..Default::default()
+        });
+        s2.ensure_started().unwrap();
+        s2.cfg.model = Some("m1".into());
+        s2.clear_model().unwrap();
+        assert_eq!(s2.cfg.model, None);
     }
 }

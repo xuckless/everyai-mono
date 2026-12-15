@@ -36,6 +36,19 @@ pub fn convert_paste_with_home(text: &str, cwd: &Path, home: &Path) -> String {
         .join(" ")
 }
 
+/// Line-preserving [`convert_paste_with_home`]: split on `\n`, convert each
+/// line (whitespace within a line still normalizes to single spaces), join
+/// with `\n`. Blank lines and a trailing newline survive — the multiline
+/// composer wants the pasted line structure, so callers inserting a paste
+/// into it should use this instead of [`convert_paste`]. `\r\n` line endings
+/// normalize to `\n` (the `\r` is trailing whitespace on its line).
+pub fn convert_paste_lines(text: &str, cwd: &Path, home: &Path) -> String {
+    text.split('\n')
+        .map(|line| convert_paste_with_home(line, cwd, home))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Split on whitespace into one token per word, except that a token opening
 /// with a quote runs to the matching closing quote — drag-drop quotes paths
 /// containing spaces (`'/tmp/a b.png'`), and those must stay one token.
@@ -338,6 +351,45 @@ mod tests {
         for (name, input, want) in cases {
             assert_eq!(
                 convert_paste_with_home(&input, &cwd, &f.dir),
+                want,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_paste_lines_preserves_line_structure() {
+        let f = Fixture::new();
+        let hello = f.abs("hello.txt");
+        // Converts per line; blank lines and a trailing newline survive;
+        // CRLF normalizes to LF; within a line, whitespace still collapses.
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "paths convert per line, blank line kept",
+                format!("see {hello}\nsecond hello.txt line\n\nbye\n"),
+                format!("see @{hello}\nsecond @hello.txt line\n\nbye\n"),
+            ),
+            (
+                "plain lines unchanged",
+                "one\ntwo".into(),
+                "one\ntwo".into(),
+            ),
+            (
+                "crlf becomes lf",
+                "one\r\ntwo\r\n".into(),
+                "one\ntwo\n".into(),
+            ),
+            (
+                "tab within a line collapses",
+                "a\tb\nc".into(),
+                "a b\nc".into(),
+            ),
+            ("empty input", "".into(), "".into()),
+            ("only a newline", "\n".into(), "\n".into()),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(
+                convert_paste_lines(&input, &f.dir, &f.dir),
                 want,
                 "case {name}"
             );

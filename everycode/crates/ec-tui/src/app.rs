@@ -2,9 +2,10 @@
 //! owned collections; every unwired action degrades to a Notice, never a panic.
 
 use crate::TuiConfig;
-use crate::code_view;
+use crate::code_view::{CodeCache, render_lines as render_code_lines};
+use crate::composer::Composer;
 use crate::context_menu::{Facts, Spot, menu_for};
-use crate::diff_view;
+use crate::diff_view::{DiffCache, diff_rows, render_rows as render_diff_rows};
 use crate::home::{HomeView, render as render_home};
 use crate::menubar::{Bar, DropKey, Dropdown, Menu};
 use crate::picker::{Picker, PickerItem};
@@ -278,6 +279,16 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
     })
 }
 
+/// Draft content for a typed `/edit` line: the line minus the `/edit`
+/// command word, trimmed (empty for a bare `/edit`).
+fn edit_draft(text: &str) -> String {
+    let t = text.trim();
+    let rest = t.strip_prefix('/').unwrap_or(t);
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let _cmd = parts.next().unwrap_or("");
+    parts.next().unwrap_or("").trim().to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Command,
@@ -348,11 +359,14 @@ pub struct App {
     pub panes: Panes,
     pub pane_contents: HashMap<PaneId, PaneContent>,
     pub overlay: Overlay,
-    pub composer: String,
-    pub cursor: usize,
-    /// Composer undo stack: (text, cursor) snapshots before each edit.
-    pub undo: Vec<(String, usize)>,
+    pub composer: Composer,
     pub yank: String,
+    pub notice_ttl: u32,
+    pub composer_drag: bool,
+    trigger_restore: Option<(char, usize)>,
+    code_cache: CodeCache,
+    diff_cache: DiffCache,
+    pane_scrolls: HashMap<PaneId, usize>,
     pub notice: Option<String>,
     /// Tab index a tab-bar context menu was opened on (right-click
     /// targeting); None means tab dispatch acts on the active tab.
@@ -395,10 +409,14 @@ impl App {
             panes: Panes::new(),
             pane_contents: HashMap::new(),
             overlay: Overlay::None,
-            composer: String::new(),
-            cursor: 0,
-            undo: Vec::new(),
+            composer: Composer::new(),
             yank: String::new(),
+            notice_ttl: 0,
+            composer_drag: false,
+            trigger_restore: None,
+            code_cache: CodeCache::new(),
+            diff_cache: DiffCache::new(),
+            pane_scrolls: HashMap::new(),
             notice: None,
             context_tab: None,
             quit: false,
@@ -420,6 +438,7 @@ impl App {
 
     pub fn notice(&mut self, msg: impl Into<String>) {
         self.notice = Some(msg.into());
+        self.notice_ttl = 60;
     }
 
     fn chips(&self) -> String {
@@ -430,6 +449,17 @@ impl App {
             self.cfg.effort.as_str(),
             self.cfg.mode.as_str()
         )
+    }
+
+    fn harness_notice(&self, h: HarnessId) -> String {
+        match self.tabs.active_tab().live() {
+            Some(live) => format!(
+                "harness: {} (applies to new sessions; this tab stays on {})",
+                h.as_str(),
+                live.cfg.kind.as_str()
+            ),
+            None => format!("harness: {}", h.as_str()),
+        }
     }
 
     fn base_config(&self, kind: HarnessId) -> SessionConfig {
@@ -483,79 +513,13 @@ impl App {
 
     // ---- composer editing -------------------------------------------------
 
-    fn byte_at_cursor(&self) -> usize {
-        self.composer
-            .char_indices()
-            .nth(self.cursor)
-            .map(|(i, _)| i)
-            .unwrap_or(self.composer.len())
-    }
-
-    /// Snapshot before an edit (Ctrl+Z restores; capped, oldest dropped).
-    fn push_undo(&mut self) {
-        self.undo.push((self.composer.clone(), self.cursor));
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
-    }
-
-    fn insert_char(&mut self, c: char) {
-        self.push_undo();
-        let at = self.byte_at_cursor();
-        self.composer.insert(at, c);
-        self.cursor += 1;
-    }
-
-    fn insert_str(&mut self, s: &str) {
-        let cleaned: String = s
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .map(|c| if c == '\n' { ' ' } else { c })
-            .collect();
-        if cleaned.is_empty() {
-            return;
-        }
-        self.push_undo();
-        let at = self.byte_at_cursor();
-        self.cursor += cleaned.chars().count();
-        self.composer.insert_str(at, &cleaned);
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.push_undo();
-        self.cursor -= 1;
-        let at = self.byte_at_cursor();
-        self.composer.remove(at);
-    }
-
-    fn delete_at_cursor(&mut self) {
-        if self.cursor >= self.composer.chars().count() {
-            return;
-        }
-        self.push_undo();
-        let at = self.byte_at_cursor();
-        self.composer.remove(at);
-    }
-
-    fn undo_edit(&mut self) {
-        match self.undo.pop() {
-            Some((text, cursor)) => {
-                self.composer = text;
-                self.cursor = cursor.min(self.composer.chars().count());
-            }
-            None => self.notice("nothing to undo"),
-        }
-    }
-
     pub fn on_paste(&mut self, text: String) {
         if let Overlay::Picker(p, _) = &mut self.overlay {
             p.type_str(&text.replace('\n', " "));
             return;
         }
-        self.insert_str(&crate::paste::convert_paste(&text, &self.cfg.cwd));
+        let converted = crate::paste::convert_paste_lines(&text, &self.cfg.cwd, &home_dir());
+        self.composer.insert_str(&converted);
     }
 
     // ---- picker openers ---------------------------------------------------
@@ -739,16 +703,27 @@ impl App {
         }
     }
 
+    fn split_allowed(&mut self) -> bool {
+        let focused = self.panes.focused();
+        if let Some(r) = self.pane_rects.iter().find(|r| r.id == focused)
+            && r.outer.width < 24
+        {
+            self.notice("too narrow to split");
+            return false;
+        }
+        true
+    }
+
     fn toggle_split(&mut self) {
-        // Close the diff pane if one exists; otherwise split one in.
-        let diff_pane = self
-            .pane_contents
-            .iter()
-            .find(|(_, c)| **c == PaneContent::Diff)
-            .map(|(id, _)| *id);
-        if let Some(id) = diff_pane {
-            self.panes.close(id);
-            self.pane_contents.remove(&id);
+        if self.focused_content() != PaneContent::Chat {
+            let id = self.panes.focused();
+            if self.panes.close_focused() {
+                let _ = self.pane_scrolls.remove(&id);
+                self.pane_contents.remove(&id);
+            }
+            return;
+        }
+        if !self.split_allowed() {
             return;
         }
         let id = self.panes.split_current();
@@ -770,6 +745,18 @@ impl App {
             return;
         };
         self.last_code_path = Some(path.clone());
+        if let Some((id, _)) = self
+            .pane_contents
+            .iter()
+            .find(|(_, c)| matches!(c, PaneContent::Code { path: p } if *p == path))
+            .map(|(id, c)| (*id, c.clone()))
+        {
+            self.panes.focus(id);
+            return;
+        }
+        if !self.split_allowed() {
+            return;
+        }
         let id = self.panes.split_current();
         self.pane_contents.insert(id, PaneContent::Code { path });
     }
@@ -782,9 +769,28 @@ impl App {
         }
     }
 
+    fn last_agent_text(&self) -> Option<String> {
+        self.tabs
+            .active_tab()
+            .live()
+            .and_then(|s| s.last_agent_text())
+    }
+
+    fn copy_last_agent_text(&mut self) {
+        match self.last_agent_text() {
+            Some(text) => self.copy_text(text, "last message"),
+            None => self.notice("nothing to copy"),
+        }
+    }
+
     fn draft_request(&mut self) -> Option<EditorRequest> {
+        let content = self.composer.text().to_owned();
+        self.draft_content(&content)
+    }
+
+    fn draft_content(&mut self, content: &str) -> Option<EditorRequest> {
         let path = std::env::temp_dir().join(format!("everycode-draft-{}.md", std::process::id()));
-        if std::fs::write(&path, &self.composer).is_err() {
+        if std::fs::write(&path, content).is_err() {
             self.notice("could not write draft file");
             return None;
         }
@@ -794,8 +800,8 @@ impl App {
 
     pub fn reload_draft(&mut self, path: &Path) {
         if let Ok(text) = std::fs::read_to_string(path) {
-            self.composer = text.trim_end_matches('\n').to_string();
-            self.cursor = self.composer.chars().count();
+            let text = text.trim_end_matches('\n').to_string();
+            self.composer.set_text(&text);
         }
         let _ = std::fs::remove_file(path);
         self.draft_path = None;
@@ -822,7 +828,8 @@ impl App {
             match HarnessId::parse(rest) {
                 Some(h) => {
                     self.cfg.harness = h;
-                    self.notice(format!("harness: {}", h.as_str()));
+                    let msg = self.harness_notice(h);
+                    self.notice(msg);
                 }
                 None => self.notice(format!("unknown harness: {rest}")),
             }
@@ -832,11 +839,17 @@ impl App {
             "Quit" => self.quit = true,
             "NewTab" => {
                 self.tabs.push(Tab::home());
-                self.composer.clear();
-                self.cursor = 0;
+                self.composer.set_text("");
             }
             "CloseTab" => self.close_tab_at(target_tab),
-            "CloseOthers" => self.tabs.close_others(target_tab),
+            "CloseOthers" => {
+                for idx in 0..self.tabs.tabs.len() {
+                    if idx != target_tab && !self.tabs.tabs[idx].pinned {
+                        self.stop_tab(idx);
+                    }
+                }
+                self.tabs.close_others(target_tab);
+            }
             "ReopenClosedTab" => {
                 if self.tabs.reopen_closed().is_none() {
                     self.notice("no closed tab to reopen");
@@ -844,13 +857,12 @@ impl App {
             }
             "TogglePin" => self.tabs.toggle_pin(target_tab),
             "RenameTab" => {
-                let name = cap_chars(self.composer.trim(), TAB_TITLE_MAX_CHARS);
+                let name = cap_chars(self.composer.text().trim(), TAB_TITLE_MAX_CHARS);
                 if name.is_empty() {
                     self.notice("type a title in the composer, then Rename tab");
                 } else if target_tab < self.tabs.tabs.len() {
                     self.tabs.tabs[target_tab].title = name;
-                    self.composer.clear();
-                    self.cursor = 0;
+                    self.composer.set_text("");
                 }
             }
             "NextTab" => self.tabs.active = (self.tabs.active + 1) % self.tabs.tabs.len(),
@@ -860,11 +872,8 @@ impl App {
             }
             "Copy" => {
                 let text = self
-                    .tabs
-                    .active_tab()
-                    .live()
-                    .and_then(|s| s.last_agent_text())
-                    .unwrap_or_else(|| self.composer.clone());
+                    .last_agent_text()
+                    .unwrap_or_else(|| self.composer.text().to_owned());
                 self.copy_text(text, "last message");
             }
             "CopyMarkdown" => {
@@ -878,7 +887,7 @@ impl App {
                             _ => None,
                         })
                     })
-                    .unwrap_or_else(|| self.composer.clone());
+                    .unwrap_or_else(|| self.composer.text().to_owned());
                 self.copy_text(text, "markdown");
             }
             "Paste" => {
@@ -886,12 +895,11 @@ impl App {
                     self.notice("nothing yanked (bracketed paste works too)");
                 } else {
                     let y = self.yank.clone();
-                    self.insert_str(&y);
+                    self.composer.insert_str(&y);
                 }
             }
             "ClearComposer" => {
                 self.composer.clear();
-                self.cursor = 0;
             }
             "DraftInEditor" | "DraftInSkink" => return self.draft_request(),
             "OpenInSkink" => {
@@ -916,7 +924,9 @@ impl App {
             }
             "Compact" => {
                 if let Some(live) = self.tabs.active_tab_mut().live_mut() {
-                    live.items.push(Item::Notice("compact requested (harness keeps context)".into()));
+                    if let Err(e) = live.compact() {
+                        self.notice(e);
+                    }
                 } else {
                     self.notice("no live session to compact");
                 }
@@ -952,8 +962,7 @@ impl App {
             "Approve" => self.respond_pending(Approval::Once),
             "Deny" => self.respond_pending(Approval::Reject),
             "AskAboutHunk" => {
-                self.composer = "About this diff hunk: ".into();
-                self.cursor = self.composer.chars().count();
+                self.composer.set_text("About this diff hunk: ");
                 self.notice("ask about the hunk, then Enter");
             }
             "HelpKeys" => {
@@ -965,7 +974,27 @@ impl App {
         None
     }
 
+    fn stop_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.tabs.get_mut(idx)
+            && let Some(live) = tab.live_mut()
+        {
+            live.stop();
+        }
+    }
+
+    /// Stop every live tab's session (called on quit).
+    pub fn shutdown(&mut self) {
+        for idx in 0..self.tabs.tabs.len() {
+            self.stop_tab(idx);
+        }
+    }
+
     fn close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.tabs.len() || self.tabs.tabs[idx].pinned || self.tabs.tabs.len() == 1 {
+            self.notice("pinned or last tab stays open");
+            return;
+        }
+        self.stop_tab(idx);
         if !self.tabs.close_tab(idx) {
             self.notice("pinned or last tab stays open");
         }
@@ -1004,7 +1033,8 @@ impl App {
             Slash::Harness(Some(arg)) => match HarnessId::parse(&arg) {
                 Some(h) => {
                     self.cfg.harness = h;
-                    self.notice(format!("harness: {}", h.as_str()));
+                    let msg = self.harness_notice(h);
+                    self.notice(msg);
                 }
                 None => self.notice(format!(
                     "unknown harness: {arg} (claude|codex|opencode|antigravity|acp)"
@@ -1055,7 +1085,10 @@ impl App {
                 None => self.notice(format!("unknown harness: {arg}")),
             },
             Slash::Sync => self.run_sync_action(),
-            Slash::Edit => return self.draft_request(),
+            Slash::Edit => {
+                let draft = edit_draft(text);
+                return self.draft_content(&draft);
+            }
             Slash::Quit => self.quit = true,
             Slash::Unknown(cmd) => {
                 self.notice(format!("unknown command: /{cmd} (Ctrl+K lists them)"))
@@ -1065,11 +1098,18 @@ impl App {
     }
 
     fn submit_composer(&mut self) -> Option<EditorRequest> {
-        let text = std::mem::take(&mut self.composer);
-        self.cursor = 0;
-        self.undo.clear();
-        let text = text.trim().to_string();
+        let text = self.composer.text().trim().to_owned();
+        self.composer.set_text("");
         if text.is_empty() {
+            if self.tabs.active_tab().is_home() {
+                let shown = self.recent_shown();
+                if !shown.is_empty()
+                    && let Some(s) = shown.get(self.home_selected.min(shown.len() - 1))
+                {
+                    let s = s.clone();
+                    self.resume_session(&s);
+                }
+            }
             return None;
         }
         if text.starts_with('/') {
@@ -1132,7 +1172,8 @@ impl App {
             PickerKind::Harness => match HarnessId::parse(&item.value) {
                 Some(h) => {
                     self.cfg.harness = h;
-                    self.notice(format!("harness: {}", h.as_str()));
+                    let msg = self.harness_notice(h);
+                    self.notice(msg);
                     None
                 }
                 None => {
@@ -1179,7 +1220,8 @@ impl App {
                 None => None,
             },
             PickerKind::File => {
-                self.insert_str(&format!("@{} ", item.value));
+                let text = format!("@{} ", item.value);
+                self.composer.insert_str(&text);
                 None
             }
         }
@@ -1245,8 +1287,13 @@ impl App {
                     }
                     KeyCode::Up => picker.move_sel(-1),
                     KeyCode::Down => picker.move_sel(1),
-                    KeyCode::PageUp => picker.move_sel(-5),
-                    KeyCode::PageDown => picker.move_sel(5),
+                    KeyCode::PageUp => picker.page(-1),
+                    KeyCode::PageDown => picker.page(1),
+                    KeyCode::Left => picker.move_cursor(-1),
+                    KeyCode::Right => picker.move_cursor(1),
+                    KeyCode::Home => picker.cursor_home(),
+                    KeyCode::End => picker.cursor_end(),
+                    KeyCode::Delete => picker.delete(),
                     KeyCode::Backspace => picker.backspace(),
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         picker.type_str(&c.to_string())
@@ -1257,6 +1304,10 @@ impl App {
                     self.overlay = Overlay::Picker(picker, kind);
                 } else {
                     self.context_tab = None;
+                    if let Some((c, pos)) = self.trigger_restore.take() {
+                        self.composer.set_cursor(pos, false);
+                        self.composer.insert_char(c);
+                    }
                 }
                 return None;
             }
@@ -1265,16 +1316,16 @@ impl App {
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::F(10) {
-            let bar = Bar::for_width(self.areas.menubar.width.max(80));
+            let bar = Bar::for_width(self.areas.menubar.width);
             self.context_tab = None;
             self.overlay = Overlay::Menu(Box::new(Menu::new(bar, 0)));
             return None;
         }
-        // Alt+A / Alt+R answer a pending approval; with none pending they fall
-        // through to normal handling below.
+        // Alt+A / Alt+T / Alt+R answer a pending approval; with none pending
+        // they fall through to normal handling below.
         if key.modifiers.contains(KeyModifiers::ALT)
             && !ctrl
-            && matches!(key.code, KeyCode::Char('a' | 'A' | 'r' | 'R'))
+            && matches!(key.code, KeyCode::Char('a' | 'A' | 't' | 'T' | 'r' | 'R'))
             && self
                 .tabs
                 .active_tab()
@@ -1283,23 +1334,28 @@ impl App {
         {
             let decision = match key.code {
                 KeyCode::Char('a' | 'A') => Approval::Once,
+                KeyCode::Char('t' | 'T') => Approval::Always,
                 _ => Approval::Reject,
             };
             self.respond_pending(decision);
+            return None;
+        }
+        // Alt+Backspace deletes the previous word.
+        if key.modifiers.contains(KeyModifiers::ALT) && !ctrl && key.code == KeyCode::Backspace {
+            self.composer.move_word_left(true);
+            self.composer.backspace();
             return None;
         }
         if ctrl {
             return match key.code {
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     self.tabs.push(Tab::home());
-                    self.composer.clear();
-                    self.cursor = 0;
+                    self.composer.set_text("");
                     None
                 }
                 KeyCode::Char('w') | KeyCode::Char('W') => {
-                    if !self.tabs.close_tab(self.tabs.active) {
-                        self.notice("pinned or last tab stays open");
-                    }
+                    let active = self.tabs.active;
+                    self.close_tab_at(active);
                     None
                 }
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
@@ -1316,100 +1372,168 @@ impl App {
                     None
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
-                    let text = self.composer.clone();
-                    if text.is_empty() {
-                        self.notice("composer empty — nothing to copy");
-                    } else {
+                    if let Some(sel) = self.composer.selected_text() {
+                        self.copy_text(sel, "selection");
+                    } else if !self.composer.is_empty() {
+                        let text = self.composer.text().to_owned();
                         self.copy_text(text, "composer");
+                    } else {
+                        self.copy_last_agent_text();
                     }
                     None
                 }
                 KeyCode::Char('v') | KeyCode::Char('V') => {
-                    let y = self.yank.clone();
-                    if y.is_empty() {
-                        self.notice("nothing yanked");
+                    if self.yank.is_empty() {
+                        self.notice("nothing yanked \u{2014} terminal paste inserts directly");
                     } else {
-                        self.insert_str(&y);
+                        let y = self.yank.clone();
+                        self.composer.insert_str(&y);
                     }
                     None
                 }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.composer.select_all();
+                    None
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    self.composer.move_home(true);
+                    self.composer.backspace();
+                    None
+                }
+                KeyCode::Char('z') | KeyCode::Char('Z')
+                    if key.modifiers.contains(KeyModifiers::SHIFT) =>
+                {
+                    self.composer.redo();
+                    None
+                }
                 KeyCode::Char('z') | KeyCode::Char('Z') => {
-                    self.undo_edit();
+                    self.composer.undo();
+                    None
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.composer.redo();
+                    None
+                }
+                KeyCode::Left => {
+                    self.composer.move_word_left(false);
+                    None
+                }
+                KeyCode::Right => {
+                    self.composer.move_word_right(false);
                     None
                 }
                 _ => None,
             };
         }
 
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => {
-                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
-                    let _ = live.interrupt();
+                if let Some(live) = self.tabs.active_tab_mut().live_mut()
+                    && live.busy
+                {
+                    match live.interrupt() {
+                        Ok(()) => {
+                            live.scroll = 0;
+                            self.notice("interrupted");
+                        }
+                        Err(e) => self.notice(e),
+                    }
                 }
                 None
             }
             KeyCode::Enter => self.submit_composer(),
             KeyCode::Backspace => {
-                self.backspace();
+                self.composer.backspace();
                 None
             }
             KeyCode::Delete => {
-                self.delete_at_cursor();
+                self.composer.delete();
                 None
             }
             KeyCode::Left => {
-                self.cursor = self.cursor.saturating_sub(1);
+                self.composer.move_left(shift);
                 None
             }
             KeyCode::Right => {
-                self.cursor = (self.cursor + 1).min(self.composer.chars().count());
+                self.composer.move_right(shift);
                 None
             }
             KeyCode::Home => {
-                self.cursor = 0;
+                self.composer.move_home(shift);
                 None
             }
             KeyCode::End => {
-                self.cursor = self.composer.chars().count();
+                self.composer.move_end(shift);
                 if let Some(live) = self.tabs.active_tab_mut().live_mut() {
                     live.scroll = 0;
                 }
                 None
             }
             KeyCode::PageUp | KeyCode::PageDown => {
-                let page = self
-                    .areas
-                    .transcript_rect
-                    .map(|r| r.height as isize)
-                    .filter(|h| *h > 0)
-                    .unwrap_or(10);
-                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
-                    live.scroll_by(if key.code == KeyCode::PageUp {
-                        page
+                let up = key.code == KeyCode::PageUp;
+                if self.focused_content() != PaneContent::Chat {
+                    let id = self.panes.focused();
+                    let cur = self.pane_scrolls.get(&id).copied().unwrap_or(0);
+                    let next = if up {
+                        cur.saturating_add(10)
                     } else {
-                        -page
-                    });
+                        cur.saturating_sub(10)
+                    };
+                    self.pane_scrolls.insert(id, next);
+                } else {
+                    let page = self
+                        .areas
+                        .transcript_rect
+                        .map(|r| r.height as isize)
+                        .filter(|h| *h > 0)
+                        .unwrap_or(10);
+                    if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                        live.scroll_by(if up { page } else { -page });
+                    }
                 }
                 None
             }
             KeyCode::Up | KeyCode::Down => {
-                if self.tabs.active_tab().is_home() && !self.recent.is_empty() {
+                if shift {
+                    if key.code == KeyCode::Up {
+                        self.composer.move_up(true);
+                    } else {
+                        self.composer.move_down(true);
+                    }
+                } else if self.tabs.active_tab().is_home() && !self.recent.is_empty() {
                     let n = self.recent_shown().len() as isize;
                     let d = if key.code == KeyCode::Up { -1 } else { 1 };
                     self.home_selected = (self.home_selected as isize + d).rem_euclid(n) as usize;
+                } else if key.code == KeyCode::Up {
+                    self.composer.move_up(false);
+                } else {
+                    self.composer.move_down(false);
                 }
                 None
             }
             KeyCode::Char('/') if self.composer.is_empty() => {
+                self.trigger_restore = Some(('/', self.composer.cursor()));
                 self.open_command_picker();
                 None
             }
             KeyCode::Char('@') => {
-                self.open_file_picker();
+                let cur = self.composer.cursor();
+                let prev = if cur == 0 {
+                    None
+                } else {
+                    self.composer.text().chars().nth(cur - 1)
+                };
+                if prev.is_none_or(|c| c.is_whitespace()) {
+                    self.trigger_restore = Some(('@', cur));
+                    self.open_file_picker();
+                } else {
+                    self.composer.insert_char('@');
+                }
                 None
             }
             KeyCode::Char(c) => {
-                self.insert_char(c);
+                self.composer.insert_char(c);
                 None
             }
             _ => None,
@@ -1576,8 +1700,7 @@ impl App {
                 }
                 if self.areas.plus.is_some_and(|r| r.contains(pos)) {
                     self.tabs.push(Tab::home());
-                    self.composer.clear();
-                    self.cursor = 0;
+                    self.composer.set_text("");
                     return None;
                 }
                 for (i, r) in &self.areas.tab_rects {
@@ -1600,9 +1723,10 @@ impl App {
                 if let Some(r) = self.areas.composer_rect
                     && r.contains(pos)
                 {
-                    let inner_x = r.x.saturating_add(1);
-                    self.cursor =
-                        (pos.x.saturating_sub(inner_x) as usize).min(self.composer.chars().count());
+                    if let Some(at) = self.composer.char_at(r, pos) {
+                        self.composer.set_cursor(at, false);
+                        self.composer_drag = true;
+                    }
                     return None;
                 }
                 for d in &self.dividers.clone() {
@@ -1637,7 +1761,13 @@ impl App {
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Drag::Resizing { path } = self.panes.drag.clone() {
+                if self.composer_drag {
+                    if let Some(r) = self.areas.composer_rect
+                        && let Some(at) = self.composer.char_at(r, pos)
+                    {
+                        self.composer.set_cursor(at, true);
+                    }
+                } else if let Drag::Resizing { path } = self.panes.drag.clone() {
                     let node = self.drag_node;
                     self.panes.drag_to(&path, node, ev.column, ev.row);
                 }
@@ -1645,30 +1775,47 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.panes.drag = Drag::Idle;
+                if self.composer_drag {
+                    self.composer_drag = false;
+                    if let Some(sel) = self.composer.selected_text() {
+                        self.copy_text(sel, "selection");
+                    }
+                }
                 None
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let delta = if matches!(ev.kind, MouseEventKind::ScrollDown) {
-                    -3
-                } else {
-                    3
-                };
-                let chat_target = match self.pane_rects.iter().find(|r| r.outer.contains(pos)) {
-                    Some(r) => {
-                        let content = if r.id == self.panes.focused() {
+                let down = matches!(ev.kind, MouseEventKind::ScrollDown);
+                let pane = self
+                    .pane_rects
+                    .iter()
+                    .find(|r| r.outer.contains(pos))
+                    .map(|r| r.id);
+                let (pane_id, content) = match pane {
+                    Some(id) => {
+                        let c = if id == self.panes.focused() {
                             self.focused_content()
                         } else {
                             self.pane_contents
-                                .get(&r.id)
+                                .get(&id)
                                 .cloned()
                                 .unwrap_or(PaneContent::Chat)
                         };
-                        content == PaneContent::Chat
+                        (Some(id), c)
                     }
-                    None => self.focused_content() == PaneContent::Chat,
+                    None => (Some(self.panes.focused()), self.focused_content()),
                 };
-                if chat_target && let Some(live) = self.tabs.active_tab_mut().live_mut() {
-                    live.scroll_by(delta);
+                if content != PaneContent::Chat {
+                    if let Some(id) = pane_id {
+                        let cur = self.pane_scrolls.get(&id).copied().unwrap_or(0);
+                        let next = if down {
+                            cur.saturating_sub(3)
+                        } else {
+                            cur.saturating_add(3)
+                        };
+                        self.pane_scrolls.insert(id, next);
+                    }
+                } else if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.scroll_by(if down { -3 } else { 3 });
                 }
                 None
             }
@@ -1702,6 +1849,15 @@ impl App {
         self.areas.status = rows[3];
         self.areas.composer_rect = None;
         self.areas.transcript_rect = None;
+        if self.notice_ttl > 0 {
+            self.notice_ttl -= 1;
+            if self.notice_ttl == 0 {
+                self.notice = None;
+            }
+        }
+        if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+            live.tick();
+        }
 
         self.draw_menubar(frame, rows[0]);
         let margin = content_margin(area.width);
@@ -1728,24 +1884,31 @@ impl App {
                     .unwrap_or(PaneContent::Chat)
             };
             match content {
-                PaneContent::Diff => diff_view::render(frame, r.outer, &self.cfg.cwd, &self.theme),
-                PaneContent::Code { path } => code_view::render(frame, r.outer, &path, &self.theme),
+                PaneContent::Diff => {
+                    let scroll = self.pane_scrolls.get(&r.id).copied().unwrap_or(0);
+                    let used = {
+                        let text = self.diff_cache.text(&self.cfg.cwd).to_owned();
+                        let rows = diff_rows(&text);
+                        let theme = &self.theme;
+                        render_diff_rows(frame, &rows, scroll, r.outer, theme)
+                    };
+                    self.pane_scrolls.insert(r.id, used);
+                }
+                PaneContent::Code { path } => {
+                    let scroll = self.pane_scrolls.get(&r.id).copied().unwrap_or(0);
+                    let used = {
+                        let lines = self.code_cache.lines(&path).to_vec();
+                        let theme = &self.theme;
+                        render_code_lines(frame, &lines, scroll, r.outer, theme)
+                    };
+                    self.pane_scrolls.insert(r.id, used);
+                }
                 PaneContent::Chat => {
                     if is_focused && self.tabs.active_tab().is_home() {
                         let repo_s = self.repo.clone();
                         let branch_s = self.branch.clone();
                         let chips_s = self.chips();
                         let recent_s = self.recent_shown();
-                        let composer_s = self.composer.clone();
-                        let view = HomeView {
-                            repo: &repo_s,
-                            branch: &branch_s,
-                            links_synced: self.links_synced,
-                            chips: &chips_s,
-                            recent: &recent_s,
-                            selected: self.home_selected,
-                            composer: &composer_s,
-                        };
                         // composer rect: banner lines + badge + spacer rows.
                         let banner_h = crate::banner::banner_lines(
                             r.outer.width,
@@ -1754,25 +1917,36 @@ impl App {
                             &self.theme,
                         )
                         .len() as u16;
-                        let layout = crate::home::layout(r.outer, banner_h, recent_s.len());
-                        self.home_rows = layout.recent_rows;
+                        let composer_h = self
+                            .composer
+                            .height_for(r.outer.width.min(crate::home::COLUMN_MAX_WIDTH));
+                        let layout =
+                            crate::home::layout(r.outer, banner_h, composer_h, recent_s.len());
+                        self.home_rows = layout.recent_rows.clone();
                         self.areas.composer_rect = Some(layout.composer);
+                        let view = HomeView {
+                            repo: &repo_s,
+                            branch: &branch_s,
+                            links_synced: self.links_synced,
+                            chips: &chips_s,
+                            recent: &recent_s,
+                            selected: self.home_selected,
+                            composer: &self.composer,
+                        };
                         render_home(frame, r.outer, &self.theme, &view);
                     } else if let Some(live) = self.tabs.active_tab().live() {
-                        if is_focused {
-                            // transcript + composer(3) + separator(1) + status(1)
+                        // show the composer on any live tab's chat pane,
+                        // whatever pane has focus.
+                        let theme = &self.theme;
+                        let composer = &self.composer;
+                        let rect = render_session(frame, r.outer, theme, live, composer, true);
+                        if let Some(cr) = rect {
+                            self.areas.composer_rect = Some(cr);
                             self.areas.transcript_rect = Some(Rect {
-                                height: r.outer.height.saturating_sub(5),
-                                ..r.outer
-                            });
-                            self.areas.composer_rect = Some(Rect {
-                                y: r.outer.y + r.outer.height.saturating_sub(5),
-                                height: 3,
+                                height: r.outer.height.saturating_sub(cr.height.saturating_add(2)),
                                 ..r.outer
                             });
                         }
-                        let composer_s = self.composer.clone();
-                        render_session(frame, r.outer, &self.theme, live, &composer_s, is_focused);
                     } else {
                         frame.render_widget(
                             Paragraph::new(Span::styled("no session", self.theme.dim())),
@@ -2099,39 +2273,213 @@ mod tests {
 
     #[test]
     fn composer_undo_walks_back_edits() {
-        fn cfg() -> TuiConfig {
-            TuiConfig {
-                cwd: std::env::current_dir().unwrap(),
-                harness: HarnessId::Acp,
-                binary: None,
-                model: None,
-                effort: Effort::Medium,
-                mode: Mode::Ask,
-                seed_prompt: None,
-            }
-        }
-        let mut app = App::new(cfg(), 0);
+        let mut app = App::new(test_cfg(), 0);
         let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
         for c in "abc".chars() {
             app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
-        assert_eq!(app.composer, "abc");
+        assert_eq!(app.composer.text(), "abc");
+        // A typing run is one undo step in the multiline composer.
         app.on_key(z);
-        assert_eq!(app.composer, "ab");
-        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        assert_eq!(app.composer, "");
+        assert_eq!(app.composer.text(), "");
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "abc");
         // One bulk paste = one undo step.
         app.on_paste("hello world".into());
-        assert_eq!(app.composer, "hello world");
+        assert_eq!(app.composer.text(), "abchello world");
         app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        assert_eq!(app.composer, "");
+        assert_eq!(app.composer.text(), "abc");
         // Backspace is undoable too.
-        app.insert_str("xy");
-        app.backspace();
-        assert_eq!(app.composer, "x");
+        app.composer.set_text("");
+        app.composer.insert_str("xy");
+        app.composer.backspace();
+        assert_eq!(app.composer.text(), "x");
         app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-        assert_eq!(app.composer, "xy");
+        assert_eq!(app.composer.text(), "xy");
+    }
+
+    #[test]
+    fn composer_word_move_ctrl_u_selection_backspace_and_redo() {
+        let mut app = App::new(test_cfg(), 0);
+        app.composer.set_text("hello world");
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(app.composer.cursor(), 6);
+        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(app.composer.cursor(), 11);
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(app.composer.selection(), Some(10..11));
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "hello worl");
+        // Ctrl+U clears to line start.
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "");
+        // Ctrl+A + Backspace deletes the selection.
+        app.composer.set_text("all of it");
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.selection(), Some(0..9));
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "");
+        // Ctrl+Z undoes the delete; Ctrl+Shift+Z redoes it.
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "all of it");
+        app.on_key(KeyEvent::new(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn submit_clears_composer_undo() {
+        let mut app = live_app();
+        app.composer.set_text("hi");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "");
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.composer.text(), "", "submit cleared undo history");
+    }
+
+    #[test]
+    fn at_boundary_and_slash_escape_restore() {
+        // a@b types literally (prev char is not whitespace).
+        let mut app = App::new(test_cfg(), 0);
+        for c in "a@b".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.composer.text(), "a@b");
+        assert!(matches!(app.overlay, Overlay::None));
+        // " @x": @ at a boundary opens the file picker; Esc restores @.
+        let mut app = App::new(test_cfg(), 0);
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Picker(_, PickerKind::File)));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.composer.text(), " @");
+        assert_eq!(app.composer.cursor(), 2);
+        // '/' Esc restores /.
+        let mut app = App::new(test_cfg(), 0);
+        app.on_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.overlay,
+            Overlay::Picker(_, PickerKind::Command)
+        ));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "/");
+    }
+
+    #[test]
+    fn home_enter_resumes_selected() {
+        let mut app = App::new(test_cfg(), 0);
+        app.recent = vec![summary("s1", "first"), summary("s2", "second")];
+        app.home_selected = 1;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let tab = app.tabs.active_tab();
+        assert!(!tab.is_home());
+        assert_eq!(tab.live().unwrap().cfg.resume, Some(SessionId("s2".into())));
+    }
+
+    #[test]
+    fn ctrl_c_fallbacks_selection_composer_last_agent() {
+        // Selection wins.
+        let mut app = App::new(test_cfg(), 0);
+        app.composer.set_text("hello");
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.yank, "hello");
+        assert!(app.notice.as_deref().unwrap_or("").contains("copied"));
+        // Whole composer next.
+        let mut app = App::new(test_cfg(), 0);
+        app.composer.set_text("whole text");
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.yank, "whole text");
+        // Last agent item last.
+        let mut app = live_app();
+        app.tabs
+            .active_tab_mut()
+            .live_mut()
+            .unwrap()
+            .items
+            .push(Item::Agent("the answer".into()));
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.yank, "the answer");
+    }
+
+    #[test]
+    fn notice_ttl_clears_after_draws() {
+        let mut app = App::new(test_cfg(), 0);
+        app.notice("soon gone");
+        draw_app(&mut app, 80, 10);
+        assert!(app.notice.is_some());
+        for _ in 0..70 {
+            draw_app(&mut app, 80, 10);
+        }
+        assert_eq!(app.notice, None, "TTL expired");
+    }
+
+    #[test]
+    fn f10_folds_at_narrow_width() {
+        let mut app = App::new(test_cfg(), 0);
+        app.areas.menubar = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 1,
+        };
+        app.on_key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        match &app.overlay {
+            Overlay::Menu(m) => assert_eq!(m.bar, Bar::Folded),
+            _ => panic!("expected folded menu"),
+        }
+    }
+
+    #[test]
+    fn pane_wheel_adjusts_code_pane_scroll() {
+        let mut app = App::new(test_cfg(), 0);
+        let path =
+            std::env::temp_dir().join(format!("everycode-pane-test-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            (0..50).map(|i| format!("line{i}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let id = app.panes.split_current();
+        app.pane_contents
+            .insert(id, PaneContent::Code { path: path.clone() });
+        draw_app(&mut app, 80, 20);
+        let rect = app
+            .pane_rects
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.outer)
+            .expect("code pane rect");
+        let pos = (rect.x + 2, rect.y + 2);
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, pos.0, pos.1));
+        assert_eq!(app.pane_scrolls.get(&id).copied(), Some(3));
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, pos.0, pos.1));
+        assert_eq!(app.pane_scrolls.get(&id).copied(), Some(0));
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, pos.0, pos.1));
+        assert_eq!(app.pane_scrolls.get(&id).copied(), Some(0), "clamped at 0");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn close_tab_stops_live_session() {
+        let mut app = App::new(test_cfg(), 0);
+        let (mut live, _sent, calls) =
+            crate::session_view::tests::live_with_calls(Default::default());
+        live.ensure_started().unwrap();
+        app.tabs.push(Tab {
+            title: "live".into(),
+            pinned: false,
+            kind: TabKind::Live(Box::new(live)),
+        });
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(
+            calls.lock().unwrap().iter().any(|c| c == "stop"),
+            "stop recorded on Ctrl+W close"
+        );
+        assert_eq!(app.tabs.tabs.len(), 1);
     }
 
     #[test]
@@ -2191,8 +2539,7 @@ mod tests {
             seed_prompt: None,
         };
         let mut app = App::new(cfg, 0);
-        app.composer = "hello there".into();
-        app.cursor = 11;
+        app.composer.set_text("hello there");
         let _ = app.submit_composer();
         let tab = app.tabs.active_tab();
         assert!(!tab.is_home());
@@ -2298,8 +2645,7 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         assert_eq!(scroll(&app), 0, "End jumps to latest");
         app.tabs.active_tab_mut().live_mut().unwrap().scroll_by(4);
-        app.composer = "hello".into();
-        app.cursor = 5;
+        app.composer.set_text("hello");
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(scroll(&app), 0, "sending a prompt resets scroll");
     }
@@ -2307,17 +2653,39 @@ mod tests {
     #[test]
     fn composer_click_places_cursor_clamped() {
         let mut app = App::new(test_cfg(), 0);
-        app.composer = "hello world".into();
+        app.composer.set_text("hello world");
         app.areas.composer_rect = Some(Rect {
             x: 10,
             y: 5,
             width: 20,
             height: 3,
         });
-        for (x, want) in [(14u16, 3usize), (11, 0), (29, 11)] {
+        for (x, want) in [(14u16, 3usize), (11, 0), (28, 11)] {
             app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, 6));
-            assert_eq!(app.cursor, want, "click x={x}");
+            assert_eq!(app.composer.cursor(), want, "click x={x}");
+            assert!(app.composer_drag, "down in composer starts drag");
+            app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, 6));
         }
+        // Right border cell: char_at is None, cursor stays.
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 29, 6));
+        assert_eq!(app.composer.cursor(), 11);
+    }
+
+    #[test]
+    fn composer_drag_selects_and_copies_on_up() {
+        let mut app = App::new(test_cfg(), 0);
+        app.composer.set_text("hello world");
+        app.areas.composer_rect = Some(Rect {
+            x: 10,
+            y: 5,
+            width: 20,
+            height: 3,
+        });
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 11, 6));
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 15, 6));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 15, 6));
+        assert_eq!(app.yank, "hell");
+        assert!(app.notice.as_deref().unwrap_or("").contains("copied"));
     }
 
     #[test]
@@ -2342,6 +2710,24 @@ mod tests {
                 }
             )));
         }
+        // Alt+T answers Always.
+        let mut app = live_app();
+        app.tabs.active_tab_mut().live_mut().unwrap().fold(
+            ec_harness::HarnessEvent::ApprovalRequest {
+                id: "a9".into(),
+                title: "run it?".into(),
+                options: vec!["once".into()],
+            },
+        );
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+        let live = app.tabs.active_tab().live().unwrap();
+        assert!(live.items.iter().any(|i| matches!(
+            i,
+            Item::Approval {
+                resolved: Some(d),
+                ..
+            } if d == "always"
+        )));
         // No pending approval: Alt+A fires nothing.
         let mut app = live_app();
         app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
@@ -2597,7 +2983,7 @@ mod tests {
             r.y,
         ));
         assert_eq!(app.context_tab, Some(2));
-        app.composer = "n".repeat(80);
+        app.composer.set_text(&"n".repeat(80));
         let _ = app.dispatch("RenameTab");
         assert_eq!(app.tabs.tabs[0].title, "alpha", "active tab untouched");
         assert_eq!(

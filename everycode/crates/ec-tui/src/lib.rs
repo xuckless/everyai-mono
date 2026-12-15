@@ -8,6 +8,7 @@ pub mod app;
 pub mod banner;
 pub mod clip;
 pub mod code_view;
+pub mod composer;
 pub mod context_menu;
 pub mod diff_view;
 pub mod editor_exec;
@@ -121,6 +122,7 @@ pub fn run(cfg: TuiConfig) -> io::Result<()> {
         Ok(())
     })();
 
+    app.shutdown();
     let _ = ratatui::crossterm::terminal::disable_raw_mode();
     let _ = execute!(
         term.backend_mut(),
