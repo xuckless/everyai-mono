@@ -353,7 +353,7 @@ impl App {
             p.type_str(&text.replace('\n', " "));
             return;
         }
-        self.insert_str(&text);
+        self.insert_str(&crate::paste::convert_paste(&text, &self.cfg.cwd));
     }
 
     // ---- picker openers ---------------------------------------------------

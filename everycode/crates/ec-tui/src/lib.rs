@@ -13,6 +13,7 @@ pub mod diff_view;
 pub mod editor_exec;
 pub mod home;
 pub mod menubar;
+pub mod paste;
 pub mod picker;
 pub mod session_view;
 pub mod splits;
