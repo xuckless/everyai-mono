@@ -7,6 +7,7 @@ import '../drivers/usage_limit.dart';
 import '../git/repo_check.dart' show splitRepoCheck;
 import '../harness/events.dart';
 import '../settings/context_files.dart' show splitContextNotes;
+import '../settings/agent_prompt.dart' show splitTierNote;
 import '../workflows/workflow_notes.dart' show splitWorkflowNotes;
 import 'agent_mode.dart';
 import 'compaction.dart' show splitCompacted, splitHandoff;
@@ -302,9 +303,15 @@ final class NoticeItem extends TranscriptItem {
     this.detail = '',
     this.limit,
     this.handedOffFrom = '',
+    this.fatal = true,
   });
   final String message;
   final bool error;
+
+  /// For an [error]: the run itself failed ([ConversationFailure.fatal]); false for a note shown as an error (a
+  /// refused mode switch, a fork that failed in the background). Only fatal ones make a session read Failed
+  /// ([endedOnFailure]).
+  final bool fatal;
 
   /// More to show on request (a compaction's summary), or ''.
   final String detail;
@@ -424,6 +431,9 @@ final class TranscriptBuilder {
   final _byToolCall = <String, String>{};
   final _open = <String, ActionCall>{};
 
+  /// Calls the driver let run before their result (`approvedCallsKey`), kept in case its reviewer passes one back.
+  final _letRun = <String, ActionCall>{};
+
   /// A patch's call id → its per-file step ids.
   final _patchParts = <String, List<String>>{};
   final _streaming = StringBuffer();
@@ -491,7 +501,12 @@ final class TranscriptBuilder {
         }
       case StateChange(key: approvedCallsKey, :final raw):
         for (final id in raw['value'] as List<Object?>? ?? const []) {
-          _open.remove(id);
+          if (_open.remove(id) case final call?) _letRun[call.id] = call;
+        }
+      // Waiting again: the lead's reviewer passed the call to the user.
+      case StateChange(key: escalatedCallsKey, :final raw):
+        for (final id in raw['value'] as List<Object?>? ?? const []) {
+          if (_letRun.remove(id) case final call?) _open[call.id] = call;
         }
       case StateChange(:final executionStatus) when executionStatus != ExecutionStatus.unknown:
         _status = executionStatus;
@@ -512,8 +527,10 @@ final class TranscriptBuilder {
         final (checks, afterChecks) = splitCheckReport(checked);
         if (checks != null) _items.add(NoticeItem('${e.id}-checks', checksNotice, detail: checks));
         final (_, afterContext) = splitContextNotes(afterChecks);
-        final (flows, afterFlows) = splitWorkflowNotes(afterContext);
-        var text = splitRewindNote(afterFlows);
+        final (flowNotes, afterFlows) = splitWorkflowNotes(afterContext);
+        final (tier, afterTier) = splitTierNote(afterFlows);
+        final flows = [...flowNotes, if (tier != null) '${tier.label} tier'];
+        var text = splitRewindNote(afterTier);
         final changed = mode != null && mode != _notedMode;
         if (mode != null) _notedMode = mode;
         // A continuation conversation opens with the summary, not something the user typed.
@@ -534,7 +551,9 @@ final class TranscriptBuilder {
         if (noticeBodies(text) case final bodies when bodies.isNotEmpty) {
           for (final (i, body) in bodies.indexed) {
             final id = bodies.length == 1 ? e.id : '${e.id}-$i';
-            if (parseTaskNotification(body) case final n?) {
+            if (workflowResultNotice(id, body) case final row?) {
+              _items.add(row);
+            } else if (parseTaskNotification(body) case final n?) {
               _items.add(
                 NoticeItem(
                   id,
@@ -550,6 +569,11 @@ final class TranscriptBuilder {
           return;
         }
         if (_answer(text) || _reported(text)) return;
+        // What a workflow returned is the app's message to the lead: a row the user can open, not their words.
+        if (workflowResultNotice(e.id, text) case final row?) {
+          _items.add(row);
+          return;
+        }
         if (text.trimLeft().startsWith('<$researchWorkflowTag')) {
           final n = RegExp(r'reports="(\d+)"').firstMatch(text)?[1] ?? '';
           _items.add(NoticeItem(e.id, 'Research workflow: $n reports', detail: text));
@@ -566,6 +590,8 @@ final class TranscriptBuilder {
               e.id,
               '${n.title} ${n.status == SubagentStatus.completed ? 'finished' : n.status.label.toLowerCase()} in the background',
               error: n.status == SubagentStatus.failed,
+              // A fork's failure is the fork's, not the lead's: the lead goes on and decides what to do.
+              fatal: false,
               detail: n.result,
             ),
           );
@@ -585,7 +611,7 @@ final class TranscriptBuilder {
       case ConversationFailure(:final message):
         // EveryAI's own limit is the gateway's 402: no reset time.
         final limit = usageLimitOf(e) ?? (isOutOfCredits(message) ? UsageLimit(message: message) : null);
-        _items.add(NoticeItem(e.id, message, error: true, limit: limit));
+        _items.add(NoticeItem(e.id, message, error: true, fatal: e.fatal, limit: limit));
       case UnknownEvent(kind: leadNoticeKind, :final raw):
         _items.add(
           NoticeItem(
@@ -749,6 +775,7 @@ final class TranscriptBuilder {
   void _result(ToolResult r) {
     final actionId = r.actionId.isNotEmpty ? r.actionId : (_byToolCall[r.toolCallId] ?? '');
     _open.remove(actionId);
+    _letRun.remove(actionId);
     if (_patchParts.remove(actionId) case final parts?) {
       // Each file's step gets its own part of the result (its diff).
       final files = [...(r.observation['files'] as List<Object?>? ?? const []).whereType<Map<String, Object?>>()];
@@ -898,6 +925,7 @@ String stepTitle(ActionCall call) {
       'Added to ${call.str('file_path').isEmpty ? path : call.str('file_path')}',
     'WriteFileAction' => 'Wrote ${call.str('file_path').isEmpty ? path : call.str('file_path')}',
     'BrowserAction' => browserStepTitle(call),
+    'AppAction' => appStepTitle(call),
     'ScreenshotAction' => call.str('app').isEmpty ? 'Took a screenshot' : 'Took a screenshot of ${call.str('app')}',
     'EditAction' when call.str('patch_op') == 'delete' => 'Deleted $path',
     'EditAction' when call.str('patch_op') == 'move' => 'Moved ${call.str('from')} to $path',
@@ -934,6 +962,29 @@ String browserStepTitle(ActionCall call) {
   };
 }
 
+String appStepTitle(ActionCall call) {
+  final ref = call.str('ref');
+  return switch (call.str('action')) {
+    'list' => 'Listed the running apps',
+    'snapshot' => "Read the app's elements",
+    'screenshot' || 'look' || '' => 'Looked at the app',
+    'zoom' => 'Zoomed into the app',
+    'tap' => ref.isEmpty ? 'Tapped the app at (${call.action['x']}, ${call.action['y']})' : 'Tapped $ref in the app',
+    'type' => 'Typed into ${ref.isEmpty ? 'the app' : ref}',
+    'submit' => 'Submitted a field in the app',
+    'long_press' => 'Long-pressed $ref in the app',
+    'adjust' => 'Adjusted $ref in the app',
+    'drag' => 'Dragged in the app',
+    'scroll' => 'Scrolled the app',
+    'back' => 'Went back in the app',
+    'reload' => 'Hot reloaded the app',
+    'restart' => 'Restarted the app',
+    'logs' => "Read the app's log",
+    'eval' => 'Ran code in the app',
+    _ => 'Used the app',
+  };
+}
+
 /// "Explored 2 files, 1 search".
 String exploreSummary(List<ToolStep> steps) {
   var files = 0, searches = 0, commands = 0;
@@ -960,4 +1011,42 @@ String exploreSummary(List<ToolStep> steps) {
     if (searches > 0) n(searches, 'search', 'searches'),
     if (commands > 0) n(commands, 'command', 'commands'),
   ].join(', ');
+}
+
+/// A `<workflow-result>` message ([workflowResultMessage]) as the transcript's row: "Ultra finished", opening to
+/// the summary the workflow wrote (the JSON the lead also gets stays out). Null for any other text.
+NoticeItem? workflowResultNotice(String id, String text) {
+  final m = RegExp(r'^\s*<workflow-result name="([^"]*)" status="([^"]*)">\n?([\s\S]*?)\n?</workflow-result>')
+      .firstMatch(text);
+  if (m == null) return null;
+  final status = m[2]!;
+  final summary = m[3]!.split('\n\nDetails (the full result):').first.trim();
+  return NoticeItem(
+    id,
+    '${m[1]} ${switch (status) {
+      'done' => 'finished',
+      'capped' => 'stopped at its cap',
+      _ => status,
+    }}',
+    error: status == 'failed',
+    detail: summary,
+  );
+}
+
+/// Whether [t]'s last turn ended on a failure: its last item is an error notice (Codex stopped, a broken
+/// connection), not a usage limit (those have their own line) and nothing ran after it. A harness that reattaches
+/// a thread after a failure reports idle again (Codex), so the session's status reads this too.
+bool endedOnFailure(Transcript t) {
+  if (t.running || t.pending.isNotEmpty) return false;
+  for (final item in t.items.reversed) {
+    if (item is NoticeItem) {
+      if (item.limit != null) return false;
+      if (item.error && item.fatal) return true;
+      // A note (mode note, reconnect, a refused mode switch, a fork's failure) neither fails the run nor undoes a
+      // failure before it.
+      continue;
+    }
+    return false;
+  }
+  return false;
 }

@@ -4,9 +4,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../../../core/process/supervisor.dart';
 import '../../../skills/domain/skill_format.dart' show parseFrontMatter;
 import '../../harness/everyai/shell_io.dart' show ShellEnv;
 import '../detection/cli_scan.dart' show findCli;
+import '../short_run.dart';
 import 'acp_agents.dart' show cursorSignedInFrom, kiroSignedInFrom;
 import 'acp_xai.dart' show parseGrokModelsLogin;
 
@@ -153,71 +155,28 @@ Future<bool?> grokSignedIn(String executable) async {
 }
 
 /// [executable] [args]'s exit code and output, or null when it can't run or
-/// takes over 10 s (then it is killed, not left behind).
+/// takes over 10 s (then it is stopped, verified, with what it started).
 Future<({int code, String stdout})?> _status(String executable, List<String> args) async {
-  Process? proc;
+  final ShellEnv shell;
   try {
-    final shell = await ShellEnv.load();
-    final p = proc = await Process.start(executable, args, environment: shell.env);
-    unawaited(p.stderr.drain<void>());
-    final out = p.stdout.transform(utf8.decoder).join();
-    final code = await p.exitCode.timeout(const Duration(seconds: 10));
-    return (code: code, stdout: await out);
-  } on TimeoutException {
-    proc?.kill(ProcessSignal.sigkill);
-    return null;
+    shell = await ShellEnv.load();
   } on Object {
     return null;
   }
-}
-
-Future<String?> geminiWorkspaceProblem(String cwd, {required String folder, required String label}) async {
-  final found = <String>[];
-  final settings = await readJsonFile('$cwd/$folder/settings.json');
-  for (final MapEntry(:key, :value) in (settings ?? const <String, Object?>{}).entries) {
-    final harmless =
-        _geminiHarmless.contains(key) ||
-        (key == 'context' && value is Map<String, Object?> && value['includeDirectories'] == null);
-    if (!harmless) found.add('settings.json "$key"');
+  final r = await runShort(
+    executable,
+    args,
+    timeout: const Duration(seconds: 10),
+    env: shell.env,
+    owner: const ProbeOwner('acp-sign-in'),
+  );
+  switch (r) {
+    case Finished(:final code, :final stdout):
+      return (code: code, stdout: stdout);
+    case TimedOut(:final kill) || Cancelled(:final kill):
+      logStop('$executable ${args.join(' ')}', kill);
+      return null;
+    case StartFailed() || Refused():
+      return null;
   }
-  for (final d in const ['policies', 'extensions']) {
-    if (await Directory('$cwd/$folder/$d').exists()) found.add('$d/');
-  }
-  if (found.isEmpty) return null;
-  return "This project's $folder folder can let $label act without asking the app (${found.join(', ')}). "
-      'Remove those, or add MCP servers in Settings → Code → MCP servers instead, then try again.';
 }
-
-/// Why Kiro must not start in [cwd]: the project's own agent configs (which
-/// can pre-allow tools and run hooks) or MCP servers would act without
-/// asking the app. Null when there are none.
-Future<String?> kiroWorkspaceProblem(String cwd) async {
-  final found = [
-    if (await Directory('$cwd/.kiro/agents').exists()) 'agents/',
-    if (await File('$cwd/.kiro/settings/mcp.json').exists()) 'settings/mcp.json',
-  ];
-  if (found.isEmpty) return null;
-  return "This project's .kiro folder can let Kiro CLI act without asking the app (${found.join(', ')}). "
-      'Remove those, or add MCP servers in Settings → Code → MCP servers instead, then try again.';
-}
-
-/// Why Cursor CLI must not start in [cwd]: the project's `.cursor/cli.json`
-/// allowing tools ahead of time, or `.cursor/hooks.json` (hooks run commands
-/// and can allow shell calls). Null when there are neither.
-Future<String?> cursorWorkspaceProblem(String cwd) async {
-  final cli = await readJsonFile('$cwd/.cursor/cli.json');
-  final allow = switch (cli?['permissions']) {
-    {'allow': final List<Object?> a} => a,
-    _ => const <Object?>[],
-  };
-  final found = [
-    if (allow.isNotEmpty) 'cli.json "permissions.allow"',
-    if (await File('$cwd/.cursor/hooks.json').exists()) 'hooks.json',
-  ];
-  if (found.isEmpty) return null;
-  return "This project's .cursor folder can let Cursor CLI act without asking the app (${found.join(', ')}). "
-      'Remove those, then try again.';
-}
-
-/// `.gemini/settings.json` keys that can't widen what Gemini does unasked.
-const _geminiHarmless = {r'$schema', 'ui', 'general', 'model', 'privacy', 'telemetry', 'output', 'accessibility'};

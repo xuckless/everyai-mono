@@ -3,7 +3,9 @@
 import 'package:flutter/foundation.dart';
 
 import '../../../core/security/untrusted.dart';
+import '../../questions/domain/questions.dart' show Question, QuestionAnswer;
 import '../harness/events.dart';
+import '../host/host_prompts.dart' show runWorkflowTool;
 import '../settings/agent_settings.dart' show AgentType;
 import 'agent_mode.dart';
 import 'notice.dart';
@@ -146,16 +148,12 @@ Map<String, Object?> forkingTaskSpec() => {
             'For a worktree fork that builds one batch of the approved plan: its id. The app runs that batch\'s check '
             'in the fork\'s copy before merging it back; a failed check merges nothing and the report says why.',
       },
-      'run_in_background': {
-        'type': 'boolean',
-        'description':
-            'Return at once and keep working; the report arrives later as a <task-notification> message. Use it for '
-            'long work you do not need before your next step. Default false: wait for the report.',
-      },
     },
   },
   'description':
-      'Hand a piece of work to a subagent and get its final report back as this call\'s result. Two kinds:\n'
+      'Hand a piece of work to a subagent. It runs in the background: this call returns at once, and the report '
+      'arrives later as a <task-notification> message, so you (and the user, who can talk to you meanwhile) are free '
+      'until then. Carry on with other work, or end your turn when you need the report. Two kinds:\n'
       '- Leave out role to fork yourself: the fork starts with this whole conversation (it knows everything you '
       'know, and starting it is cheap) and works only on the prompt you give it. Use forks to split independent work '
       'you would otherwise do in sequence: investigating several areas, trying alternatives, writing separate files. '
@@ -405,6 +403,11 @@ String taskNotification(String childId, String title, SubagentReport report) =>
     '<status>${report.status.wire}</status>\n<result>\n${defuseNoticeTags(report.text)}\n</result>\n'
     '</task-notification>';
 
+/// A fork's report after it worked again following an earlier one (a message to it, a background task of its
+/// own): a task notification whose description says so.
+String forkFollowUpNotification(String childId, String title, SubagentReport report) =>
+    taskNotification(childId, '$title (follow-up: it worked again after its report)', report);
+
 final _notification = RegExp(
   r'^<task-notification>\n<task-id>([^<]*)</task-id>\n<description>([^<]*)</description>\n<status>([^<]*)</status>\n'
   r'<result>\n([\s\S]*)\n</result>\n</task-notification>$',
@@ -424,7 +427,55 @@ final _notification = RegExp(
 const checkForksTool = 'check_forks';
 const answerForkTool = 'answer_fork';
 const stopForkTool = 'stop_fork';
-const forkTools = {checkForksTool, answerForkTool, stopForkTool};
+const messageForkTool = 'message_fork';
+
+/// Ends the Max workflow once its task is done: the session goes back to no workflow.
+const endWorkflowTool = 'end_workflow';
+
+/// The Max tools the session's controller answers (as client tools on the EveryAI harness, host tools elsewhere).
+const forkTools = {checkForksTool, answerForkTool, stopForkTool, messageForkTool, endWorkflowTool};
+
+/// run_workflow for the EveryAI lead (outside leads have it on the host, see host_prompts.dart).
+/// Prompt reason: a workflow the user picks no longer starts on the raw task; the lead clarifies, then proposes the run
+/// with this tool, and the user starts it from its estimate (owner, 2026-11-08). The EveryAI lead had no such tool.
+const runWorkflowClientSpec = <String, Object?>{
+  'name': runWorkflowTool,
+  'description':
+      'Proposes the EveryAI workflow the user picked (an <everyai-workflow state="picked"> note names it and its '
+      'args) with the args you worked out. The user sees an estimate in the app and starts, adjusts or cancels it; '
+      'this returns at once. Its result arrives later as a <workflow-result> message: do not work on the task '
+      'yourself meanwhile, and do not poll.',
+  'parameters': {
+    'type': 'object',
+    'properties': {
+      'id': {'type': 'string', 'description': 'The workflow id from the note, e.g. "bugfix"'},
+      'args': {'type': 'object', 'description': "The workflow's arguments, as the note describes them"},
+    },
+    'required': ['id', 'args'],
+  },
+};
+
+/// Prompt reason: Max stayed on after its task ("for this task and the ones after it"), so the session never went
+/// back to no workflow and the next, unrelated task ran Max's research, questions and forks too. The owner wants
+/// every workflow to end by itself; nothing in the app can tell when a Max task is done, so the lead says so.
+const endWorkflowSpec = <String, Object?>{
+  'name': endWorkflowTool,
+  'description':
+      'End the Max workflow: call it once the Max task is done, after you verified the work and gave the user your '
+      'short report. The session goes back to working without a workflow (the user can turn Max on again). It is '
+      'refused while forks still run: wait for their reports or stop them first. Returns at once.',
+  'parameters': {
+    'type': 'object',
+    'properties': {
+      'outcome': {
+        'type': 'string',
+        'enum': ['done', 'partly_done', 'abandoned'],
+        'description': 'How the task ended',
+      },
+    },
+    'required': ['outcome'],
+  },
+};
 
 const checkForksSpec = <String, Object?>{
   'name': checkForksTool,
@@ -453,6 +504,24 @@ const answerForkSpec = <String, Object?>{
   },
 };
 
+/// Prompt reason: forks could only be answered (when they asked) or stopped; a fork drifting from its task had to be
+/// stopped and redone. This lets the orchestrator correct one while it works, without losing what it did.
+const messageForkSpec = <String, Object?>{
+  'name': messageForkTool,
+  'description':
+      'Send a running fork a message without stopping it: a correction, a fact it is missing, or a change of scope. '
+      'It reads the message after its current step and carries on with it in mind. Use stop_fork instead when it '
+      'should not go on at all.',
+  'parameters': {
+    'type': 'object',
+    'properties': {
+      'fork_id': {'type': 'string'},
+      'message': {'type': 'string', 'description': 'What the fork should know or do differently'},
+    },
+    'required': ['fork_id', 'message'],
+  },
+};
+
 const stopForkSpec = <String, Object?>{
   'name': stopForkTool,
   'description':
@@ -468,6 +537,13 @@ const stopForkSpec = <String, Object?>{
     'required': ['fork_id'],
   },
 };
+
+/// What a fork gets from message_fork. Prompt reason: the fork has to know who is talking (its orchestrator, not
+/// the user) so it weighs the message as a correction to its task.
+String forkMessageFromLead(String message) => 'A message from the agent that started you, while you work:\n$message';
+
+/// What a fork gets from its row's Message in the app.
+String forkMessageFromUser(String message) => 'A message from the user, while you work:\n$message';
 
 /// [questions] as plain text for the orchestrator: each question with its
 /// options.
@@ -492,6 +568,22 @@ SubagentReport forkAsks(String childId, String title, String questions) => Subag
   'Started in the background as task $childId, and it has paused to ask you:\n'
   '${_forkQuestionBlock(childId, title, questions)}',
 );
+
+/// The app's own questions to a session (the loop guard): a fork passes them to its orchestrator
+/// like its own. Consents (a host tool asking to see a window) stay the user's.
+bool isAppAsk(String callId) => callId.startsWith('doom-');
+
+/// The user answered a fork's question themselves (in its view or on the Board) after it went to the orchestrator.
+String forkAnsweredMessage(String childId, String title, String answers) =>
+    'The user answered the question fork $childId ("${title.replaceAll('"', "'")}") asked you, so it carries on; '
+    "don't send answer_fork for it. Their answer:\n$answers";
+
+/// [answers] as short lines for the orchestrator: each question, then what was picked or written.
+String answersSummary(List<Question> questions, List<QuestionAnswer> answers) => [
+  for (final (i, q) in questions.indexed)
+    if (i < answers.length && !answers[i].isEmpty)
+      '- ${q.question} → ${[...answers[i].labels(q), if (answers[i].other.trim().isNotEmpty) answers[i].other.trim()].join(', ')}',
+].join('\n');
 
 /// The same, as a message, for a fork already in the background.
 String forkQuestionMessage(String childId, String title, String questions) =>

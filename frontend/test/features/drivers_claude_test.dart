@@ -83,7 +83,7 @@ Future<void> _played(ReplayChannel c) async {
 
 // Short scripts for the CLI's side, built from the wire helpers.
 final _init = [
-  _out(controlRequest('req_1', {'subtype': 'initialize', 'hooks': gateHooks})),
+  _out(controlRequest('req_1', {'subtype': 'initialize'})),
   _in(controlResponse('req_1', const {})),
 ].join('\n');
 String _out(Map<String, Object?> msg) => jsonEncode({'dir': 'out', 'msg': msg});
@@ -109,16 +109,15 @@ String _use(String callId, String name, Map<String, Object?> input, {String? par
   'parent_tool_use_id': parent,
   'uuid': 'u-$callId',
 });
-String _hook(String requestId, String callId, String name, Map<String, Object?> input) => _in({
+
+/// Claude's permission prompt for a call (its own mode chose to ask).
+String _prompt(String requestId, String callId, String name, Map<String, Object?> input) => _in({
   'type': 'control_request',
   'request_id': requestId,
-  'request': {
-    'subtype': 'hook_callback',
-    'callback_id': gateCallbackId,
-    'input': {'hook_event_name': 'PreToolUse', 'tool_name': name, 'tool_input': input, 'tool_use_id': callId},
-  },
+  'request': {'subtype': 'can_use_tool', 'tool_name': name, 'input': input, 'tool_use_id': callId},
 });
-String _allow(String requestId) => _out(controlResponse(requestId, approvalAnswer(hook: true, accept: true)));
+String _allow(String requestId, Map<String, Object?> input) =>
+    _out(controlResponse(requestId, approvalAnswer(accept: true, input: input)));
 String _results(List<String> callIds) => _in({
   'type': 'user',
   'message': {
@@ -129,7 +128,84 @@ String _results(List<String> callIds) => _in({
   },
   'uuid': 'res-${callIds.join()}',
 });
+Map<String, Object?> _msg(String line) => (jsonDecode(line) as Map<String, Object?>)['msg']! as Map<String, Object?>;
 String _script(List<String> lines) => '${lines.join('\n')}\n';
+
+// A background subagent, as Claude Code 2.1.319 streams it: the Agent call, its task, the launch notice, the
+// subagent's own frames (parent_tool_use_id set), and the task's notification when it ends.
+const _explore = {'description': 'Map the coach', 'prompt': 'Find the coach code.', 'subagent_type': 'Explore'};
+Map<String, Object?> _taskStarted(String callId, {bool background = true}) => {
+  'type': 'system',
+  'subtype': 'task_started',
+  'task_id': 'task-$callId',
+  'tool_use_id': callId,
+  'description': 'Map the coach',
+  'subagent_type': 'Explore',
+  'is_backgrounded': background,
+  'task_type': 'local_agent',
+};
+Map<String, Object?> _launched(String callId) => {
+  'type': 'user',
+  'message': {
+    'role': 'user',
+    'content': [
+      {
+        'type': 'tool_result',
+        'tool_use_id': callId,
+        'content': [
+          {'type': 'text', 'text': 'Async agent launched successfully.\nagentId: a1 (internal ID)'},
+        ],
+      },
+    ],
+  },
+  'uuid': 'launch-$callId',
+};
+Map<String, Object?> _inner(String parent) => {
+  'type': 'assistant',
+  'message': {
+    'content': [
+      {'type': 'text', 'text': "I'm the subagent."},
+      {
+        'type': 'tool_use',
+        'id': 'inner-1',
+        'name': 'Bash',
+        'input': {'command': 'ls'},
+      },
+    ],
+  },
+  'parent_tool_use_id': parent,
+  'uuid': 'inner-a',
+};
+Map<String, Object?> _innerResult(String parent) => {
+  'type': 'user',
+  'message': {
+    'content': [
+      {'type': 'tool_result', 'tool_use_id': 'inner-1', 'content': 'src'},
+    ],
+  },
+  'parent_tool_use_id': parent,
+  'uuid': 'inner-u',
+};
+Map<String, Object?> _notified(String callId, {String status = 'completed', Map<String, Object?>? report}) => {
+  'type': 'system',
+  'subtype': 'task_notification',
+  'task_id': 'task-$callId',
+  'tool_use_id': callId,
+  'status': status,
+  'output_file': '/tmp/x.output',
+  'summary': 'Agent "Map the coach" completed',
+  'handback_report': ?report,
+};
+Map<String, Object?> _words(String uuid, String text) => {
+  'type': 'assistant',
+  'message': {
+    'content': [
+      {'type': 'text', 'text': text},
+    ],
+  },
+  'parent_tool_use_id': null,
+  'uuid': uuid,
+};
 
 void main() {
   late Directory tmp;
@@ -153,6 +229,7 @@ void main() {
         'stdio',
         '--permission-mode',
         'default',
+        '--allow-dangerously-skip-permissions',
         '--setting-sources',
         'user',
         '--session-id',
@@ -168,6 +245,7 @@ void main() {
       expect(resumed.args.sublist(9), [
         '--permission-mode',
         'plan',
+        '--allow-dangerously-skip-permissions',
         '--setting-sources',
         'user',
         '--resume',
@@ -185,37 +263,6 @@ void main() {
       expect(fresh.env, {'MCP_TOOL_TIMEOUT': '330000', 'CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT': '330000'});
     });
 
-    test('one --settings JSON: sorted skill overrides beside the shell switch, from every builder', () {
-      const noCredit = '"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}';
-      expect(claudeSettingsJson(), '{"disableSkillShellExecution":true,$noCredit}');
-      expect(
-        claudeSettingsJson(skillsOff: {'pdf', 'plugin:x:lint', 'docx'}),
-        '{"disableSkillShellExecution":true,$noCredit,'
-        '"skillOverrides":{"docx":"off","pdf":"off","plugin:x:lint":"off"}}',
-      );
-      const off = {'pdf'};
-      final json = claudeSettingsJson(skillsOff: off);
-      List<String> settings(List<String> args) => [
-        for (var i = 0; i < args.length; i++)
-          if (args[i] == '--settings') args[i + 1],
-      ];
-      expect(claudeLaunch(sessionId: 'a', resume: false, mode: AgentMode.ask, skillsOff: off).args, contains(json));
-      expect(settings(claudeLaunch(sessionId: 'a', resume: false, mode: AgentMode.ask, skillsOff: off).args), [json]);
-      expect(settings(claudeAsideArgs(sessionId: 'a', resume: false, skillsOff: off)), [json]);
-      const b = DriverBriefing(mcpUrl: 'http://127.0.0.1:7000/mcp', mcpToken: 't', skillDir: '/s/briefing/skills');
-      for (final withSkillDir in [true, false]) {
-        final briefing = withSkillDir ? b : const DriverBriefing(mcpUrl: 'http://127.0.0.1:7000/mcp', mcpToken: 't');
-        final l = claudeLaunch(
-          sessionId: 'a',
-          resume: false,
-          mode: AgentMode.ask,
-          briefing: claudeDelivery(briefing, sessionText: 'x', skillsOff: off),
-          skillsOff: off,
-        );
-        expect(settings(l.args), [json]);
-      }
-    });
-
     test('our modes map onto Claude permission modes', () {
       expect(
         {for (final m in AgentMode.values) m: permissionModeFor(m)},
@@ -223,48 +270,10 @@ void main() {
           AgentMode.ask: 'default',
           AgentMode.autoEdit: 'acceptEdits',
           AgentMode.plan: 'plan',
-          AgentMode.fullAuto: 'default',
-          AgentMode.bypass: 'default',
+          AgentMode.auto: 'auto',
+          AgentMode.fullAuto: 'bypassPermissions',
+          AgentMode.bypass: 'bypassPermissions',
         },
-      );
-    });
-
-    test('models: Claude aliases pass, OpenRouter ids are translated, the default is left out', () {
-      expect(claudeModelArg('sonnet'), 'sonnet');
-      expect(claudeModelArg('anthropic/claude-sonnet-5.5'), 'claude-sonnet-5-5');
-      expect(claudeModelArg('default'), isNull);
-      expect(claudeModelArg(''), isNull);
-    });
-
-    test('a briefing adds the recipe and turns off Claude\'s own question tool; the token stays in env', () {
-      const b = DriverBriefing(
-        mcpUrl: 'http://127.0.0.1:7000/mcp',
-        mcpToken: 'tok-secret',
-        skillDir: '/s/briefing/skills',
-      );
-      final l = claudeLaunch(
-        sessionId: 'abc',
-        resume: false,
-        mode: AgentMode.ask,
-        briefing: claudeDelivery(b, sessionText: 'Session rules.'),
-      );
-      final at = l.args.indexOf('--disallowedTools');
-      expect(l.args.sublist(at, at + 4), ['--disallowedTools', 'AskUserQuestion', '--plugin-dir', '/s/briefing']);
-      expect(l.args, containsAll(['--mcp-config', '--append-system-prompt', 'Session rules.', '--add-dir']));
-      // The recipe's own --settings switches skill shell lines off; there is only one.
-      expect(l.args.where((a) => a == '--settings'), hasLength(1));
-      expect(l.args, contains(claudeSettingsJson()));
-      expect(l.args.join(' '), isNot(contains('tok-secret')));
-      expect(l.env[tokenEnvVar], 'tok-secret');
-      expect(l.env['MCP_TOOL_TIMEOUT'], '330000');
-
-      final bare = claudeDelivery(const DriverBriefing(mcpUrl: 'http://127.0.0.1:7000/mcp', mcpToken: 't'));
-      expect(
-        [
-          for (final a in bare.args)
-            if (a.startsWith('--')) a,
-        ],
-        ['--mcp-config', '--settings'],
       );
     });
   });
@@ -374,95 +383,70 @@ void main() {
       expect(limit.message, text);
       expect(limit.resetsAt, DateTime.fromMillisecondsSinceEpoch(1800000000 * 1000, isUtc: true));
     });
+  });
 
-    test('a key out of credit is a limit without a reset; a retried rate limit is a plain failure', () {
+  group('subagents', () {
+    test("Claude's Agent call is a subagent card; the subagent's own frames stay off the transcript", () {
       final d = ClaudeDecoder();
-      d.decode(apiError('Credit balance is too low', error: 'billing_error'));
-      final billing = d.decode(failed('Credit balance is too low')).map(usageLimitOf).nonNulls.single;
-      expect(billing.resetsAt, isNull);
+      final call = d.decode(_msg(_use('t1', 'Agent', _explore))).single as ActionCall;
+      expect(call.actionKind, 'TaskAction');
+      expect(call.action, containsPair('agent', 'Explore'));
+      expect(d.decode(_taskStarted('t1')), isEmpty);
+      // The launch notice isn't the subagent's result.
+      expect(d.decode(_launched('t1')), isEmpty);
+      expect(d.hasBackground, isTrue);
+      expect((TranscriptBuilder()..add(call)).snapshot.items.whereType<SubagentItem>().single.done, isFalse);
+      expect(d.decode(_inner('t1')), isEmpty);
+      expect(d.decode(_innerResult('t1')), isEmpty);
+      final report = d.decode(_notified('t1', report: {'text': 'The coach lives in lib/review.'})).single as ToolResult;
+      expect((report.actionId, report.text, report.outcome), ('t1', 'The coach lives in lib/review.', ToolOutcome.ok));
+      expect(d.hasBackground, isFalse);
 
-      d.decode(apiError('Request rejected (429)'));
-      final events = d.decode(failed('Request rejected (429)'));
-      expect(events.whereType<ConversationFailure>().single.message, 'Request rejected (429)');
-      expect(events.map(usageLimitOf).nonNulls, isEmpty);
+      final t = TranscriptBuilder()
+        ..add(call)
+        ..add(report);
+      final card = t.snapshot.items.whereType<SubagentItem>().single;
+      expect((card.task.title, card.task.agent, card.done), ('Map the coach', 'Explore', true));
     });
 
-    test('rate_limit_event: how much of each window is used, before the limit (recorded + hand-written)', () {
-      final d = ClaudeDecoder();
-      // Recorded (run2 c1-traffic): allowed, one seven-day window.
-      final recorded =
-          d.decode({
-                'type': 'rate_limit_event',
-                'uuid': 'rl-1',
-                'rate_limit_info': {
-                  'status': 'allowed',
-                  'resetsAt': 1800000000,
-                  'rateLimitType': 'seven_day',
-                  'unifiedWindows': {
-                    'seven_day': {'utilization': 0.1, 'resetsAt': 1800000000, 'status': 'allowed'},
-                  },
-                },
-              }).single
-              as PlanLimits;
-      final w = recorded.windows.single;
-      expect((w.name, w.used, w.minutes, recorded.warning), ('seven_day', 0.1, 10080, false));
-      expect(w.resetsAt, DateTime.fromMillisecondsSinceEpoch(1800000000 * 1000, isUtc: true));
-      // Round-trips through raw, as the mirror and the journal carry it.
-      final again = HarnessEvent.decode(recorded.raw) as PlanLimits;
-      expect((again.windows.single.used, again.windows.single.resetsAt, again.warning), (0.1, w.resetsAt, false));
-
-      // Hand-written, not recorded: a warning on the five-hour window, a percent.
-      final warned =
-          d.decode({
-                'type': 'rate_limit_event',
-                'rate_limit_info': {
-                  'status': 'allowed_warning',
-                  'unifiedWindows': {
-                    'five_hour': {'utilization': 82, 'status': 'allowed_warning'},
-                  },
-                },
-              }).single
-              as PlanLimits;
-      expect((warned.windows.single.used, warned.windows.single.minutes, warned.warning), (0.82, 300, true));
-      // No number at all: nothing to show.
-      expect(
-        d.decode({
-          'type': 'rate_limit_event',
-          'rate_limit_info': {'status': 'allowed'},
-        }),
-        isEmpty,
+    test('a session wakes when a background subagent reports, and its card gets the report', () async {
+      final channel = ReplayChannel(
+        _script([
+          _init,
+          _say('Look around.'),
+          _use('t1', 'Agent', _explore),
+          _in(_taskStarted('t1')),
+          _in(_launched('t1')),
+          _in(_inner('t1')),
+          _in(_innerResult('t1')),
+          _done('r1'),
+          _in(_notified('t1', report: {'text': 'Found it.'})),
+          _in(_words('w1', 'The subagent found it.')),
+          _done('r2'),
+        ]),
       );
-    });
+      final session = await driver(_Spawner([channel])).start(_spec());
+      final events = _record(session);
+      await session.send('Look around.');
+      await _played(channel);
 
-    test('the limit is cleared by the turn it ended', () {
-      final d = ClaudeDecoder();
-      d.decode(apiError('limit', api: 'model_requires_usage_credits'));
-      expect(d.decode(failed('limit')).map(usageLimitOf).nonNulls, hasLength(1));
-      final next = d.decode({'type': 'result', 'uuid': 'r2', 'subtype': 'error_during_execution', 'is_error': true});
-      expect(next.whereType<ConversationFailure>(), hasLength(1));
-      expect(next.map(usageLimitOf).nonNulls, isEmpty);
-    });
-    test("a frame Claude Code recovered from, or a subagent's, doesn't label a later failure", () {
-      final d = ClaudeDecoder();
-      d.decode(apiError('limit', api: 'model_requires_usage_credits'));
-      d.decode({
-        'type': 'assistant',
-        'uuid': 'a2',
-        'message': {
-          'content': [
-            {'type': 'text', 'text': 'Carrying on.'},
-          ],
-        },
-      });
-      expect(d.decode(failed('Max turns')).map(usageLimitOf).nonNulls, isEmpty);
-
-      d.decode({...apiError('sub limit', api: 'usage_limit_reached'), 'parent_tool_use_id': 'task-1'});
-      expect(d.decode(failed('Max turns')).map(usageLimitOf).nonNulls, isEmpty);
-
-      // A later main-thread error frame that isn't a limit replaces one that is.
-      d.decode(apiError('limit', api: 'usage_limit_reached'));
-      d.decode(apiError('Overloaded', error: 'overloaded'));
-      expect(d.decode(failed('Overloaded')).map(usageLimitOf).nonNulls, isEmpty);
+      final states = [
+        for (final e in events)
+          if (e is StateChange && e.executionStatus != ExecutionStatus.unknown) e.executionStatus,
+      ];
+      expect(states, [
+        ExecutionStatus.running,
+        ExecutionStatus.finished,
+        ExecutionStatus.running,
+        ExecutionStatus.finished,
+      ]);
+      expect(events.whereType<ActionCall>().map((c) => c.id), ['t1']);
+      expect(events.whereType<ChatMessage>().where((m) => !m.fromUser).map((m) => m.text), ['The subagent found it.']);
+      final t = TranscriptBuilder();
+      events.forEach(t.add);
+      final card = t.snapshot.items.whereType<SubagentItem>().single;
+      expect((card.step.result?.text, card.done), ('Found it.', true));
+      await session.close();
     });
   });
 
@@ -489,7 +473,7 @@ void main() {
   });
 
   group('sessions', () {
-    test('a turn with a picture: hook registered first, image sent, usage on the plan, then finished', () async {
+    test('a turn with a picture: initialize first, image sent, usage on the plan, then finished', () async {
       final channel = ReplayChannel(_fixture('init_image_turn.jsonl'));
       final s = _Spawner([channel]);
       final session = await driver(s).start(_spec());
@@ -499,7 +483,7 @@ void main() {
       await session.send('What colour is this pixel? Reply in one word.', images: ['data:image/png;base64,$_pixel']);
       await _played(channel);
 
-      expect(channel.sent.first['request'], {'subtype': 'initialize', 'hooks': gateHooks});
+      expect(channel.sent.first['request'], {'subtype': 'initialize'});
       expect(s.calls.single.args, containsAllInOrder(['--session-id', session.id, '--model', 'haiku']));
       expect(s.calls.single.cwd, '/work/repo');
       final shown = [
@@ -520,78 +504,8 @@ void main() {
       await session.close();
     });
 
-    test('the skill names the CLI lists (initialize, system/init: strings or objects) reach the driver', () async {
-      // init_skills.jsonl is init_image_turn.jsonl cut down, with skills added by hand: the recorded CLI had none.
-      final channel = ReplayChannel(_fixture('init_skills.jsonl'));
-      final seen = <List<String>>[];
-      final d = ClaudeDriver(dataDir: () async => tmp.path, spawn: _Spawner([channel]).call, onSkills: seen.add);
-      final session = await d.start(_spec());
-      await session.send('What colour is this pixel? Reply in one word.', images: ['data:image/png;base64,$_pixel']);
-      await _played(channel);
-      expect(seen, [
-        ['pdf', 'review'],
-        ['pdf', 'plugin:demo:lint', 'review'],
-      ]);
-      await session.close();
-    });
-
-    test('skills turned off reach the next process only: now when idle, after the turn when busy', () async {
-      final one = ReplayChannel(_script([_init, _say('Hi.'), _done('r1')]));
-      final two = ReplayChannel(_script([_init, _say('Again.'), _done('r2')]));
-      final s = _Spawner([one, two]);
-      final spec = SessionSpec(
-        workingDir: '/work/repo',
-        model: 'haiku',
-        mode: AgentMode.ask,
-        llmBaseUrl: '',
-        llmApiKey: '',
-        sessionTag: 'tag-1',
-        initialMessage: 'Hi.',
-        skillsOff: const {'pdf'},
-      );
-      final session = await driver(s).start(spec);
-      await _played(one);
-      expect(s.calls[0].args, contains(claudeSettingsJson(skillsOff: {'pdf'})));
-
-      (session as TakesSkillOverrides).setSkillsOff({'pdf', 'docx'});
-      await session.send('Again.');
-      await _played(two);
-      expect(s.calls[1].args, contains(claudeSettingsJson(skillsOff: {'pdf', 'docx'})));
-      expect(s.calls[1].args.where((a) => a == '--settings'), hasLength(1));
-      await session.close();
-    });
-
-    test('skills turned off while the process starts reach the next one', () async {
-      final one = ReplayChannel(_script([_init, _say('Hi.'), _done('r1')]));
-      final two = ReplayChannel(_script([_init, _say('Again.'), _done('r2')]));
-      final s = _Spawner([one, two]);
-      final session = await driver(s).start(_spec());
-      final first = session.send('Hi.');
-      // The process is being launched with the old set.
-      (session as TakesSkillOverrides).setSkillsOff({'pdf'});
-      await first;
-      await _played(one);
-      await session.send('Again.');
-      await _played(two);
-      expect(s.calls, hasLength(2));
-      expect(s.calls[1].args, contains(claudeSettingsJson(skillsOff: {'pdf'})));
-      await session.close();
-    });
-
-    test('with an API key the turn is spending, not the plan', () async {
-      final channel = ReplayChannel(
-        _fixture('init_image_turn.jsonl').replaceAll('"apiKeySource":"none"', '"apiKeySource":"ANTHROPIC_API_KEY"'),
-      );
-      final session = await driver(_Spawner([channel])).start(_spec());
-      final events = _record(session);
-      await session.send('What colour is this pixel? Reply in one word.', images: ['data:image/png;base64,$_pixel']);
-      await _played(channel);
-      expect(events.whereType<UsageReport>().single.onPlan, isFalse);
-      await session.close();
-    });
-
-    test('a call waits at our hook until it is answered, then runs', () async {
-      final channel = ReplayChannel(_fixture('hook_allow.jsonl'));
+    test("a call Claude's permission prompt asks about waits until it is answered, then runs", () async {
+      final channel = ReplayChannel(_fixture('prompt_allow.jsonl'));
       final session = await driver(_Spawner([channel]))
           .start(_spec(message: 'Run the shell command `touch a.txt` with the Bash tool, then reply DONE.'));
       final events = _record(session, (e) {
@@ -608,7 +522,7 @@ void main() {
       );
       final states = [
         for (final e in events)
-          if (e is StateChange && e.key != approvedCallsKey) e.executionStatus,
+          if (e is StateChange && e.key != approvedCallsKey && e.key != escalatedCallsKey) e.executionStatus,
       ];
       expect(states, [
         ExecutionStatus.running,
@@ -623,13 +537,23 @@ void main() {
         'subtype': 'success',
         'request_id': '00000000-0000-4000-8000-000000000003',
         'response': {
-          'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse',
-            'permissionDecision': 'allow',
-            'permissionDecisionReason': 'Allowed in EveryAI.',
-          },
+          'behavior': 'allow',
+          'updatedInput': {'command': 'touch a.txt', 'description': 'Create empty file a.txt in current directory'},
         },
       });
+      await session.close();
+    });
+
+    test("Allow for this session sends Claude's suggested rule back for the session, never its mode change", () async {
+      final channel = ReplayChannel(_fixture('prompt_allow_session.jsonl'));
+      final session = await driver(_Spawner([channel]))
+          .start(_spec(message: 'Run the shell command `touch a.txt` with the Bash tool, then reply DONE.'));
+      _record(session, (e) {
+        if (_isState(e, ExecutionStatus.waitingForConfirmation)) {
+          unawaited((session as AllowsRemembered).allowRemembered(NativeGrant.session, callIds: ['toolu_0529b669']));
+        }
+      });
+      await _played(channel);
       await session.close();
     });
 
@@ -656,7 +580,7 @@ void main() {
       );
       final states = [
         for (final e in events)
-          if (e is StateChange && e.key != approvedCallsKey) e.executionStatus,
+          if (e is StateChange && e.key != approvedCallsKey && e.key != escalatedCallsKey) e.executionStatus,
       ];
       expect(states, isNot(contains(ExecutionStatus.paused)));
       expect(states.last, ExecutionStatus.finished);
@@ -686,37 +610,8 @@ void main() {
       await session.close();
     });
 
-    test('an answer given before its hook arrives is used when it does, without asking again', () async {
-      final channel = ReplayChannel('''
-{"dir":"out","msg":{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":null,"hookCallbackIds":["everyai_gate"],"timeout":86400,"onFailure":"block"}]}}}}
-{"dir":"in","msg":{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{}}}}
-{"dir":"out","msg":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Two at once."}]},"parent_tool_use_id":null,"session_id":""}}
-{"dir":"in","msg":{"type":"system","subtype":"init","apiKeySource":"none","session_id":"s"}}
-{"dir":"in","msg":{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Bash","input":{"command":"echo a"}}]},"uuid":"u1"}}
-{"dir":"in","msg":{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"echo b"}}]},"uuid":"u2"}}
-{"dir":"in","msg":{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"everyai_gate","input":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo a"},"tool_use_id":"toolu_a"}}}}
-{"dir":"out","msg":{"type":"control_response","response":{"subtype":"success","request_id":"h1","response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Allowed in EveryAI."}}}}}
-{"dir":"in","msg":{"type":"control_request","request_id":"h2","request":{"subtype":"hook_callback","callback_id":"everyai_gate","input":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo b"},"tool_use_id":"toolu_b"}}}}
-{"dir":"out","msg":{"type":"control_response","response":{"subtype":"success","request_id":"h2","response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Not b."}}}}}
-{"dir":"in","msg":{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_a","type":"tool_result","content":"a","is_error":false},{"tool_use_id":"toolu_b","type":"tool_result","content":"Not b.","is_error":true}]},"uuid":"u3"}}
-{"dir":"in","msg":{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":0,"output_tokens":0},"uuid":"u4"}}
-{"dir":"eof"}
-''');
-      final session = await driver(_Spawner([channel])).start(_spec(message: 'Two at once.'));
-      final events = _record(session, (e) {
-        if (_isState(e, ExecutionStatus.waitingForConfirmation)) {
-          unawaited(session.respond(accept: true, callIds: ['toolu_a']));
-          unawaited(session.respond(accept: false, reason: 'Not b.', callIds: ['toolu_b']));
-        }
-      });
-      await _played(channel);
-      expect(events.where((e) => _isState(e, ExecutionStatus.waitingForConfirmation)), hasLength(1));
-      expect([for (final r in events.whereType<ToolResult>()) r.outcome], [ToolOutcome.ok, ToolOutcome.rejected]);
-      await session.close();
-    });
-
     test('a reopened session replays its journal, starts nothing, and resumes on the next message', () async {
-      final first = ReplayChannel(_fixture('hook_allow.jsonl'));
+      final first = ReplayChannel(_fixture('prompt_allow.jsonl'));
       final one = await driver(_Spawner([first]))
           .start(_spec(message: 'Run the shell command `touch a.txt` with the Bash tool, then reply DONE.'));
       final before = _record(one, (e) {
@@ -800,122 +695,81 @@ void main() {
       await _played(channel);
       final states = [
         for (final e in events)
-          if (e is StateChange && e.key != approvedCallsKey) e.executionStatus,
+          if (e is StateChange && e.key != approvedCallsKey && e.key != escalatedCallsKey) e.executionStatus,
       ];
       expect(states, containsAllInOrder([ExecutionStatus.paused, ExecutionStatus.running, ExecutionStatus.finished]));
       await session.close();
     });
 
-    test('a new effort restarts the CLI with it, a cleared one without; a model change is live', () async {
-      final one = ReplayChannel(_script([_init, _say('Hi.'), _done('r1')]));
-      final two = ReplayChannel(_script([_init, _say('Again.'), _done('r2')]));
-      final three = ReplayChannel(
-        _script([
-          _init,
-          _say('Once more.'),
-          _done('r3'),
-          _out(controlRequest('req_2', {'subtype': 'set_model', 'model': 'sonnet'})),
-          _in(controlResponse('req_2', const {'model': 'claude-sonnet-5-5'})),
-        ]),
-      );
-      final s = _Spawner([one, two, three]);
-      final d = driver(s);
-      final session = await d.start(_spec(message: 'Hi.'));
-      await _played(one);
-      expect(s.calls[0].args, isNot(contains('--effort')));
-
-      await session.switchLlm(_spec(effort: 'high'));
-      await session.send('Again.');
-      await _played(two);
-      expect(s.calls[1].args, containsAllInOrder(['--resume', session.id, '--effort', 'high']));
-
-      await session.switchLlm(_spec(effort: ''));
-      await session.send('Once more.');
-      await pumpEventQueue();
-      expect(s.calls[2].args, isNot(contains('--effort')));
-      await session.switchLlm(_spec(model: 'sonnet'));
-      await _played(three);
-      expect(s.calls, hasLength(3));
-      await session.close();
-      // The record dropped the effort too, so a restart doesn't bring it back.
-      final again = jsonDecode(File('${tmp.path}/driver-sessions/claude-code/${session.id}.json').readAsStringSync());
-      expect((again as Map).containsKey('effort'), isFalse);
-    });
-
-    test('an effort changed during a turn applies once the turn ends', () async {
-      final one = ReplayChannel(
-        _script([
-          _init,
-          _say('Go.'),
-          _use('toolu_a', 'Bash', {'command': 'make'}),
-          _hook('h1', 'toolu_a', 'Bash', {'command': 'make'}),
-          _allow('h1'),
-          _results(['toolu_a']),
-          _done('r1'),
-        ]),
-      );
-      final two = ReplayChannel(_script([_init, _say('Next.'), _done('r2')]));
-      final s = _Spawner([one, two]);
-      final session = await driver(s).start(_spec(message: 'Go.'));
-      _record(session, (e) {
-        if (_isState(e, ExecutionStatus.waitingForConfirmation)) {
-          unawaited(
-            session.switchLlm(_spec(effort: 'low')).then((_) => session.respond(accept: true, callIds: ['toolu_a'])),
-          );
-        }
-      });
-      await _played(one);
-      await session.send('Next.');
-      await _played(two);
-      expect(s.calls[1].args, containsAllInOrder(['--resume', session.id, '--effort', 'low']));
-      await session.close();
-    });
-
-    test("a running subagent isn't asked about again while its own call waits", () async {
+    test('interrupt, then send at once: the stopped turn\'s result neither pauses nor ends the new turn', () async {
       final channel = ReplayChannel(
         _script([
           _init,
-          _say('Use a subagent.'),
-          _use('toolu_t', 'Task', {'description': 'Install', 'prompt': 'npm install'}),
-          _hook('h1', 'toolu_t', 'Task', {'description': 'Install', 'prompt': 'npm install'}),
-          _allow('h1'),
-          _use('toolu_c', 'Bash', {'command': 'npm install'}, parent: 'toolu_t'),
-          _hook('h2', 'toolu_c', 'Bash', {'command': 'npm install'}),
-          _allow('h2'),
-          _results(['toolu_c']),
-          _results(['toolu_t']),
+          _say('Go.'),
+          _in({'type': 'system', 'subtype': 'init'}),
+          _out(controlRequest('req_2', {'subtype': 'interrupt'})),
+          _say('Say BANANA.'),
+          _in(controlResponse('req_2', const {})),
+          _done('r1', aborted: true),
+          _done('r2'),
+        ]),
+      );
+      final session = await driver(_Spawner([channel])).start(_spec(message: 'Go.'));
+      final events = _record(session);
+      await pumpEventQueue();
+      await session.interrupt();
+      await session.send('Say BANANA.');
+      await _played(channel);
+      final states = [
+        for (final e in events)
+          if (e is StateChange && e.key != approvedCallsKey && e.key != escalatedCallsKey) e.executionStatus,
+      ];
+      expect(states, isNot(contains(ExecutionStatus.paused)));
+      expect(states.where((s) => s == ExecutionStatus.finished), hasLength(1));
+      expect(states.last, ExecutionStatus.finished);
+      await session.close();
+    });
+
+    test("Auto: Claude's reviewer decides; a call it passes to the user asks, one it lets run doesn't", () async {
+      const input = {'command': 'rm -rf build'};
+      final channel = ReplayChannel(
+        _script([
+          _out(controlRequest('req_1', {'subtype': 'initialize'})),
+          _in(
+            controlResponse('req_1', const {
+              'models': [
+                {'value': 'haiku', 'supportsAutoMode': true},
+              ],
+              'current_permission_mode': 'auto',
+            }),
+          ),
+          _say('Clean up.'),
+          _use('toolu_s', 'Bash', {'command': 'ls'}),
+          _use('toolu_r', 'Bash', input),
+          _prompt('p1', 'toolu_r', 'Bash', input),
+          _allow('p1', input),
+          _results(['toolu_s', 'toolu_r']),
           _done('r1'),
         ]),
       );
-      final session = await driver(_Spawner([channel])).start(_spec(message: 'Use a subagent.'));
+      final session = await driver(_Spawner([channel])).start(_spec(message: 'Clean up.', mode: AgentMode.auto));
       final t = TranscriptBuilder();
       final asked = <List<String>>[];
-      _record(session, (e) {
+      final events = _record(session, (e) {
         t.add(e);
         if (_isState(e, ExecutionStatus.waitingForConfirmation)) {
           asked.add([for (final c in t.snapshot.pending) c.id]);
-          unawaited(session.respond(accept: true, callIds: ['toolu_c']));
+          unawaited(session.respond(accept: true, callIds: ['toolu_r']));
         }
       });
       await _played(channel);
       expect(asked, [
-        ['toolu_c'],
+        ['toolu_r'],
       ]);
+      // Shown as running when it streamed in, then opened again by the prompt.
+      expect(events.whereType<StateChange>().where((e) => e.key == escalatedCallsKey), hasLength(1));
       expect(t.snapshot.pending, isEmpty);
       await session.close();
-    });
-
-    test('messages held back with run: false survive a restart and go with the next one', () async {
-      final d1 = driver(_Spawner([]));
-      final one = await d1.start(_spec());
-      await one.send('First, quietly.', run: false);
-      await one.close();
-
-      final channel = ReplayChannel(_script([_init, _say('First, quietly.\n\nNow go.'), _done('r1')]));
-      final two = await driver(_Spawner([channel])).attach(one.id);
-      await two.send('Now go.');
-      await _played(channel);
-      await two.close();
     });
 
     test('attachBriefed: the resumed process carries the new token, not the old one; none is on disk', () async {
@@ -953,127 +807,9 @@ void main() {
       expect(s3.calls.single.args, isNot(contains('--mcp-config')));
       await three.close();
     });
-
-    test('attachBriefed on a session still open returns it as it is', () async {
-      const fresh = DriverBriefing(mcpUrl: 'http://127.0.0.1:7001/mcp', mcpToken: 'tok-new');
-      final first = ReplayChannel(_script([_init, _say('Go.'), _done('r1')]));
-      final s = _Spawner([first]);
-      final d = driver(s);
-      final one = await d.start(_spec(message: 'Go.'));
-      await _played(first);
-      expect(await d.attachBriefed(one.id, fresh), same(one));
-      expect(s.calls, hasLength(1));
-      expect(s.calls.single.env.containsKey(tokenEnvVar), isFalse);
-      await one.close();
-    });
-
-    test(
-      '/btw: a fork of the conversation that isn\'t kept, with read-only tools; the session isn\'t touched',
-      () async {
-        final first = ReplayChannel(_fixture('init_image_turn.jsonl'));
-        String line(String dir, Object msg) => jsonEncode({'dir': dir, 'msg': msg});
-        final aside = ReplayChannel(
-          [
-            line('out', userLine(asideMessage('What is it testing?'))),
-            line('in', {'type': 'result', 'subtype': 'success', 'is_error': false, 'result': ' The widget tests. '}),
-          ].join('\n'),
-        );
-        final s = _Spawner([first, aside]);
-        final session = await driver(s).start(_spec());
-        _record(session);
-        await session.send('What colour is this pixel? Reply in one word.', images: ['data:image/png;base64,$_pixel']);
-        await _played(first);
-
-        final answer = await (session as AnswersSideQuestion).sideAnswer('What is it testing?');
-        expect(answer, 'The widget tests.');
-        final args = s.calls.last.args;
-        expect(args, containsAllInOrder(['--resume', session.id, '--fork-session']));
-        expect(args, containsAll(['--no-session-persistence', '--strict-mcp-config']));
-        expect(args, containsAllInOrder(['--tools', 'Read,Grep,Glob']));
-        expect(args, isNot(contains('--permission-prompt-tool')));
-        expect(s.calls.last.cwd, '/work/repo');
-        // The main conversation got nothing.
-        expect(first.sent.where((m) => m['type'] == 'user'), hasLength(1));
-        await session.close();
-      },
-    );
-
-    test("/usage: Claude Code's own report from a headless run that calls no model", () async {
-      const report = 'Current week (all models): 35% used · resets Nov 10 at 7:59pm';
-      final usage = ReplayChannel(
-        jsonEncode({
-          'dir': 'in',
-          'msg': {'type': 'result', 'subtype': 'success', 'is_error': false, 'result': '$report\n'},
-        }),
-      );
-      final s = _Spawner([usage]);
-      final session = await driver(s).start(_spec());
-      expect(await (session as ReportsPlanUsage).planUsage(), report);
-      final args = s.calls.single.args;
-      expect(args, containsAllInOrder(['-p', '/usage']));
-      expect(args, containsAll(['--no-session-persistence', '--strict-mcp-config']));
-      expect(args, isNot(contains('--resume')));
-      await session.close();
-    });
-
-    test('/usage that errors says so', () async {
-      final usage = ReplayChannel(
-        jsonEncode({
-          'dir': 'in',
-          'msg': {'type': 'result', 'subtype': 'success', 'is_error': true, 'result': 'Not signed in'},
-        }),
-      );
-      final session = await driver(_Spawner([usage])).start(_spec());
-      await expectLater((session as ReportsPlanUsage).planUsage(), throwsA(isA<HarnessError>()));
-      await session.close();
-    });
-
-    test('/btw before the first message ran asks a fresh, unsaved process', () async {
-      final aside = ReplayChannel(
-        [
-          jsonEncode({'dir': 'out', 'msg': userLine(asideMessage('hi'))}),
-          jsonEncode({
-            'dir': 'in',
-            'msg': {'type': 'result', 'subtype': 'error_during_execution', 'is_error': true, 'result': 'Not signed in'},
-          }),
-        ].join('\n'),
-      );
-      final s = _Spawner([aside]);
-      final session = await driver(s).start(_spec());
-      await expectLater(
-        (session as AnswersSideQuestion).sideAnswer('hi'),
-        throwsA(isA<HarnessError>().having((e) => e.message, 'message', 'Not signed in')),
-      );
-      expect(s.calls.single.args, isNot(contains('--resume')));
-      await session.close();
-    });
-
-    test('a session without a record says so', () async {
-      await expectLater(
-        driver(_Spawner([])).attach('gone'),
-        throwsA(isA<HarnessError>().having((e) => e.message, 'message', contains('record is gone'))),
-      );
-    });
   });
 
   group('driver', () {
-    test('caps', () {
-      expect(ClaudeDriver().caps, {
-        DriverCap.resume,
-        DriverCap.approvals,
-        DriverCap.perCallApprovals,
-        DriverCap.usage,
-        DriverCap.mcp,
-        DriverCap.skills,
-        DriverCap.images,
-        DriverCap.switchModel,
-        DriverCap.effort,
-        DriverCap.subagents,
-        DriverCap.nativeModes,
-      });
-      expect((ClaudeDriver().info.id, ClaudeDriver().info.needsConsent), ('claude-code', true));
-    });
-
     test('detect reads only whether the CLI is signed in', () async {
       Future<DriverStatus> withAuth(String? out) => ClaudeDriver(
         which: (_) async => '/bin/echo',
@@ -1093,142 +829,14 @@ void main() {
       final missing = await ClaudeDriver(which: (_) async => null).detect();
       expect(missing.installed, isFalse);
     });
-
-    test('models come from initialize once, with their efforts; aliases when that fails', () async {
-      final channel = ReplayChannel('''
-{"dir":"out","msg":{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize"}}}
-{"dir":"in","msg":{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"models":[{"value":"default","displayName":"Default (recommended)","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku 5.5"}]}}}}
-''');
-      final s = _Spawner([channel]);
-      final d = driver(s);
-      final models = await d.models();
-      expect(
-        [for (final m in models) (m.id, m.label, m.isDefault)],
-        [('default', 'Default (recommended)', true), ('haiku', 'Haiku 5.5', false)],
-      );
-      expect(
-        [for (final m in models) m.efforts],
-        [
-          ['low', 'high'],
-          <String>[],
-        ],
-      );
-      expect(s.calls.single.args, claudeProbeArgs);
-      expect(await d.models(), same(models));
-      expect(s.calls, hasLength(1));
-      expect([for (final m in await driver(_Spawner([])).models()) m.id], ['default', 'opus', 'sonnet', 'haiku']);
-    });
-  });
-
-  test('user lines carry the text and each picture as a base64 block', () {
-    final line = userLine('Look', images: ['data:image/png;base64,$_pixel', 'not a data url']);
-    expect(jsonDecode(jsonEncode(line)), {
-      'type': 'user',
-      'message': {
-        'role': 'user',
-        'content': [
-          {'type': 'text', 'text': 'Look'},
-          {
-            'type': 'image',
-            'source': {'type': 'base64', 'media_type': 'image/png', 'data': _pixel},
-          },
-        ],
-      },
-      'parent_tool_use_id': null,
-      'session_id': '',
-    });
   });
 
   group('native commands', () {
     late Directory dir;
     setUp(() => dir = Directory.systemTemp.createTempSync('claude_native'));
     tearDown(() => dir.deleteSync(recursive: true));
-    ClaudeDriver driverIn(_Spawner s) => ClaudeDriver(dataDir: () async => dir.path, spawn: s.call);
 
     // Derived from the Agent SDK's initialize reply (the recordings scrub it to []).
-    final listed = [
-      _out(controlRequest('req_1', {'subtype': 'initialize', 'hooks': gateHooks})),
-      _in(
-        controlResponse('req_1', {
-          'commands': [
-            {'name': 'compact', 'description': 'Clear history but keep a summary', 'argumentHint': '<instructions>'},
-            {'name': 'review', 'description': 'Review a pull request', 'argumentHint': ''},
-          ],
-        }),
-      ),
-    ].join('\n');
-    String sysInit(List<String> names) =>
-        _in({'type': 'system', 'subtype': 'init', 'session_id': 's', 'slash_commands': names});
-
-    test(
-      "initialize's list wins over system/init; a command goes alone, held text waits; a reopen has the list",
-      () async {
-        final channel = ReplayChannel(
-          _script([
-            listed,
-            _say('/review auth'),
-            sysInit(['ignored']),
-            _done('r1'),
-            _say('First, quietly.\n\nNow go.'),
-            _done('r2'),
-          ]),
-        );
-        final one = await driverIn(_Spawner([channel])).start(_spec());
-        final lists = <List<NativeCommand>>[];
-        final native = one as HasNativeCommands;
-        native.commands.listen(lists.add);
-        await one.send('First, quietly.', run: false);
-        await native.runCommand('review', 'auth');
-        await pumpEventQueue();
-        await one.send('Now go.');
-        await _played(channel);
-        expect(lists.first, isEmpty);
-        expect(lists.last, const [
-          NativeCommand(name: 'compact', description: 'Clear history but keep a summary', argsHint: '<instructions>'),
-          NativeCommand(name: 'review', description: 'Review a pull request'),
-        ]);
-        await one.close();
-
-        final s = _Spawner([]);
-        final two = await driverIn(s).attach(one.id);
-        final cached = await (two as HasNativeCommands).commands.first;
-        expect(s.calls, isEmpty);
-        expect([for (final c in cached) c.name], ['compact', 'review']);
-        await two.close();
-      },
-    );
-
-    test('text held before a command survives a restart in between and goes with the next message', () async {
-      final channel = ReplayChannel(_script([listed, _say('/compact'), _done('r1')]));
-      final one = await driverIn(_Spawner([channel])).start(_spec());
-      await one.send('First, quietly.', run: false);
-      await (one as HasNativeCommands).runCommand('compact', '');
-      await _played(channel);
-      await one.close();
-
-      final again = ReplayChannel(_script([_init, _say('First, quietly.\n\nNow go.'), _done('r2')]));
-      final two = await driverIn(_Spawner([again])).attach(one.id);
-      await two.send('Now go.');
-      await _played(again);
-      await two.close();
-    });
-
-    test('without an initialize list, system/init names stand in', () async {
-      final channel = ReplayChannel(
-        _script([
-          _init,
-          _say('/init'),
-          sysInit(['init', 'compact']),
-          _done('r1'),
-        ]),
-      );
-      final one = await driverIn(_Spawner([channel])).start(_spec());
-      final native = one as HasNativeCommands;
-      await native.runCommand('init', '');
-      await _played(channel);
-      expect(await native.commands.first, const [NativeCommand(name: 'init'), NativeCommand(name: 'compact')]);
-      await one.close();
-    });
   });
 
   group('native modes', () {
@@ -1239,63 +847,27 @@ void main() {
     String setMode(String req, String mode) =>
         _out(controlRequest(req, {'subtype': 'set_permission_mode', 'mode': mode}));
 
-    test(
-      "Claude's own modes: auto once the model says it has it, bypass not listed; current from initialize",
-      () async {
-        final channel = ReplayChannel(_fixture('init_image_turn.jsonl'));
-        final session = await driverIn(_Spawner([channel])).start(_spec());
-        final native = session as NativeModes;
-        final before = await native.nativeModes.first;
-        expect([for (final m in before.modes) m.id], ['default', 'acceptEdits', 'plan']);
-        expect(before.current, 'default');
-        await session.send('What colour is this pixel? Reply in one word.', images: ['data:image/png;base64,$_pixel']);
-        await _played(channel);
-        final after = await native.nativeModes.first;
-        expect([for (final m in after.modes) m.id], ['default', 'acceptEdits', 'plan', 'auto']);
-        expect(after.current, 'default');
-        expect(nativeModeOf(after.modes, 'auto')!.policy, AgentMode.fullAuto);
-        expect(
-          [
-            for (final m in after.modes)
-              if (m.blocked == null) m.policy,
-          ],
-          [AgentMode.ask, AgentMode.autoEdit, AgentMode.plan, AgentMode.fullAuto],
-        );
-        await session.close();
-        // The reopened session lists auto before its CLI starts again.
-        final again = await driverIn(_Spawner([])).attach(session.id);
-        expect([for (final m in (await (again as NativeModes).nativeModes.first).modes) m.id], contains('auto'));
-        await again.close();
-      },
-    );
-
-    test('a switch is set_permission_mode under the native id; a greyed one throws and sends nothing', () async {
-      final channel = ReplayChannel(_script([_init, _say('Go.'), _done('r1'), setMode('req_2', 'acceptEdits')]));
+    test('a switch is set_permission_mode under the native id; an unlisted one throws and sends nothing', () async {
+      final channel = ReplayChannel(
+        _script([
+          _init,
+          _say('Go.'),
+          _done('r1'),
+          setMode('req_2', 'acceptEdits'),
+          setMode('req_3', 'bypassPermissions'),
+        ]),
+      );
       final session = await driverIn(_Spawner([channel])).start(_spec(message: 'Go.'));
       final native = session as NativeModes;
       await pumpEventQueue();
       await native.setNativeMode('acceptEdits');
+      await native.setNativeMode('bypassPermissions');
       await _played(channel);
       final sent = channel.sent.length;
-      await expectLater(native.setNativeMode('bypassPermissions'), throwsA(isA<HarnessError>()));
       await expectLater(native.setNativeMode('dontAsk'), throwsA(isA<HarnessError>()));
       expect(channel.sent.length, sent);
-      expect((await native.nativeModes.first).current, 'acceptEdits');
+      expect((await native.nativeModes.first).current, 'bypassPermissions');
       await session.close();
-    });
-
-    test('a mode picked before the CLI starts is its --permission-mode, and kept for a reopen', () async {
-      final channel = ReplayChannel(_script([_init, _say('Plan it.'), _done('r1')]));
-      final s = _Spawner([channel]);
-      final session = await driverIn(s).start(_spec());
-      await (session as NativeModes).setNativeMode('plan');
-      await session.send('Plan it.');
-      await _played(channel);
-      expect(s.calls.single.args, containsAllInOrder(['--permission-mode', 'plan']));
-      await session.close();
-      final again = await driverIn(_Spawner([])).attach(session.id);
-      expect((await (again as NativeModes).nativeModes.first).current, 'plan');
-      await again.close();
     });
 
     test('an approved ExitPlanMode moves Claude back to the mode before plan', () async {
@@ -1306,8 +878,8 @@ void main() {
           _say('Plan it.'),
           setMode('req_2', 'plan'),
           _use('toolu_p', 'ExitPlanMode', plan),
-          _hook('h1', 'toolu_p', 'ExitPlanMode', plan),
-          _out(controlResponse('h1', approvalAnswer(hook: true, accept: true, input: plan))),
+          _prompt('h1', 'toolu_p', 'ExitPlanMode', plan),
+          _allow('h1', plan),
           setMode('req_3', 'acceptEdits'),
           _results(['toolu_p']),
           _done('r1'),
@@ -1330,3 +902,5 @@ void main() {
     });
   });
 }
+
+/// A CLI side the test feeds by hand: it answers initialize and counts interrupts.

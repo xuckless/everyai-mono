@@ -4,7 +4,7 @@ import 'dart:async';
 
 import '../domain/agent_mode.dart' show askUserQuestionTool, presentPlanTool, securityAlertTool;
 import '../domain/phases.dart' show bugCheckTool;
-import 'host_checks.dart' show checkTool, diffStatsTool;
+import 'host_checks.dart' show checkTool, diagnosticsTool, diffStatsTool;
 import 'host_report.dart' show reportIssueTool;
 import 'host_screen.dart' show screenshotTool;
 import 'host_server_stub.dart' if (dart.library.io) 'host_server_io.dart' as impl;
@@ -65,7 +65,7 @@ abstract interface class HostServer {
   /// A new token for [sessionId], whose calls go to [tools]. Binds the
   /// server on first use. With [only], the token sees just those of
   /// [hostToolSpecs] (same order); tools/call refuses the rest.
-  Future<HostToken> mint(String sessionId, HostTools tools, {Set<String>? only});
+  Future<HostToken> mint(String sessionId, HostTools tools, {Set<String>? only, Set<String> without = const {}});
 
   /// Marks [token] as used now, so it doesn't expire while the session idles
   /// (call it at each turn). False when it already expired: the agent then
@@ -110,7 +110,7 @@ List<Map<String, Object?>> get hostToolSpecs => impl.hostToolSpecs;
 /// forks, starts a workflow or asks the user (the lead does that), and the
 /// security alert, which every agent has. No memory:
 /// they read it in their instructions, and the lead decides what is kept.
-const workflowHostTools = {bugCheckTool, checkTool, diffStatsTool, reportIssueTool, securityAlertTool};
+const workflowHostTools = {bugCheckTool, checkTool, diffStatsTool, diagnosticsTool, reportIssueTool, securityAlertTool};
 
 /// The calls that wait for the user, so they get [createHostServer]'s
 /// `heldLimit` (a screenshot of another app's window asks first).

@@ -2,6 +2,7 @@
 
 import 'package:flutter/widgets.dart';
 
+import '../../../../core/config/billing_flag.dart';
 import '../../../../core/theme/every_theme.dart';
 import '../../../../core/ui/adaptive.dart';
 import '../../../../core/ui/anchored_popover.dart' show PopoverRow;
@@ -66,7 +67,9 @@ class _LeadOfferCardState extends State<LeadOfferCard> {
   Widget build(BuildContext context) {
     final theme = EveryTheme.of(context);
     final w = widget;
-    final title = w.credits ? 'Your EveryAI credits ran out, switch to:' : 'Your ${w.lead} limit ran out, switch to:';
+    final title = w.credits
+        ? (BillingFlag.enabled ? 'Your EveryAI credits ran out, switch to:' : 'Your key ran out of credit, switch to:')
+        : 'Your ${w.lead} limit ran out, switch to:';
     final ready = w.choices.where((c) => c.blocked == null);
     final at = w.limit.resetsAt;
     final wait = w.change

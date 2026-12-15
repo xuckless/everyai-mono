@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/config/billing_flag.dart';
 import '../../core/platform/platform_kind.dart';
 import '../../core/preferences.dart';
 import '../../core/ui/every_icons.dart';
@@ -24,11 +25,14 @@ enum SettingsSection {
   billing('Billing', SettingsGroup.preferences, EveryIcon.card),
   usage('Usage', SettingsGroup.preferences, EveryIcon.usage),
   models('Models', SettingsGroup.preferences, EveryIcon.models),
+  localModels('Local models', SettingsGroup.preferences, EveryIcon.cpu, desktopOnly: true),
   memory('Memory', SettingsGroup.preferences, EveryIcon.memory),
   code('Code', SettingsGroup.code, EveryIcon.code, desktopOnly: true),
   permissions('Permissions', SettingsGroup.code, EveryIcon.shield, desktopOnly: true),
   schedules('Scheduled tasks', SettingsGroup.code, EveryIcon.retry, desktopOnly: true),
   mcp('MCP servers', SettingsGroup.code, EveryIcon.plug, desktopOnly: true),
+  logins('Logins', SettingsGroup.code, EveryIcon.key, desktopOnly: true),
+  processes('Processes', SettingsGroup.code, EveryIcon.activity, desktopOnly: true),
   skills('Skills', SettingsGroup.code, EveryIcon.skill, desktopOnly: true),
   agents('Agents', SettingsGroup.code, EveryIcon.agents, desktopOnly: true),
   commands('Commands', SettingsGroup.code, EveryIcon.command),
@@ -44,7 +48,8 @@ enum SettingsSection {
   /// Shown on desktop hosts only (the Code workspace runs there).
   final bool desktopOnly;
 
-  bool get available => !desktopOnly || Host.isDesktop;
+  /// Billing only exists with [BillingFlag.enabled] (credits are parked).
+  bool get available => (!desktopOnly || Host.isDesktop) && (this != billing || BillingFlag.enabled);
 
   static SettingsSection? parse(Object? v) => values.where((s) => s.name == v).firstOrNull;
 }
@@ -97,6 +102,19 @@ const settingsEntries = <SettingsEntry>[
   SettingsEntry(SettingsSection.billing, 'Wallet and top-ups', anchor: 'wallet', keywords: ['credits', 'top up']),
   SettingsEntry(SettingsSection.usage, 'Usage', keywords: ['spend', 'tokens', 'cost', 'cache']),
   SettingsEntry(SettingsSection.models, 'My models', keywords: ['library', 'shop', 'catalog']),
+  SettingsEntry(
+    SettingsSection.localModels,
+    'Local models',
+    keywords: ['ollama', 'offline', 'private', 'lm studio', 'llama.cpp', 'download', 'gpu', 'on this computer'],
+  ),
+  SettingsEntry(
+    SettingsSection.localModels,
+    'Apple Intelligence',
+    anchor: 'fm',
+    keywords: ['apple', 'foundation models', 'fm', 'on-device'],
+  ),
+  SettingsEntry(SettingsSection.localModels, 'Starter packs', anchor: 'packs', keywords: ['download', 'models']),
+  SettingsEntry(SettingsSection.localModels, 'Add a server', anchor: 'add-server', keywords: ['url', 'openai']),
   SettingsEntry(SettingsSection.memory, 'Memory', keywords: ['notes', 'remember', 'search chats']),
   SettingsEntry(SettingsSection.code, 'Code settings', keywords: ['layers', 'global', 'project', 'session']),
   SettingsEntry(
@@ -124,6 +142,34 @@ const settingsEntries = <SettingsEntry>[
     keywords: ['cron', 'schedule', 'automation', 'daily', 'recurring'],
   ),
   SettingsEntry(SettingsSection.mcp, 'MCP servers', keywords: ['tools', 'playwright', 'servers']),
+  SettingsEntry(
+    SettingsSection.logins,
+    'Logins',
+    keywords: ['passwords', 'sign in', 'credentials', 'username', 'agents', 'autofill'],
+  ),
+  SettingsEntry(
+    SettingsSection.logins,
+    'Import logins from CSV',
+    anchor: 'import',
+    keywords: ['chrome', 'safari', '1password', 'passwords', 'csv'],
+  ),
+  SettingsEntry(
+    SettingsSection.logins,
+    'Authenticator codes',
+    anchor: 'codes',
+    keywords: ['2fa', 'totp', 'otp', 'two-factor', 'one-time'],
+  ),
+  SettingsEntry(
+    SettingsSection.logins,
+    'Approvals',
+    anchor: 'approvals',
+    keywords: ['allow', 'ask first', 'forget', 'revoke'],
+  ),
+  SettingsEntry(
+    SettingsSection.processes,
+    'Processes',
+    keywords: ['running', 'pid', 'kill', 'stop', 'not closed', 'leftover', 'pool', 'capacity', 'budget'],
+  ),
   SettingsEntry(SettingsSection.skills, 'Skills', keywords: ['skill.md', 'abilities']),
   SettingsEntry(SettingsSection.agents, 'Agents', keywords: ['subagents', 'reviewer']),
   SettingsEntry(SettingsSection.commands, 'Custom commands', keywords: ['slash', 'prompts', 'commands']),
@@ -221,7 +267,7 @@ SettingsTarget? settingsTargetForLocation(Uri uri) {
   if (!path.startsWith('/settings/')) return null;
   final rest = path.substring('/settings/'.length);
   final section = switch (rest) {
-    'billing' => SettingsSection.billing,
+    'billing' => BillingFlag.enabled ? SettingsSection.billing : SettingsSection.account,
     'usage' => SettingsSection.usage,
     'memory' => SettingsSection.memory,
     'commands' => SettingsSection.commands,

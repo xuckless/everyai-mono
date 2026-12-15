@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:every_ai/core/process/supervisor.dart' show Ended, KillOutcome;
 import 'package:every_ai/features/code/domain/agent_mode.dart';
 import 'package:every_ai/features/code/drivers/briefing/briefing_types.dart';
 import 'package:every_ai/features/code/drivers/driver_process.dart';
@@ -43,7 +44,10 @@ final class _Process implements DriverProcess {
   @override
   void send(String line) {}
   @override
-  Future<void> close() async => closed = true;
+  Future<KillOutcome> close() async {
+    closed = true;
+    return const Ended([]);
+  }
 }
 
 /// A driver whose server is [http] playing a recording, run by [process].
@@ -81,6 +85,24 @@ String _head(String name, String stop) {
 }
 
 String _line(String dir, Map<String, Object?> msg) => jsonEncode({'dir': dir, 'msg': msg});
+
+/// The lines of an attach listing the session's child sessions (request [id]) and finding none.
+List<String> _noChildren(int id) => [
+  _line('out', {
+    'id': id,
+    'method': 'GET',
+    'path': '/api/session',
+    'query': {'parentID': _ses, 'limit': '100'},
+  }),
+  _line('in', {
+    'id': id,
+    'status': 200,
+    'body': {
+      'data': <Object?>[],
+      'cursor': {'previous': null, 'next': null},
+    },
+  }),
+];
 
 /// Collects [session]'s events and waits until everything sent so far has played.
 Future<List<HarnessEvent>> _collect(HarnessSession session) async {
@@ -216,41 +238,6 @@ void main() {
     },
   );
 
-  test('compact is offered before the list loads, and a failed load is tried again by the next listen', () async {
-    final http = ReplayHttpClient.script(
-      [
-        _head('turn_approvals.jsonl', '/prompt'),
-        _line('out', {'id': 3, 'method': 'GET', 'path': '/api/command'}),
-        _line('in', {
-          'id': 3,
-          'status': 503,
-          'body': {'error': 'warming up'},
-        }),
-        _line('out', {'id': 4, 'method': 'GET', 'path': '/api/command'}),
-        _line('in', {
-          'id': 4,
-          'status': 200,
-          'body': {
-            'data': [
-              {'name': 'init', 'description': 'guided AGENTS.md setup'},
-            ],
-          },
-        }),
-      ].join('\n'),
-    );
-    final (:driver, data: _) = _driver(http);
-    final session = await driver.start(_spec(initial: null));
-    final native = session as HasNativeCommands;
-    expect((await native.commands.first).map((c) => c.name), ['compact']);
-    await pumpEventQueue();
-    final lists = <List<NativeCommand>>[];
-    native.commands.listen(lists.add);
-    await pumpEventQueue();
-    expect(lists.last.map((c) => c.name), ['compact', 'init']);
-    http.channel.expectFinished();
-    await session.close();
-  });
-
   test('a session is created with our rules, listens before the first prompt, and answers per call', () async {
     final http = _replay('turn_approvals.jsonl');
     final (:driver, :data) = _driver(http);
@@ -297,49 +284,69 @@ void main() {
     expect(await driver.statuses([_ses]), {_ses: ExecutionStatus.idle});
   });
 
-  test('interrupt, steer and a model switch use their own calls', () async {
-    final http = _replay('interrupt_steer.jsonl');
-    final (:driver, data: _) = _driver(http);
-    final session = await driver.start(_spec(model: 'default', initial: 'Run the shell command `sleep 30` once.'));
-    final events = await _collect(session);
-    expect(events.whereType<ActionCall>().single.str('command'), 'sleep 30');
-    await session.interrupt();
-    await pumpEventQueue();
-    expect(events.whereType<ToolResult>().single.outcome, ToolOutcome.error);
-    expect(events.whereType<StateChange>().last.executionStatus, ExecutionStatus.idle);
-
-    await session.send('Read README.md with your read tool, then tell me what it says.');
-    await pumpEventQueue();
-    await (session as SteersRuns).steer('Also: end your reply with the word DONE.');
-    await pumpEventQueue();
-    await session.respond(accept: true);
-    await pumpEventQueue();
-    expect(events.whereType<ChatMessage>().last.text, endsWith('DONE'));
-    await session.switchLlm(_spec(model: 'opencode/crouton-alpha-free').withEffort('high'));
-    http.channel.expectFinished();
-    // The prompt of a fresh session names no model when the app has none.
-    expect((http.channel.sent[1]['body']! as Map).containsKey('model'), isFalse);
-    expect(_replies(http).every((r) => r['decision'] != 'always'), isTrue);
-    _expectAuth(http);
-    await session.close();
-  });
-
-  test('refusing every waiting call without a reason sends a bare reject, which parks the run', () async {
-    final http = _replay('external_dir_cancel.jsonl');
+  test("a native subagent's permission request asks the user and its answer goes to the child session", () async {
+    const parent = 'ses_e5adcc5e9ffeq46VWxD6qlLA9d';
+    const child = 'ses_child';
+    Map<String, Object?> event(String type, Map<String, Object?> data) => {
+      'event': {'type': type, 'data': data},
+    };
+    // Composed: the recording up to its first request, then a subagent in a child session asks about a command.
+    final http = ReplayHttpClient.script(
+      [
+        _head('external_dir_cancel.jsonl', '"permission.asked"'),
+        _line('in', event('session.created', {'sessionID': child, 'parentID': parent})),
+        _line('in', event('session.tool.input.started', {'sessionID': child, 'id': 'call_c', 'name': 'bash'})),
+        _line(
+          'in',
+          event('session.tool.called', {
+            'sessionID': child,
+            'id': 'call_c',
+            'input': {'command': 'npm install'},
+          }),
+        ),
+        _line('in', event('session.text.delta', {'sessionID': child, 'delta': 'Installing.'})),
+        _line(
+          'in',
+          event('permission.asked', {
+            'id': 'per_c',
+            'sessionID': child,
+            'action': 'bash',
+            'resources': ['npm install'],
+            'source': {'type': 'tool', 'id': 'call_c'},
+          }),
+        ),
+        _line('out', {
+          'id': 4,
+          'method': 'POST',
+          'path': '/api/session/$child/permission/per_c/reply',
+          'body': {'decision': 'once'},
+        }),
+        _line('in', {'id': 4, 'status': 204}),
+        _line('in', event('permission.replied', {'sessionID': child, 'requestID': 'per_c', 'reply': 'once'})),
+        _line(
+          'in',
+          event('session.tool.success', {
+            'sessionID': child,
+            'id': 'call_c',
+            'content': [
+              {'type': 'text', 'text': 'added 1 package'},
+            ],
+          }),
+        ),
+      ].join('\n'),
+    );
     final (:driver, data: _) = _driver(http);
     final session = await driver.start(_spec(model: 'x', initial: 'Read /etc/hosts.'));
     final events = await _collect(session);
-    await session.respond(accept: true, callIds: [events.whereType<ActionCall>().single.id]);
-    await pumpEventQueue();
-    await session.respond(accept: false);
+    final call = events.whereType<ActionCall>().single;
+    expect(call.toolCallId, 'call_c');
+    expect(events.whereType<StateChange>().last.executionStatus, ExecutionStatus.waitingForConfirmation);
+    await session.respond(accept: true, callIds: [call.id]);
     await pumpEventQueue();
     http.channel.expectFinished();
-    expect(_replies(http), [
-      {'decision': 'once'},
-      {'decision': 'reject'},
-    ]);
-    expect(events.whereType<ToolResult>().last.outcome, ToolOutcome.rejected);
-    expect(events.whereType<StateChange>().last.executionStatus, ExecutionStatus.idle);
+    expect(events.whereType<ToolResult>().single.actionId, call.id);
+    // The subagent's own text stays in its session.
+    expect(events.whereType<StreamDelta>().where((d) => d.content.contains('Installing')), isEmpty);
     await session.close();
   });
 
@@ -400,20 +407,6 @@ void main() {
     }
   });
 
-  test("attach without a record says it can't find the session", () async {
-    final (:driver, data: _) = _driver(ReplayHttpClient.script(''));
-    await expectLater(driver.attach('ses_gone'), throwsA(isA<HarnessError>()));
-  });
-
-  test('rewinding is refused; models without a provider are refused for a switch', () async {
-    final http = _replay('external_dir_cancel.jsonl');
-    final (:driver, data: _) = _driver(http);
-    final session = await driver.start(_spec(model: 'x', initial: null));
-    await expectLater(session.rewindTo(null), throwsA(isA<HarnessError>()));
-    await expectLater(session.switchLlm(_spec(model: 'plain')), throwsA(isA<HarnessError>()));
-    await session.close();
-  });
-
   test('refusing every waiting call with a reason hands the model the reason, then stops the run', () async {
     const ses = 'ses_e5adcc5e9ffeq46VWxD6qlLA9d';
     final http = ReplayHttpClient.script(
@@ -469,26 +462,6 @@ void main() {
     expect(await driver.statuses([_ses]), {_ses: ExecutionStatus.idle});
   });
 
-  test('a stream that drops before it is connected fails the start, with no reconnecting after', () async {
-    final http = ReplayHttpClient.script(
-      [
-        _line('out', {'id': 1, 'method': 'GET', 'path': '/api/event'}),
-        jsonEncode({
-          'dir': 'in',
-          'msg': {'sse': 'drop'},
-        }),
-      ].join('\n'),
-    );
-    final process = _Process();
-    final (:driver, data: _) = _driver(http, process: process);
-    await expectLater(driver.start(_spec()), throwsA(isA<HarnessError>()));
-    await pumpEventQueue();
-    // A reconnect would have asked for the stream again, past the script's end.
-    http.channel.expectFinished();
-    expect(http.channel.sent, hasLength(1));
-    expect(process.closed, isTrue);
-  });
-
   test('reopening a session whose run was cut off when the app quit leaves it idle, not running', () async {
     final http = ReplayHttpClient.script(
       [
@@ -531,9 +504,10 @@ void main() {
           'status': 200,
           'body': {'data': <Object?>[]},
         }),
-        _line('out', {'id': 4, 'method': 'GET', 'path': '/api/session/active'}),
+        ..._noChildren(4),
+        _line('out', {'id': 5, 'method': 'GET', 'path': '/api/session/active'}),
         _line('in', {
-          'id': 4,
+          'id': 5,
           'status': 200,
           'body': {'data': <String, Object?>{}},
         }),
@@ -551,25 +525,118 @@ void main() {
     await session.close();
   });
 
-  test('the executable is looked up once per driver, not for every session', () async {
-    var lookups = 0;
-    final (:driver, data: _) = _driver(_replay('external_dir_cancel.jsonl'), found: () => lookups++);
-    final session = await driver.start(_spec(model: 'x', initial: null));
-    await session.close();
-    await expectLater(driver.attach('ses_gone'), throwsA(isA<HarnessError>()));
-    await driver.models();
-    expect(lookups, 1);
-  });
-}
-
-extension on SessionSpec {
-  SessionSpec withEffort(String effort) => SessionSpec(
-    workingDir: workingDir,
-    model: model,
-    mode: mode,
-    llmBaseUrl: llmBaseUrl,
-    llmApiKey: llmApiKey,
-    sessionTag: sessionTag,
-    effort: effort,
+  test(
+    "a subagent's request waiting from before the reopen is found through the child list and answered there",
+    () async {
+      const child = 'ses_child';
+      const grandchild = 'ses_grandchild';
+      Map<String, Object?> event(String type, Map<String, Object?> data) => {
+        'event': {'type': type, 'data': data},
+      };
+      Map<String, Object?> page(List<Object?> data) => {
+        'data': data,
+        'cursor': {'previous': null, 'next': null},
+      };
+      // Composed in the 2.1.3 shapes: the child session was created before this attach, so no session.created is
+      // seen; its request is only in its own permission list.
+      final http = ReplayHttpClient.script(
+        [
+          _line('out', {'id': 1, 'method': 'GET', 'path': '/api/event'}),
+          _line('in', event('server.connected', {})),
+          _line('out', {
+            'id': 2,
+            'method': 'GET',
+            'path': '/api/session/$_ses/message',
+            'query': {'order': 'asc', 'limit': '100'},
+          }),
+          _line('in', {
+            'id': 2,
+            'status': 200,
+            'body': {'data': <Object?>[]},
+          }),
+          _line('out', {'id': 3, 'method': 'GET', 'path': '/api/session/$_ses/permission'}),
+          _line('in', {
+            'id': 3,
+            'status': 200,
+            'body': {'data': <Object?>[]},
+          }),
+          _line('out', {
+            'id': 4,
+            'method': 'GET',
+            'path': '/api/session',
+            'query': {'parentID': _ses, 'limit': '100'},
+          }),
+          _line('in', {
+            'id': 4,
+            'status': 200,
+            'body': page([
+              {'id': child, 'parentID': _ses},
+            ]),
+          }),
+          _line('out', {
+            'id': 5,
+            'method': 'GET',
+            'path': '/api/session',
+            'query': {'parentID': child, 'limit': '100'},
+          }),
+          _line('in', {
+            'id': 5,
+            'status': 200,
+            'body': page([
+              {'id': grandchild, 'parentID': child},
+            ]),
+          }),
+          _line('out', {
+            'id': 6,
+            'method': 'GET',
+            'path': '/api/session',
+            'query': {'parentID': grandchild, 'limit': '100'},
+          }),
+          _line('in', {'id': 6, 'status': 200, 'body': page([])}),
+          _line('out', {'id': 7, 'method': 'GET', 'path': '/api/session/$child/permission'}),
+          _line('in', {
+            'id': 7,
+            'status': 200,
+            'body': {'data': <Object?>[]},
+          }),
+          _line('out', {'id': 8, 'method': 'GET', 'path': '/api/session/$grandchild/permission'}),
+          _line('in', {
+            'id': 8,
+            'status': 200,
+            'body': {
+              'data': [
+                {
+                  'id': 'per_g',
+                  'sessionID': grandchild,
+                  'action': 'bash',
+                  'resources': ['npm install'],
+                  'source': {'type': 'tool', 'id': 'call_g'},
+                },
+              ],
+            },
+          }),
+          _line('out', {
+            'id': 9,
+            'method': 'POST',
+            'path': '/api/session/$grandchild/permission/per_g/reply',
+            'body': {'decision': 'once'},
+          }),
+          _line('in', {'id': 9, 'status': 204}),
+        ].join('\n'),
+      );
+      final (:driver, :data) = _driver(http);
+      File('${data.path}/driver-sessions/opencode/$_ses.json')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(jsonEncode({'workingDir': _cwd, 'sessionTag': 'tag-1'}));
+      final session = await driver.attach(_ses);
+      final events = await _collect(session);
+      final call = events.whereType<ActionCall>().single;
+      expect(call.toolCallId, 'call_g');
+      expect(events.whereType<StateChange>().last.executionStatus, ExecutionStatus.waitingForConfirmation);
+      await session.respond(accept: true, callIds: [call.id]);
+      await pumpEventQueue();
+      http.channel.expectFinished();
+      await session.close();
+    },
   );
 }

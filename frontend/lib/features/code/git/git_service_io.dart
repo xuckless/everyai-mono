@@ -1,13 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../../core/process/supervisor.dart';
+import '../drivers/short_run.dart';
 import 'git_env.dart';
 import 'git_guard.dart';
 import 'git_models.dart';
-import 'git_service.dart' show GitError;
+import 'git_service.dart' show BaseMoved, GitError;
 
 export 'repo_check_io.dart' show checkRepo;
 
@@ -28,35 +31,132 @@ Future<String> _devNull(String dir) async => Platform.isWindows && await _inside
 /// The one place EveryAI starts git (and the few programs next to it) for [dir] (`-C`'s, unless given): on this
 /// computer, or for a folder inside an environment through its bridge, with the host paths among [args] and [env]'s
 /// values (`GIT_INDEX_FILE`) as it sees them.
+///
+/// Through the supervisor, bounded ([gitTimeout]): a git that hangs (a credential prompt, a lock, a dead network) is
+/// stopped, verified, with what it started, and the call throws a [GitError] saying so. A git that can't start throws
+/// a [ProcessException], as before. [stdin] is written to it; [stdoutEncoding] null gives stdout as bytes.
 Future<ProcessResult> _proc(
   List<String> args, {
   String exe = 'git',
   String? dir,
   Map<String, String>? env,
   Encoding? stdoutEncoding = systemEncoding,
+  String? stdin,
 }) async {
   final cmd = await _command(exe, args, dir: dir, env: env);
-  return Process.run(cmd.exe, cmd.args, environment: cmd.env, stdoutEncoding: stdoutEncoding);
+  final r = await runShort(
+    cmd.exe,
+    cmd.args,
+    timeout: exe == 'git' ? gitTimeout(args) : const Duration(minutes: 1),
+    env: cmd.env ?? const {},
+    owner: const ProbeOwner('git'),
+    stdin: stdin,
+    encoding: stdoutEncoding ?? systemEncoding,
+    stderrEncoding: systemEncoding,
+    label: '$exe ${gitSubcommand(args) ?? ''}'.trim(),
+  );
+  return _result(
+    exe == 'git' ? 'git ${gitSubcommand(args) ?? ''}'.trim() : exe,
+    exe,
+    args,
+    r,
+    bytes: stdoutEncoding == null,
+  );
 }
 
-/// [_proc] for a process the caller feeds on stdin; [env] (`GIT_INDEX_FILE`, the author) is mapped like [_proc]'s.
-Future<Process> _start(List<String> args, {Map<String, String>? env}) async {
-  final cmd = await _command('git', args, env: env);
-  return Process.start(cmd.exe, cmd.args, environment: cmd.env);
+/// [r] as `Process.run` gave it; a run that was stopped (time out, cancel) throws a [GitError], one that couldn't
+/// start a [ProcessException] (callers read that as "not installed").
+ProcessResult _result(String what, String exe, List<String> args, RunResult r, {bool bytes = false}) {
+  switch (r) {
+    case Finished(:final code):
+      return ProcessResult(0, code, bytes ? r.stdoutBytes : r.stdout, r.stderr);
+    case TimedOut(:final kill) || Cancelled(:final kill):
+      logStop(what, kill);
+      throw GitError(runProblem(what, r)!);
+    case StartFailed(:final error) || Refused(reason: final error):
+      throw ProcessException(exe, args, error);
+  }
+}
+
+/// The git subcommand in [args] (past `-C dir`, `-c k=v` and other options before it), or null.
+String? gitSubcommand(List<String> args) {
+  for (var i = 0; i < args.length; i++) {
+    final a = args[i];
+    if (const {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path'}.contains(a)) {
+      i++;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    return a;
+  }
+  return null;
+}
+
+/// How long a git call may run before it is stopped: what talks to a remote or checks out a whole tree (a worktree
+/// of a big repository, a checkout, a merge) 10 minutes, what walks or writes the working tree 3, the rest (refs,
+/// config, rev-parse) 1.
+Duration gitTimeout(List<String> args) => switch (gitSubcommand(args)) {
+  'fetch' ||
+  'pull' ||
+  'push' ||
+  'clone' ||
+  'ls-remote' ||
+  'submodule' ||
+  'lfs' ||
+  'worktree' ||
+  'checkout' ||
+  'read-tree' ||
+  'merge' => const Duration(minutes: 10),
+  'add' ||
+  'diff' ||
+  'show' ||
+  'status' ||
+  'clean' ||
+  'restore' ||
+  'write-tree' ||
+  'apply' ||
+  'merge-tree' ||
+  'merge-file' ||
+  'rebase' ||
+  'switch' ||
+  'commit' ||
+  'commit-tree' ||
+  'log' ||
+  'stash' ||
+  'reset' ||
+  'check-ignore' ||
+  'init' => const Duration(minutes: 3),
+  _ => const Duration(minutes: 1),
+};
+
+/// How long a `gh` call may run (it talks to GitHub).
+const ghTimeout = Duration(minutes: 3);
+
+/// `gh` [args] in [dir], bounded ([ghTimeout]); see [_result].
+Future<ProcessResult> _gh(List<String> args, {String? dir, Map<String, String>? env}) async {
+  final r = await runShort(
+    'gh',
+    args,
+    timeout: ghTimeout,
+    cwd: dir,
+    env: env ?? const {},
+    owner: const ProbeOwner('gh'),
+    encoding: systemEncoding,
+    label: 'gh ${args.take(2).join(' ')}',
+  );
+  return _result('gh ${args.take(2).join(' ')}', 'gh', args, r);
 }
 
 /// Runs guarded git [args] in [dir] with [input] on stdin; throws a [GitError] when it fails.
 Future<String> _piped(String dir, List<String> args, String input, {Map<String, String>? env}) async {
-  final p = await _start(await guardedArgs(dir, args, env: env), env: env);
-  p.stdin.write(input);
-  await p.stdin.close();
-  final (out, err, code) = await (
-    p.stdout.transform(utf8.decoder).join(),
-    p.stderr.transform(utf8.decoder).join(),
-    p.exitCode,
-  ).wait;
-  if (code != 0) throw GitError('git ${args.first}: ${err.trim()}');
-  return out;
+  final res = await _proc(
+    await guardedArgs(dir, args, env: env),
+    env: env,
+    stdin: input,
+    stdoutEncoding: utf8,
+  );
+  if (res.exitCode != 0) throw GitError('git ${args.first}: ${'${res.stderr}'.trim()}');
+  return '${res.stdout}';
 }
 
 /// What [_proc] starts for [exe] [args] (tests).
@@ -92,8 +192,11 @@ Future<({String exe, List<String> args, Map<String, String>? env})> _command(
   return (exe: w.executable, args: w.args, env: w.environment);
 }
 
-/// The repository's guard for [dir]: [guardFlags] plus [repoGuard]'s overrides, and its refusal.
-Future<({List<String> args, String? refusal})> _guard(String dir, {Map<String, String>? env}) async {
+/// The repository's guard for [dir]: [guardFlags] plus [repoGuard]'s overrides, its refusal and its block.
+Future<({List<String> fixed, List<String> args, List<GitSetting> config, String? refusal, String? block})> _guard(
+  String dir, {
+  Map<String, String>? env,
+}) async {
   final fixed = guardFlags(await _devNull(dir));
   final res = await _proc(['-C', dir, ...fixed, 'config', '--list', '--show-scope', '-z'], env: env);
   if (res.exitCode != 0) {
@@ -103,7 +206,13 @@ Future<({List<String> args, String? refusal})> _guard(String dir, {Map<String, S
     throw GitError('git config: $err');
   }
   final guard = repoGuard(parseConfigList('${res.stdout}'));
-  return (args: [...fixed, ...guard.args], refusal: guard.refusal);
+  return (
+    fixed: fixed,
+    args: [...fixed, ...guard.args],
+    config: guard.config,
+    refusal: guard.refusal,
+    block: guard.block,
+  );
 }
 
 /// The full argument list for an EveryAI git call in [dir]: [guardFlags], the overrides for programs the
@@ -116,6 +225,7 @@ Future<List<String>> guardedArgs(String dir, List<String> args, {Map<String, Str
   ];
   if (_plain.contains(cmd)) return ['-C', dir, ...guardFlags(await _devNull(dir)), ...call];
   final guard = await _guard(dir, env: env);
+  if (guard.block case final why?) throw GitError(why);
   if (guard.refusal case final why? when storesFiles(cmd)) throw GitError(why);
   return ['-C', dir, ...guard.args, ...call];
 }
@@ -129,13 +239,15 @@ Future<ProcessResult> runGit(String dir, List<String> args, {Map<String, String>
 /// config only [guardFlags] are in it.
 Future<Map<String, String>> guardedEnv(String dir, {Map<String, String>? base}) async {
   final env = base ?? Platform.environment;
-  List<String> args;
+  final count = int.tryParse(env['GIT_CONFIG_COUNT'] ?? '') ?? 0;
   try {
-    args = (await _guard(dir, env: env)).args;
+    final guard = await _guard(dir, env: env);
+    // The flags as before; the repository's overrides as pairs, so a key with '=' in it still reaches git.
+    final fixed = configEnv(guard.fixed, count: count);
+    return {...env, ...fixed, ...configEnvOf(guard.config, count: int.parse(fixed['GIT_CONFIG_COUNT']!))};
   } on Object {
-    args = guardFlags(Platform.isWindows ? 'NUL' : '/dev/null');
+    return {...env, ...configEnv(guardFlags(Platform.isWindows ? 'NUL' : '/dev/null'), count: count)};
   }
-  return {...env, ...configEnv(args, count: int.tryParse(env['GIT_CONFIG_COUNT'] ?? '') ?? 0)};
 }
 
 Future<ProcessResult> _git(String dir, List<String> args, {Map<String, String>? env, bool check = true}) async {
@@ -204,18 +316,44 @@ Future<bool> hasCommits(String repoRoot) async {
   }
 }
 
+/// `git worktree add -q [args]` making [path] (and [branch] when given). When it fails (stopped by its time limit or
+/// a cancel, or refused) and left a half-made worktree at a [path] that wasn't there before, that worktree goes
+/// again (and [branch], when this call made it), best effort and logged, so a retry doesn't hit "already exists".
+Future<void> _worktreeAdd(String repo, String path, List<String> args, {String? branch}) async {
+  final pathWasFree = FileSystemEntity.typeSync(path, followLinks: false) == FileSystemEntityType.notFound;
+  final branchWasFree =
+      branch != null &&
+      (await _git(repo, ['rev-parse', '--verify', '--quiet', 'refs/heads/$branch'], check: false)).exitCode != 0;
+  try {
+    await _git(repo, ['worktree', 'add', '-q', ...args]);
+  } on Object catch (e) {
+    if (!pathWasFree) rethrow;
+    debugPrint('git worktree add $path failed ($e); removing what it left.');
+    try {
+      final removed = await _git(repo, ['worktree', 'remove', '--force', path], check: false);
+      if (removed.exitCode != 0 && Directory(path).existsSync()) await Directory(path).delete(recursive: true);
+      await _git(repo, ['worktree', 'prune'], check: false);
+      if (branchWasFree) await _git(repo, ['branch', '-D', branch], check: false);
+    } on Object catch (c) {
+      debugPrint('git worktree add $path: the half-made worktree could not be removed ($c).');
+    }
+    rethrow;
+  }
+}
+
 Future<SessionWorktree> createWorktree({
   required String repoRoot,
   required String slug,
   required String worktreesDir,
   required String hooksDir,
+  String? from,
 }) async {
   final baseBranch = await _out(repoRoot, ['branch', '--show-current']);
-  final baseCommit = await _out(repoRoot, ['rev-parse', 'HEAD']);
+  final baseCommit = from ?? await _out(repoRoot, ['rev-parse', 'HEAD']);
   final path = '$worktreesDir/$slug';
   final branch = 'everyai/$slug';
   await Directory(worktreesDir).create(recursive: true);
-  await _git(repoRoot, ['worktree', 'add', '-q', '-b', branch, path, baseCommit]);
+  await _worktreeAdd(repoRoot, path, ['-b', branch, path, baseCommit], branch: branch);
   final w = SessionWorktree(
     repoRoot: repoRoot,
     path: path,
@@ -332,6 +470,21 @@ Future<List<FileDiff>> diff(SessionWorktree w) => _withSnapshot(w, (env) async {
   return parseUnifiedDiff('${res.stdout}');
 });
 
+/// What a fork changed in its own worktree since its base, uncommitted work included; the dependency folders it
+/// borrows from its parent are left out.
+Future<List<FileDiff>> forkDiff(ForkCopy copy) async {
+  final tmp = await Directory.systemTemp.createTemp('everyai-index');
+  final env = {'GIT_INDEX_FILE': '${tmp.path}/index'};
+  try {
+    await _git(copy.root, ['read-tree', 'HEAD'], env: env);
+    await _git(copy.root, ['add', '-A', '--', '.', for (final l in copy.links) ':(exclude)$l'], env: env);
+    final res = await _git(copy.root, ['diff', '--cached', '-M', '--no-color', copy.base], env: env);
+    return parseUnifiedDiff('${res.stdout}');
+  } finally {
+    await tmp.delete(recursive: true);
+  }
+}
+
 Future<List<FileDiff>> uncommittedDiff(SessionWorktree w) => _withSnapshot(w, (env) async {
   final res = await _git(w.path, ['diff', '--cached', '-M', '--no-color', 'HEAD'], env: env);
   return parseUnifiedDiff('${res.stdout}');
@@ -356,11 +509,10 @@ Future<String> headCommit(SessionWorktree w) => _out(w.path, ['rev-parse', 'HEAD
 
 Future<BranchPr?> prFor(SessionWorktree w) async {
   try {
-    final res = await Process.run(
-      'gh',
+    final res = await _gh(
       ['pr', 'view', w.branch, '--json', 'number,url,state,headRefOid'],
-      workingDirectory: w.path,
-      environment: await guardedEnv(w.path),
+      dir: w.path,
+      env: await guardedEnv(w.path),
     );
     // Non-zero: no pull request for the branch, no remote, or gh isn't signed in.
     return res.exitCode == 0 ? parsePrView('${res.stdout}') : null;
@@ -369,11 +521,95 @@ Future<BranchPr?> prFor(SessionWorktree w) async {
   }
 }
 
+Future<PrStatus?> prStatus(String dir, String target) async {
+  if (target.isEmpty || target.startsWith('-')) return null;
+  if (!Directory(dir).existsSync()) throw GitError("The session's folder is gone: $dir");
+  final ProcessResult res;
+  try {
+    res = await _gh(['pr', 'view', target, '--json', prStatusFields], dir: dir, env: await guardedEnv(dir));
+  } on ProcessException catch (e) {
+    throw GitError("Couldn't run gh: ${e.message}");
+  }
+  if (res.exitCode == 0) {
+    return parsePrStatus('${res.stdout}') ?? (throw const GitError("gh's answer couldn't be read."));
+  }
+  // No pull request is an answer; a network, rate-limit or sign-in failure is not.
+  final err = '${res.stderr}';
+  if (ghSaysNoPr(err)) return null;
+  throw GitError("Couldn't ask GitHub: ${err.trim()}");
+}
+
+Future<PrMergeMethod> prMergeMethod(String dir, PrStatus pr) async {
+  try {
+    final repo = await _gh(
+      [
+        'repo',
+        'view',
+        if (pr.repo.isNotEmpty) pr.repo,
+        '--json',
+        'mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed',
+      ],
+      dir: Directory(dir).existsSync() ? dir : null,
+      env: await guardedEnv(dir),
+    );
+    return prMergeMethodOf(repo.exitCode == 0 ? '${repo.stdout}' : '');
+  } on ProcessException {
+    return PrMergeMethod.squash;
+  } on GitError catch (e) {
+    // gh didn't answer in time (stopped): squash, the default, as when it can't be asked.
+    debugPrint('EveryAI git: ${e.message}; merging with squash.');
+    return PrMergeMethod.squash;
+  }
+}
+
+Future<String?> prMergeBlocker(String dir, PrStatus pr) async {
+  if (!Directory(dir).existsSync()) return "The session's folder is gone, so what it holds can't be checked.";
+  try {
+    if (await _out(dir, ['status', '--porcelain']) case final dirty when dirty.isNotEmpty) {
+      return "The session has changes that aren't committed and pushed. Commit and push them first.";
+    }
+    final head = await _out(dir, ['rev-parse', 'HEAD']);
+    if (pr.head.isNotEmpty && head != pr.head) {
+      return "The session isn't at the pull request's latest commit (it has commits that aren't pushed, or GitHub "
+          'has newer ones). Push or pull first.';
+    }
+  } on Object catch (e) {
+    return "Couldn't check the session's folder: $e";
+  }
+  return null;
+}
+
+Future<void> mergePr(String dir, PrStatus pr, PrMergeMethod method) async {
+  if (!Directory(dir).existsSync()) throw GitError("The session's folder is gone: $dir");
+  final ProcessResult res;
+  try {
+    res = await _gh(
+      [
+        'pr',
+        'merge',
+        '${pr.number}',
+        method.flag,
+        // Only the commit the user saw: GitHub refuses when the branch moved since.
+        if (pr.head.isNotEmpty) ...['--match-head-commit', pr.head],
+        if (pr.repo.isNotEmpty) ...['--repo', pr.repo],
+      ],
+      dir: dir,
+      env: await guardedEnv(dir),
+    );
+  } on ProcessException {
+    throw const GitError('Merging needs the GitHub CLI: install gh and run `gh auth login`.');
+  }
+  if (res.exitCode != 0) throw GitError("Couldn't merge #${pr.number}: ${'${res.stderr}'.trim()}");
+}
+
 Future<bool> ghReady(String dir) async {
   try {
-    final res = await Process.run('gh', ['auth', 'status'], workingDirectory: dir);
+    final res = await _gh(['auth', 'status', '--hostname', 'github.com'], dir: dir);
     return res.exitCode == 0;
   } on ProcessException {
+    return false;
+  } on GitError catch (e) {
+    debugPrint('EveryAI git: ${e.message}; counted as not signed in.');
     return false;
   }
 }
@@ -381,27 +617,31 @@ Future<bool> ghReady(String dir) async {
 Future<Set<String>> ignoredAmong(String dir, List<String> paths) async {
   if (paths.isEmpty) return const {};
   try {
-    final p = await _start(await guardedArgs(dir, ['check-ignore', '--stdin', '-z']));
-    p.stdin.write('${paths.join('\x00')}\x00');
-    await p.stdin.close();
-    final (out, _, code) = await (p.stdout.transform(utf8.decoder).join(), p.stderr.drain<void>(), p.exitCode).wait;
+    final res = await _proc(
+      await guardedArgs(dir, ['check-ignore', '--stdin', '-z']),
+      stdin: '${paths.join('\x00')}\x00',
+      stdoutEncoding: utf8,
+    );
     // 1: none ignored; 128: not a repository.
-    if (code != 0) return const {};
+    if (res.exitCode != 0) return const {};
     return {
-      for (final path in out.split('\x00'))
+      for (final path in '${res.stdout}'.split('\x00'))
         if (path.isNotEmpty) path,
     };
-  } on Object {
+  } on Object catch (e) {
+    // Shown as not ignored; the log says why.
+    debugPrint('EveryAI git: check-ignore in $dir failed: $e');
     return const {};
   }
 }
 
 Future<void> revertHunk(SessionWorktree w, FileDiff file, int hunk) async {
-  final p = await _start(await guardedArgs(w.path, ['apply', '-R', '--whitespace=nowarn', '-']));
-  p.stdin.write(file.patchFor(hunk));
-  await p.stdin.close();
-  final err = await p.stderr.transform(utf8.decoder).join();
-  if (await p.exitCode != 0) throw GitError("Couldn't revert that change: ${err.trim()}");
+  final res = await _proc(
+    await guardedArgs(w.path, ['apply', '-R', '--whitespace=nowarn', '-']),
+    stdin: file.patchFor(hunk),
+    stdoutEncoding: utf8,
+  );
+  if (res.exitCode != 0) throw GitError("Couldn't revert that change: ${'${res.stderr}'.trim()}");
 }
 
 /// Stages [paths] (everything when null).
@@ -496,6 +736,16 @@ Future<String> checkpoint(SessionWorktree w, int turn) => _withSnapshot(w, (env)
   return ref;
 });
 
+/// A commit of everything in [w]'s folder now (uncommitted and untracked work too, ignored files not), on top of its
+/// HEAD, kept under `refs/everyai/<slug>/handoff` so it isn't collected. A task that waits on this one starts from it.
+/// [w]'s own branch, index and files are left as they are.
+Future<String> handoffCommit(SessionWorktree w) => _withSnapshot(w, (env) async {
+  final tree = await _out(w.path, ['write-tree'], env: env);
+  final sha = await _out(w.path, ['commit-tree', tree, '-p', 'HEAD', '-m', 'EveryAI: work of ${w.slug}, handed on']);
+  await _git(w.path, ['update-ref', 'refs/everyai/${w.slug}/handoff', sha]);
+  return sha;
+});
+
 Future<void> restoreCheckpoint(SessionWorktree w, String ref) async {
   // Nothing is touched without a checkpoint to restore from: cleaning first
   // would delete untracked files and then have nothing to put back.
@@ -515,7 +765,10 @@ Future<({int ahead, int behind})> aheadBehind(SessionWorktree w) async {
   return (ahead: ahead, behind: behind);
 }
 
-Future<String> squashMerge(SessionWorktree w, String message) async {
+/// Fast-forwards the base branch in the main checkout to [sha], the commit the user confirmed, which must be one
+/// commit on top of it. Returns the merged commit. Nothing merges when the base moved (not a fast forward):
+/// [BaseMoved]; any other failure is a [GitError] with git's own words.
+Future<String> fastForwardMerge(SessionWorktree w, String sha) async {
   final dirty = await _out(w.repoRoot, ['status', '--porcelain', '--untracked-files=no']);
   if (dirty.isNotEmpty) {
     throw const GitError('Your main checkout has uncommitted changes. Commit or stash them, then merge again.');
@@ -524,12 +777,24 @@ Future<String> squashMerge(SessionWorktree w, String message) async {
   if (current != w.baseBranch) {
     throw GitError('Your main checkout is on $current. Switch it to ${w.baseBranch} to merge this session.');
   }
-  await commitAll(w, message);
-  await _git(w.repoRoot, ['merge', '--squash', '-q', w.branch]);
-  final staged = await _git(w.repoRoot, ['diff', '--cached', '--quiet'], check: false);
-  if (staged.exitCode == 0) throw const GitError('There is nothing to merge: the session made no changes.');
-  await _git(w.repoRoot, ['commit', '-q', '-m', stripBranding(message)]);
+  final onTop = await _git(w.repoRoot, ['merge-base', '--is-ancestor', w.baseBranch, sha], check: false);
+  if (onTop.exitCode != 0) throw const BaseMoved();
+  if (await _out(w.repoRoot, ['rev-list', '--count', '${w.baseBranch}..$sha']) != '1') {
+    throw GitError('The commit to merge is no longer one commit on top of ${w.baseBranch}. Press Merge again.');
+  }
+  final res = await _git(w.repoRoot, ['merge', '--ff-only', '-q', sha], check: false);
+  if (res.exitCode != 0) {
+    final why = '${res.stderr}'.trim();
+    throw GitError(why.isEmpty ? "git couldn't fast-forward ${w.baseBranch}." : why);
+  }
   return _out(w.repoRoot, ['rev-parse', 'HEAD']);
+}
+
+/// The session worktree's newest commit and its subject: what Merge would put on the base.
+Future<({String sha, String subject})> mergeCandidate(SessionWorktree w) async {
+  final out = await _out(w.path, ['log', '-1', '--format=%H%n%s']);
+  final [sha, ...subject] = out.split('\n');
+  return (sha: sha, subject: subject.join('\n'));
 }
 
 /// Pushes the session branch. Not to a folder on this computer: git runs that repository's own hooks (and a
@@ -558,8 +823,7 @@ Future<void> push(SessionWorktree w) async {
 Future<String> createPr(SessionWorktree w, {required String title, required String body}) async {
   final ProcessResult res;
   try {
-    res = await Process.run(
-      'gh',
+    res = await _gh(
       [
         'pr',
         'create',
@@ -573,8 +837,8 @@ Future<String> createPr(SessionWorktree w, {required String title, required Stri
         body,
         // gh runs git itself (status, remotes): the same guard reaches it through the environment.
       ],
-      workingDirectory: w.path,
-      environment: await guardedEnv(w.path),
+      dir: w.path,
+      env: await guardedEnv(w.path),
     );
   } on ProcessException {
     throw const GitError('Creating a pull request needs the GitHub CLI: install gh and run `gh auth login`.');
@@ -613,7 +877,7 @@ Future<ForkCopy?> forkCopy(String dir, {required String worktreesDir, required S
   ])).trim();
   final wt = '$worktreesDir/$slug';
   await Directory(worktreesDir).create(recursive: true);
-  await _git(root, ['worktree', 'add', '-q', '--detach', wt, base]);
+  await _worktreeAdd(root, wt, ['--detach', wt, base]);
   // Asked of git: [dir] may reach the repository through a symlink.
   var rel = (await _out(dir, ['rev-parse', '--show-prefix'])).trim();
   if (rel.endsWith('/')) rel = rel.substring(0, rel.length - 1);
@@ -718,6 +982,50 @@ Future<ForkMerge> mergeFork(ForkCopy copy, {required String slug, bool merge = t
   }
   await _git(copy.repoRoot, ['worktree', 'remove', '--force', wt], check: false);
   return (merged: merged, conflicts: conflicts, ref: ref);
+}
+
+/// The fork worktrees in [forksDir] that no session holds ([held]: their roots), each with its repository ('' when
+/// git can't tell any more) and whether it has work of its own: uncommitted changes (the borrowed dependency links
+/// aside) or commits past its base.
+Future<List<OrphanFork>> orphanForks(String forksDir, Set<String> held) async {
+  final dir = Directory(forksDir);
+  if (!dir.existsSync()) return const [];
+  final out = <OrphanFork>[];
+  // Compared spelled the same way: listSync joins with the platform's separator, sessions store '/'.
+  final heldPaths = {for (final h in held) p.canonicalize(h)};
+  for (final d in dir.listSync().whereType<Directory>()) {
+    if (heldPaths.contains(p.canonicalize(d.path))) continue;
+    final common = await _git(d.path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], check: false);
+    if (common.exitCode != 0) {
+      // Its repository can't be reached (an unmounted disk, a moved project): what it holds can't be told, so it is
+      // kept for the user to remove.
+      out.add((path: d.path, repoRoot: '', unsaved: true));
+      continue;
+    }
+    final repo = File('${common.stdout}'.trim()).parent.path;
+    final status = await _git(d.path, ['status', '--porcelain', '--untracked-files=normal'], check: false);
+    final changes = [
+      for (final line in const LineSplitter().convert('${status.stdout}'))
+        if (line.length > 3 && !_borrowedLink(d.path, line.substring(3).trim().replaceAll(RegExp(r'/$'), ''))) line,
+    ];
+    final subject = await _git(d.path, ['log', '-1', '--format=%s'], check: false);
+    final committed = subject.exitCode == 0 && '${subject.stdout}'.trim() != 'EveryAI fork base';
+    out.add((path: d.path, repoRoot: repo, unsaved: changes.isNotEmpty || committed));
+  }
+  return out;
+}
+
+bool _borrowedLink(String root, String path) =>
+    _borrowed.contains(path.split('/').last) && FileSystemEntity.isLinkSync('$root/$path');
+
+/// Deletes an orphaned fork worktree: git forgets it, then its folder goes.
+Future<void> removeOrphanFork(OrphanFork o) async {
+  if (o.repoRoot.isNotEmpty) {
+    await _git(o.repoRoot, ['worktree', 'remove', '--force', o.path], check: false);
+    await _git(o.repoRoot, ['worktree', 'prune'], check: false);
+  }
+  final d = Directory(o.path);
+  if (d.existsSync()) await d.delete(recursive: true);
 }
 
 // --------------------------------------------------------- landing lanes

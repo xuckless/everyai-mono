@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
+import '../../../../core/config/billing_flag.dart';
+import '../../../../core/motion/motion.dart';
 import '../../../../core/security/untrusted.dart' show withoutUntrustedTags;
 import '../../../../core/theme/every_theme.dart';
 
@@ -607,6 +609,12 @@ class SubagentView extends StatelessWidget {
     final step = item.step;
     final tasks = item.tasks;
     final names = tasks.keys.isEmpty ? ['subagent'] : tasks.keys.toList();
+    // An outside harness's own subagent (Claude Code's Agent, Cursor's and Grok's tasks): one task with a title.
+    final task = item.task;
+    final single = tasks.isEmpty && (task.description.isNotEmpty || task.prompt.isNotEmpty);
+    final title = single
+        ? '${task.title}${task.agent.isEmpty ? '' : ' · ${task.agent}'}'
+        : (step.done ? 'Subagent ${names.join(', ')} finished' : 'Subagent ${names.join(', ')} working…');
     return Container(
       decoration: BoxDecoration(
         border: Border.all(color: theme.border),
@@ -622,13 +630,32 @@ class SubagentView extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  step.done ? 'Subagent ${names.join(', ')} finished' : 'Subagent ${names.join(', ')} working…',
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: theme.type.callout.semibold.tint(theme.text),
                 ),
               ),
+              if (single) ...[
+                Text(switch (step.result?.outcome) {
+                  null => 'Working',
+                  ToolOutcome.ok => 'Done',
+                  ToolOutcome.rejected => 'Refused',
+                  ToolOutcome.error => "Didn't finish",
+                }, style: theme.type.caption.tint(theme.textMuted)),
+                const SizedBox(width: 8),
+              ],
               _StatusDot(step: step),
             ],
           ),
+          if (single && task.prompt.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6, left: 22),
+              child: _Disclosure(
+                title: 'Instructions',
+                child: Text(task.prompt, style: theme.type.callout.tint(theme.textMuted)),
+              ),
+            ),
           for (final e in tasks.entries)
             Padding(
               padding: const EdgeInsets.only(top: 6, left: 22),
@@ -682,12 +709,12 @@ class PlanView extends StatelessWidget {
                         Text(
                           // The harness's own wording of what it is doing, while it does it.
                           t.status == 'in_progress' && t.active.isNotEmpty ? t.active : t.title,
-                          style: theme.type.callout.copyWith(
-                            color: t.status == 'done' ? theme.textMuted : theme.text,
-                            decoration: t.status == 'done' ? TextDecoration.lineThrough : null,
-                            decorationColor: theme.textMuted,
-                            fontWeight: t.status == 'in_progress' ? FontWeight.w600 : FontWeight.w400,
-                          ),
+                          style: (t.status == 'in_progress' ? theme.type.callout.semibold : theme.type.callout)
+                              .copyWith(
+                                color: t.status == 'done' ? theme.textMuted : theme.text,
+                                decoration: t.status == 'done' ? TextDecoration.lineThrough : null,
+                                decorationColor: theme.textMuted,
+                              ),
                         ),
                         if (t.notes.isNotEmpty) Text(t.notes, style: theme.type.caption.tint(theme.textMuted)),
                       ],
@@ -718,7 +745,7 @@ class _TaskMark extends StatelessWidget {
         width: 14,
         height: 14,
         decoration: BoxDecoration(color: theme.success, shape: BoxShape.circle),
-        child: Center(child: AdaptiveIcon(EveryIcon.check, size: 10, color: const Color(0xFFFFFFFF))),
+        child: Center(child: AdaptiveIcon(EveryIcon.check, size: 10, color: theme.onPrimary)),
       ),
       'in_progress' => Container(
         width: 14,
@@ -790,12 +817,14 @@ class _NoticeViewState extends State<NoticeView> {
               ],
               // Out of credits: the two ways on, then Retry (or a new message) resumes.
               if (item.error && isOutOfCredits(item.message)) ...[
-                const SizedBox(width: 8),
-                AdaptiveButton(
-                  label: 'Top up',
-                  emphasis: ButtonEmphasis.secondary,
-                  onPressed: () => showSettings(context, section: SettingsSection.billing),
-                ),
+                if (BillingFlag.enabled) ...[
+                  const SizedBox(width: 8),
+                  AdaptiveButton(
+                    label: 'Top up',
+                    emphasis: ButtonEmphasis.secondary,
+                    onPressed: () => showSettings(context, section: SettingsSection.billing),
+                  ),
+                ],
                 const SizedBox(width: 6),
                 AdaptiveButton(
                   label: 'Use my own key',
@@ -1005,7 +1034,8 @@ class _DisclosureState extends State<_Disclosure> {
                           const SizedBox(width: 4),
                           AnimatedRotation(
                             turns: _isOpen ? 0.25 : 0,
-                            duration: const Duration(milliseconds: 120),
+                            duration: Motion.reduced(context) ? Duration.zero : Motion.swap,
+                            curve: Motion.easeInOut,
                             child: AdaptiveIcon(EveryIcon.chevronRight, size: 11, color: theme.textMuted),
                           ),
                         ],

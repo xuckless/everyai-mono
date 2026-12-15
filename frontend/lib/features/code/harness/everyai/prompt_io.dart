@@ -3,6 +3,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
+import '../../../../core/process/supervisor.dart';
 import '../../../../core/config/version.dart';
 import '../../../../core/security/security_rules.dart';
 import '../../git/git_service_io.dart' show guardedEnv;
@@ -44,6 +47,18 @@ String? familyRules(ModelFamily family) => switch (family) {
   ModelFamily.claude || ModelFamily.other => null,
 };
 
+/// [harnessRules] for small local models (a short window, a few tools): the
+/// same habits in fewer words, so the rules don't crowd out the work.
+const lightHarnessRules = '''
+<HARNESS>
+You are a coding agent in EveryAI Code. The user watches your tool calls and approves some of them.
+- Read a file before you change it. Use edit for changes and write for new files; grep and glob to find things.
+- Use bash for git, builds, tests and running programs. Keep commands short and check their output.
+- Work in small steps: one change, then run the tests or the program to check it.
+- Ask the user (ask_user_question) when the request is unclear; don't guess about anything destructive.
+- When done, say in two or three plain sentences what changed and how you checked it.
+</HARNESS>''';
+
 /// How the EveryAI harness wants the agent to use its tools and talk to the
 /// user. Placed before the persona; written in our own words after the
 /// practice of established coding harnesses.
@@ -66,8 +81,9 @@ and reads your messages between them.
   file unless the user asked for a single file.
 - Check a UI the way the user will use it: click, double-click and type on the real elements (a desktop icon, a
   button), not only by calling the app's own functions, which skips overlays that swallow clicks. Web pages: the
-  browser tool (open, click, type, screenshot, console). Desktop apps you started: the screenshot tool. Look at the
-  picture before you say a UI works. Never quit or kill the user's own apps (their browser, Finder, terminals).
+  browser tool (open, click, type, screenshot, console). Flutter, React Native and Electron apps you started, and
+  any app on an iOS Simulator or Android emulator: the app tool. Other desktop apps you started: the screenshot tool. Look at the picture or the element list before you
+  say a UI works. Never quit or kill the user's own apps (their browser, Finder, terminals).
 
 # Security
 $securityRules
@@ -87,10 +103,14 @@ $securityRules
 - For work with three or more steps, keep a todo_write list and update it as you go: one item in_progress at a time,
   completed as soon as it is.
 - Use web_search and web_fetch for current documentation, unfamiliar error messages and versions.
-- You can look at images: read a png or jpg and you see it. To check a page or UI you built, take a screenshot
-  (headless Chrome `--screenshot`, browser MCP tools if you have them, `screencapture -x` on macOS) and look at it.
-  Browser MCP tools block file: URLs; serve the folder (`python3 -m http.server` in the background) and open
-  http://localhost instead.
+- To check a web page you built, use the browser tool: the user watches the same page live in the Preview tab.
+  Read its element list and act by ref; take a screenshot to see how it looks (if you can view images). Serve the
+  folder (a dev server, or `python3 -m http.server` in the background) and open http://localhost. A Flutter, React
+  Native or Electron app: start it in the background (`flutter run -d <device>`, Metro, Electron with
+  --remote-debugging-port=<free port>), then use the app tool: its element list, tap and type by ref, hot reload, its log.
+  A mobile app: app devices / boot, run it on that simulator or emulator, then app with source "ios" or "android"
+  (taps and swipes as touches).
+  Other desktop apps' windows: screenshot. You can also read a png or jpg and see it.
 
 # When the environment fights back
 A failure that comes from the environment (a module not found right after installing it, a command not found, the
@@ -151,19 +171,30 @@ fi
   try {
     tmp = Directory.systemTemp.createTempSync('everyai-env');
     final file = File('${tmp.path}/probe.sh')..writeAsStringSync(script);
-    final res = await Process.run(
+    // Bounded: a probe that hangs (a slow `git status` on a huge repo) is stopped with what it started, verified.
+    final res = await ProcessSupervisor.instance.runBounded(
       env.shell,
       [file.path.replaceAll('\\', '/')],
+      timeout: const Duration(seconds: 8),
       // Its git calls are EveryAI's own: nothing the repository defines runs (git_guard.dart).
-      environment: await guardedEnv(workingDir, base: env.env),
-      workingDirectory: workingDir,
-    ).timeout(const Duration(seconds: 8));
-    for (final line in (res.stdout as String).split('\n')) {
-      final eq = line.indexOf('=');
-      if (eq > 0) facts[line.substring(0, eq)] = line.substring(eq + 1).trim();
+      env: await guardedEnv(workingDir, base: env.env),
+      cwd: workingDir,
+      owner: const ProbeOwner('environment'),
+      maxOutputBytes: 256 * 1024,
+      label: 'environment probe',
+    );
+    switch (res) {
+      case Finished(:final stdout):
+        for (final line in stdout.split('\n')) {
+          final eq = line.indexOf('=');
+          if (eq > 0) facts[line.substring(0, eq)] = line.substring(eq + 1).trim();
+        }
+      case TimedOut() || Cancelled() || StartFailed() || Refused():
+        // Without the probe the block still names the folder and shell.
+        debugPrint('The environment probe in $workingDir did not finish: $res');
     }
-  } on Object {
-    // Without the probe the block still names the folder and shell.
+  } on FileSystemException catch (e) {
+    debugPrint('The environment probe could not be written: $e');
   } finally {
     try {
       tmp?.deleteSync(recursive: true);

@@ -1,3 +1,7 @@
+export '../../core/format/money.dart' show formatMicros;
+
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -122,27 +126,26 @@ final class BillingSummary {
   double get cacheShare => monthTokens == 0 ? 0 : monthCachedTokens / monthTokens;
 }
 
-/// "$1.23", or "$0.0042" for small amounts.
-String formatMicros(int micros) {
-  final usd = micros / 1e6;
-  if (usd == 0) return r'$0';
-  if (usd.abs() < 0.01) return '\$${usd.toStringAsFixed(4)}';
-  return '\$${usd.toStringAsFixed(2)}';
-}
-
 final billingProvider = AsyncNotifierProvider.autoDispose<BillingController, BillingSummary>(BillingController.new);
 
 class BillingController extends AsyncNotifier<BillingSummary> {
   ApiClient get _api => ref.read(apiClientProvider);
-  bool get _authenticated => !ref.read(appConfigProvider).devSkipAuth;
+  bool get _authenticated => true;
 
   @override
   Future<BillingSummary> build() async =>
       BillingSummary.fromJson(await _api.getJson('v1/billing', authenticated: _authenticated));
 
+  /// Fetches the summary again. A failed reload keeps the summary already shown (the card doesn't vanish).
   Future<void> reload() async {
-    state = await AsyncValue.guard(build);
+    final next = await AsyncValue.guard(build);
+    if (!ref.mounted || (next.hasError && state.hasValue)) return;
+    state = next;
   }
+
+  /// The checkout in flight and what it buys: a second tap on the same one gets its answer instead of buying again;
+  /// a different one waits until it's done (it would otherwise get the first one's answer).
+  ({String what, Future<String> done})? _checkingOut;
 
   /// Starts a Stripe Checkout (opens the browser), or, when the backend has no
   /// Stripe keys, applies the purchase at once. Returns a message for the UI.
@@ -150,7 +153,17 @@ class BillingController extends AsyncNotifier<BillingSummary> {
 
   Future<String> choosePlan(String planId) => _checkout({'kind': 'subscription', 'plan': planId});
 
-  Future<String> _checkout(Map<String, Object?> body) async {
+  Future<String> _checkout(Map<String, Object?> body) {
+    final what = jsonEncode(body);
+    if (_checkingOut case (what: final open, :final done)) {
+      return open == what ? done : Future.value('Another checkout is still opening. Try again in a moment.');
+    }
+    final done = _runCheckout(body).whenComplete(() => _checkingOut = null);
+    _checkingOut = (what: what, done: done);
+    return done;
+  }
+
+  Future<String> _runCheckout(Map<String, Object?> body) async {
     try {
       final json = await _api.postJson('v1/billing/checkout', body, authenticated: _authenticated);
       if (json case {'url': final String url}) {

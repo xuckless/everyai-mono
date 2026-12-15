@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../app/router.dart';
+import '../../../core/config/billing_flag.dart';
 import '../../../core/motion/motion.dart';
 import '../../../core/theme/every_theme.dart';
 import '../../../core/ui/adaptive.dart';
@@ -18,6 +19,7 @@ import '../../questions/ui/question_card.dart';
 import '../../usage/usage_totals.dart';
 import '../code_providers.dart';
 import 'subagent_banner.dart';
+import '../board/board_state.dart' show markBoardSeen, seenUpdate;
 import '../limit_providers.dart' show codePlanLimitsProvider;
 import '../morning_providers.dart';
 import '../domain/agent_mode.dart';
@@ -29,13 +31,15 @@ import '../domain/session_commands.dart' show AsideKind;
 import 'console/session_info_view.dart' show usageLines;
 import '../domain/transcript.dart';
 import '../code_settings_providers.dart' show codeSettingsProvider;
-import '../drivers/driver_policy.dart' show fidelityNote;
 import '../../settings/byok_keys.dart' show modelBillingProvider;
 import '../drivers/driver_registry.dart';
 import '../harness/events.dart' show ExecutionStatus;
 import 'agent_menu.dart';
 import 'code_composer.dart';
+import '../domain/fork_state.dart';
 import 'limit_banner.dart';
+import 'paused_bar.dart';
+import '../workflows/ui/proposal_card.dart';
 import 'code_slash_host.dart';
 import 'transcript/files_card.dart';
 import 'transcript/security_alert_card.dart';
@@ -45,6 +49,11 @@ import 'console/console_state.dart';
 import 'console/bottom_drawer.dart';
 import 'console/console_layout.dart';
 import '../panes/panes_providers.dart' show codePaneProvider;
+import 'panes/browser_sign_ins.dart';
+import 'panes/login_ask_card.dart';
+import 'panes/take_control_reminder.dart';
+import 'stop_all_button.dart';
+import '../domain/session_work.dart';
 import 'transcript/approval_card.dart';
 import 'transcript/session_approval.dart';
 import 'transcript/aside_card.dart';
@@ -57,6 +66,7 @@ import 'transcript/transcript_items.dart';
 import '../workflows/ui/workflow_card.dart';
 import '../workflows/workflow_engine.dart' show WorkflowStatus;
 import '../workflows/workflow_runs.dart' show workflowRunsProvider;
+import 'skip_permissions_consent.dart';
 
 const _maxWidth = 780.0;
 
@@ -82,6 +92,14 @@ class CodeSessionScreen extends ConsumerWidget {
     final controller = ref.read(provider.notifier);
     final t = state.transcript;
     final busy = t.running || t.pending.isNotEmpty;
+    // Watched so Stop all appears and goes with the session's workflow runs (forks come with [state]).
+    ref.watch(workflowRunsProvider(sessionId));
+    final work = controller.runningWork;
+    // Looking at the session counts as seeing it on the Board: a finish shows as new there until it is opened.
+    final seen = seenUpdate(status: state.status, connected: state.connected, sideWork: hasSideWork(work));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted) markBoardSeen(ref, sessionId, seen);
+    });
 
     final showStartBuilding =
         state.mode == AgentMode.plan &&
@@ -143,12 +161,10 @@ class CodeSessionScreen extends ConsumerWidget {
             onWait: pick.change ? controller.keepLead : controller.waitForLimit,
           );
 
-    // How far the mode holds on an outside lead, in one line under the bar.
+    // The outside lead's driver (its own modes go in the composer).
     final driver = isOutsideLead(info.harness, info.workingDir)
         ? ref.read(driverRegistryProvider).resolve(info.harness)
         : null;
-    // None when it runs in one of its own modes: the harness's name for it says how it holds.
-    final fidelity = driver == null || state.inNativeMode ? null : fidelityNote(driver, state.mode);
 
     // The console fits the width it really has (the sidebar takes some): the
     // panel beside the transcript, then over it, then the view icons in ⋯.
@@ -166,29 +182,11 @@ class CodeSessionScreen extends ConsumerWidget {
             titleWidget: ConsoleTitle(info: info),
             onBack: info.parentId == null ? null : () => context.go(Routes.codeSession(info.parentId!)),
             backTooltip: 'Back to the main chat',
-            header: fidelity == null && info.parentId == null
-                ? null
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // A fork's or workflow agent's own chat says so, and goes back to the main chat.
-                      if (info.parentId case final parent?)
-                        SubagentBanner(session: info, onBack: () => context.go(Routes.codeSession(parent))),
-                      if (fidelity != null)
-                        Padding(
-                          key: const ValueKey('session.fidelity'),
-                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 2),
-                          child: Text(
-                            fidelity,
-                            textAlign: TextAlign.center,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.type.caption.tint(theme.textMuted),
-                          ),
-                        ),
-                    ],
-                  ),
+            // A fork's or workflow agent's own chat says so, and goes back to the main chat.
+            header: switch (info.parentId) {
+              final parent? => SubagentBanner(session: info, onBack: () => context.go(Routes.codeSession(parent))),
+              null => null,
+            },
             actions: [
               ConsoleActions(info: info, tier: tier),
               StatusPill(status: state.status, dense: tier != ConsoleTier.wide, minWidth: 92),
@@ -249,12 +247,13 @@ class CodeSessionScreen extends ConsumerWidget {
                               mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                if (state.error case final error?)
+                                if (state.failure case final error?)
                                   Padding(
                                     padding: const EdgeInsets.symmetric(horizontal: 16),
                                     child: NoticeView(item: NoticeItem('error', error, error: true)),
                                   )
-                                else if (!state.connected && t.items.isNotEmpty)
+                                else if (state.link == SessionLink.reconnecting ||
+                                    (state.link == SessionLink.connecting && t.items.isNotEmpty))
                                   Padding(
                                     padding: const EdgeInsets.symmetric(horizontal: 16),
                                     child: NoticeView(
@@ -270,6 +269,12 @@ class CodeSessionScreen extends ConsumerWidget {
                                       onStop: controller.stop,
                                     ),
                                   ),
+                                // A message that didn't go out: the run itself is fine.
+                                if (state.notice case SendFailed(:final message) when state.failure == null)
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                                    child: NoticeView(item: NoticeItem('send-failed', message, error: true)),
+                                  ),
                                 SafeArea(
                                   top: false,
                                   child: Center(
@@ -281,7 +286,21 @@ class CodeSessionScreen extends ConsumerWidget {
                                           mainAxisSize: MainAxisSize.min,
                                           crossAxisAlignment: CrossAxisAlignment.stretch,
                                           children: [
-                                            if (t.pending.isNotEmpty)
+                                            TakeControlReminder(sessionId: sessionId),
+                                            LoginWallCard(sessionId: sessionId, projectId: info.projectId),
+                                            LoginAskCard(sessionId: sessionId),
+                                            if (state.proposal case final p?)
+                                              Padding(
+                                                padding: const EdgeInsets.only(bottom: 8),
+                                                child: ProposalCard(
+                                                  proposal: p,
+                                                  onStart: () async => controller.startProposal(),
+                                                  onAdjust: controller.adjustProposal,
+                                                  onCancel: controller.cancelProposal,
+                                                ),
+                                              ),
+                                            // Paused: held calls wait for Resume, which decides them as the mode says.
+                                            if (t.pending.isNotEmpty && state.hold == StepHold.none)
                                               Padding(
                                                 padding: const EdgeInsets.only(bottom: 8),
                                                 child: ApprovalCard(
@@ -292,6 +311,7 @@ class CodeSessionScreen extends ConsumerWidget {
                                                   onDeny: controller.deny,
                                                   onMode: controller.setMode,
                                                   remember: controller.rememberable(),
+                                                  native: controller.nativeAllowOffer(),
                                                   // None for the demo (its commands never run) or an outside lead (no EveryAI spend).
                                                   workingDir: riskLabelDir(info),
                                                   session: info.billingTag,
@@ -331,6 +351,9 @@ class CodeSessionScreen extends ConsumerWidget {
                                                   key: ValueKey(brief.id),
                                                   aside: brief,
                                                   onDismiss: ref.read(morningBriefProvider.notifier).dismiss,
+                                                  maxBodyHeight: area.maxHeight.isFinite
+                                                      ? (area.maxHeight * 0.7 - 240).clamp(72.0, 280.0)
+                                                      : null,
                                                 ),
                                               ),
                                             if (state.goal case final goal?)
@@ -353,6 +376,15 @@ class CodeSessionScreen extends ConsumerWidget {
                                                           ?.contextLength ??
                                                       0,
                                                   modelName: ref.watch(modelCatalogProvider)[ModelId(info.model)]?.name,
+                                                  // The strip above the composer is at most 70% of the window and
+                                                  // scrolls from the composer up: a taller card would push its own
+                                                  // header (and Dismiss) out of reach.
+                                                  maxBodyHeight: area.maxHeight.isFinite
+                                                      ? (area.maxHeight * 0.7 - 240).clamp(
+                                                          72.0,
+                                                          aside.kind == AsideKind.cost ? 420.0 : 280.0,
+                                                        )
+                                                      : null,
                                                   // The cap and plan limit lines; the calls line is the breakdown above.
                                                   limitLines: aside.kind != AsideKind.cost
                                                       ? const []
@@ -362,7 +394,10 @@ class CodeSessionScreen extends ConsumerWidget {
                                                               UsageTotals.zero,
                                                           budget: ref.watch(codeSettingsProvider).budgets[sessionId],
                                                           limit: controller.limitPick?.limit,
-                                                          plan: ref.watch(codePlanLimitsProvider(sessionId)),
+                                                          // The lead's own report draws its windows itself.
+                                                          plan: aside.answer.isEmpty
+                                                              ? ref.watch(codePlanLimitsProvider(sessionId))
+                                                              : null,
                                                           // The lead's own report (below) says what it knows of the plan.
                                                           outsideLabel:
                                                               isOutsideLead(info.harness, info.workingDir) &&
@@ -386,6 +421,7 @@ class CodeSessionScreen extends ConsumerWidget {
                                               ),
                                             CodeComposer(
                                               sessionId: sessionId,
+                                              prefill: state.composerPrefill,
                                               slashHost: codeSlashHost(context, ref, sessionId, busy: busy),
                                               project: ref
                                                   .watch(codeProjectsProvider)
@@ -394,12 +430,42 @@ class CodeSessionScreen extends ConsumerWidget {
                                                   ?.path,
                                               busy: busy,
                                               mode: state.mode,
-                                              onModeChanged: controller.setMode,
+                                              onModeChanged: (m) async {
+                                                // An outside lead's skip-permissions mode is agreed to once per harness.
+                                                if (driver != null &&
+                                                    !await confirmSkipPermissions(
+                                                      context,
+                                                      ref,
+                                                      harness: driver.info.id,
+                                                      lead: driver.info.label,
+                                                      mode: m,
+                                                    )) {
+                                                  return;
+                                                }
+                                                await controller.setMode(m);
+                                              },
                                               onSend: (text, files) => controller.sendTyped(text, files: files),
                                               onSteer: (text, files) => controller.steer(text, files: files),
                                               onStop: controller.stop,
+                                              onEscape: () {
+                                                final open = ref.read(codeSessionProvider(sessionId)).asides;
+                                                if (open.isEmpty) return false;
+                                                controller.dismissAside(open.last.id);
+                                                return true;
+                                              },
                                               queued: [for (final q in state.queued) q.text],
                                               onUnqueue: controller.unqueue,
+                                              onSendQueuedNow: controller.sendQueuedNow,
+                                              stopAll: hasSideWork(work)
+                                                  ? StopAllButton(
+                                                      work: work,
+                                                      leadBusy: busy,
+                                                      onStopAll: controller.stopAll,
+                                                      onPauseAll: state.hold == StepHold.none
+                                                          ? controller.pauseAll
+                                                          : null,
+                                                    )
+                                                  : null,
                                               placeholder: t.openQuestion != null
                                                   ? 'Answer the questions above, or reply in your own words'
                                                   : info.parentId != null
@@ -407,19 +473,35 @@ class CodeSessionScreen extends ConsumerWidget {
                                                   : 'Ask for a change, or reply to the agent',
                                               agent: agentMenu(),
                                               // The lead-offer card says it louder once the limit has hit.
-                                              banner: pick == null ? LimitBanner(sessionId: sessionId) : null,
+                                              banner: state.hold != StepHold.none
+                                                  ? PausedBar(hold: state.hold, onResume: controller.resumeAll)
+                                                  : pick == null
+                                                  ? LimitBanner(sessionId: sessionId)
+                                                  : null,
                                               model: ref.watch(modelCatalogProvider)[ModelId(info.model)],
                                               meter: SessionMeter(sessionId: sessionId, model: info.model),
                                               // An outside lead's own commands (empty until listed, never ours); null: EveryAI's.
                                               commands: ref.watch(nativeSlashMenuProvider(sessionId)),
                                               onUnlistedCommand: controller.runTypedCommand,
-                                              // Ours while no native mode carries the session's (Plan on Codex).
-                                              nativeModes: state.inNativeMode ? state.nativeModes : null,
+                                              // An outside lead's own modes, always (once listed); ours on the EveryAI harness.
+                                              nativeModes: driver != null && state.nativeModes.isNotEmpty
+                                                  ? state.nativeModes
+                                                  : null,
                                               nativeMode: state.nativeMode,
                                               harnessLabel: driver?.info.label ?? '',
-                                              nativeBypass: controller.checksBypassed,
-                                              onNativeBypass: controller.setBypassChecks,
                                               onNativeModeChanged: (id) async {
+                                                final picked = state.nativeModes.where((m) => m.id == id).firstOrNull;
+                                                if (driver != null &&
+                                                    picked != null &&
+                                                    !await confirmSkipPermissions(
+                                                      context,
+                                                      ref,
+                                                      harness: driver.info.id,
+                                                      lead: driver.info.label,
+                                                      mode: picked.policy,
+                                                    )) {
+                                                  return;
+                                                }
                                                 final why = await controller.setNativeMode(id);
                                                 if (why != null && context.mounted) showAdaptiveToast(context, why);
                                               },
@@ -476,7 +558,7 @@ class CodeSessionScreen extends ConsumerWidget {
             subtitle: isOutsideLead(info.id, session.workingDir)
                 ? '${model.isEmpty ? 'Default model' : model} · on your plan'
                 : '${catalog[ModelId(model)]?.name ?? model.split('/').last} · '
-                      '${ref.read(modelBillingProvider).ownKey(ModelId(model)) ? 'your own key' : 'credits'}',
+                      '${ref.read(modelBillingProvider).ownKey(ModelId(model)) ? 'your own key' : (BillingFlag.enabled ? 'credits' : 'no key')}',
             blocked: blocked,
           ),
     ];
@@ -600,8 +682,10 @@ class TranscriptList extends StatelessWidget {
 
   /// Restores the files to before user turn n (1-based); null without git.
   final void Function(int turn)? onRewind;
-  final VoidCallback onApprovePlan;
-  final ValueChanged<String> onRevisePlan;
+
+  /// See [PlanCard.onApprove]: false (or a Future of it) reopens the card.
+  final dynamic Function() onApprovePlan;
+  final dynamic Function(String text) onRevisePlan;
 
   /// Offered at the end while the session is failed or stuck.
   final VoidCallback onRetry;
@@ -624,7 +708,8 @@ class TranscriptList extends StatelessWidget {
         const KeyedSubtree(key: ValueKey('transcript-tail'), child: _Working())
       else if (offer case final offer?)
         KeyedSubtree(key: const ValueKey('transcript-tail'), child: offer)
-      else if (t.status == ExecutionStatus.error || t.status == ExecutionStatus.stuck)
+      // Also a run that ended on a failure its harness now reports as idle (Codex): Retry sends a carry-on turn.
+      else if (t.status == ExecutionStatus.error || t.status == ExecutionStatus.stuck || endedOnFailure(t))
         NoticeView(
           item: NoticeItem(
             'stopped',
@@ -777,7 +862,7 @@ class StatusPill extends StatelessWidget {
     SessionStatus.needsInput => theme.warning,
     SessionStatus.failed => theme.danger,
     SessionStatus.done => theme.success,
-    SessionStatus.idle => theme.textMuted,
+    SessionStatus.idle || SessionStatus.paused => theme.textMuted,
   };
 
   @override
@@ -788,7 +873,7 @@ class StatusPill extends StatelessWidget {
       SessionStatus.needsInput => DotStatus.waiting,
       SessionStatus.failed => DotStatus.failed,
       SessionStatus.done => DotStatus.done,
-      SessionStatus.idle => DotStatus.idle,
+      SessionStatus.idle || SessionStatus.paused => DotStatus.idle,
     });
     if (dense) return Semantics(label: status.label, child: dot);
     return Padding(

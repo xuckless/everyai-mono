@@ -3,6 +3,170 @@
 EveryAI is in alpha. Signed releases start at `0.1.0-alpha.1`; the earlier unsigned dev build was
 `0.1.0-dev-nonsigned`. Earlier changes are listed by date and pull request.
 
+## Unreleased
+
+### Outside agents run their own way
+- **Cursor CLI works.** Its commands and edits show their real output (they looked failed before), its calls to
+  MCP servers show as MCP calls, the model menu lists Cursor's models before the first session, and its usage is
+  counted (shown with ≈: Cursor reports none, so EveryAI estimates it from the text).
+- **Native modes and approvals.** Claude Code, Codex, Cursor, Gemini, OpenCode and other ACP agents run in their
+  own modes (Bypass permissions and Codex's Full Access included) and ask with their own approvals; EveryAI shows
+  the request and passes your answer back. EveryAI's own tools run without asking, except the ones that run a
+  command.
+- **Fewer directives.** An outside agent's briefing names only EveryAI's tools, the working directory and the commit
+  rule; no mode notes or workflow nudges are sent to it. `run_workflow` is still there when it wants a workflow.
+
+## 0.2.0 (2026-11-08): no account needed, and a browser you can sign in to
+
+### No account needed
+- **Signed out is a normal state.** Chat, Code, local models and your own keys work without an account; nothing
+  asks you to sign in.
+- **Sign in by email link** when you want one: a link that signs in the device that asked, or a 6-digit code.
+  Passwords and Google sign-in are gone.
+- **Remote control without an account.** Pair a phone, tablet or the web app by QR code; the pairing is the
+  identity. Signing in later moves your computer and its devices to your account. The relay only passes
+  end-to-end encrypted frames; when it is busy a device waits in line, and it says so when a limit is reached.
+- **Your keys stay on your computer.** Own keys go only to the server inside the app, never to EveryAI's hosted
+  server, which refuses them. OpenRouter and Anthropic are connected today; other providers can be saved and
+  are checked before they're offered.
+- **No credits or plans.** EveryAI runs on your own keys, your subscriptions and local models. Billing, plans,
+  the wallet and top-ups are gone from the app. Usage and spend caps stay.
+- The dev server moved to `https://api.everyai.dev`.
+
+### A browser you can sign in to
+- **Each Code session has its own sign-ins** in the Preview browser: its cookies and site storage are kept
+  (sealed, with the key in your keychain) and restored next time. Save a login for a project or for every project.
+- **Login wall:** when the agent reaches a sign-in page, it waits and offers Take control, Use saved login, Sign in
+  in a window, or Skip.
+- **A browser for people too:** tabs and pop-ups, page dialogs, file pickers, downloads, a right-click menu with
+  "Ask the agent about this", Find, and the usual shortcuts. Keys type what you press, AltGr included.
+- A dialog in one tab no longer stalls actions on another tab of the same site for 30 s.
+
+### Agents
+- **Auto mode** on every lead that supports one: Full auto on the EveryAI harness, Claude Code's own auto mode
+  behind EveryAI's checks, Codex's auto reviewer.
+- **Git buttons ask the agent:** Commit, Create PR and Merge locally send the session's agent a request (queued
+  while it works).
+- **Language servers:** a `diagnostics` tool, and a hint when an edit adds errors. **Notebooks:** cells are read and
+  edited by id.
+- **Pause all** next to Stop all: the lead, its forks and its workflows pause between steps, and Resume picks up.
+- **Workflows ask first:** a run starts from a card with its estimate (Start, Adjust, Cancel), pauses past it, tells
+  the lead when an agent stalls, and checks it is still on track at each phase.
+- `/usage` works on every lead, with plan limits as bars.
+- Claude Code: a message sent while Claude wakes for a background report waits its turn, and Stop then stops it.
+
+### Figures and slides in Chat
+- **Figures by id:** SVGs, charts and diagrams are versioned and can be edited, checked by eye (`look`), and placed
+  in documents and slides. Slides take free layouts, and PowerPoint gets real shapes and text.
+- Point at a part of a figure to ask about it; edit its colours and text by hand.
+
+### Local models
+- **Local servers you can start and stop.** Settings → Local models shows each server's state (Starting, Running
+  and who started it, Stopping, Stopped, or why it failed) with Start and Stop: Ollama, LM Studio (`lms`), Apple's
+  model, and a server added by URL with its own start command. A server started outside EveryAI can be stopped
+  too, after a confirm. Each model on Ollama and LM Studio shows whether it's loaded, with Load and Unload.
+- **Nothing left behind at quit.** EveryAI unloads every model it loaded (Chat and Code, on any server) and stops
+  the servers it started; servers you started keep running. The built-in server ends by itself if the app is
+  gone, and can no longer be started again while the app quits.
+- **Apple's model works.** It answers without tools (its server refuses most of our tool schemas, and its window
+  is small); Private Cloud Compute is no longer offered (Apple allows it only in Terminal).
+- **New chats start on the model you last picked.** Apple's model is the default only until you pick one.
+
+### Install
+- **One-line installs** from `get.everyai.dev`: `curl -fsSL https://get.everyai.dev/install.sh | sh` on macOS and
+  Linux (signature and checksum checked), and `irm https://get.everyai.dev/install.ps1 | iex` on Windows (the
+  Microsoft Store through winget).
+
+### A steadier app
+- The macOS menu bar is mounted once; the "menu delegate" error in debug builds is gone, and the server banner no
+  longer rebuilds the page.
+- Language servers, MCP servers and headless Chrome processes don't outlive their session or the app; pictures no
+  longer pile up in memory over a long session.
+
+## 0.1.0-alpha.6 (2026-11-07): the lead stays free, and a steadier app
+
+### Sessions that keep talking
+- **Forks always run in the background.** The lead stays free to chat while its forks work; each report arrives
+  when it's done, the same as with workflows.
+- **Send now** on a queued message interrupts the agent and sends it (or just sends it when nothing runs).
+- **Stop all** beside Send and on Board cards stops the lead's turn, its background forks and its workflows at once,
+  and nothing wakes the lead afterwards.
+- **Take-control reminder:** when an agent step waits on a browser, simulator or window you took over in Preview, the
+  chat says so, with Allow to hand it back.
+- Claude Code: after an interrupt, the stopped turn's late result no longer marks the session paused.
+
+### Board and Processes
+- **Work inside a session** folds into one line on its card (workflow runs, forks, background commands) and opens by
+  itself when a child waits on you. Questions are answered right on the card.
+- A session running a workflow stays under **Running**, or **Needs you** when one of its agents asks; a failed session
+  isn't hidden behind its workflow.
+- A fork's loop-guard and bug questions go to its lead; you see only approvals and decisions.
+- **Processes:** finished shells and commands go into one foldable **Done** list, with when they ended.
+
+### Approvals
+- In a workflow, **Allow all commands** on one agent's card covers its read-only siblings too, without loosening the
+  lead's own approvals. It now also covers chained commands and `$(…)`; risky commands still ask.
+- Read-only workflow agents of a lead in Full auto or Bypass run commands without asking, and still ask before edits.
+
+### Security
+- A repository whose git config names a filter, hook or merge driver with "=" in it can no longer slip past EveryAI's
+  git guard; EveryAI's git calls stop there until it's removed.
+- Only the desktop itself (its host token) pairs devices, removes itself, and adds or deletes its webhooks; a device
+  can unpair itself. Host control frames are size- and rate-limited.
+
+### A steadier app
+- Lifecycles across the app (Code session connection, Preview, onboarding's key check, updates, remote hosting,
+  settings writes and more) are explicit states now: late answers are dropped, and double clicks run once.
+- Stop while a chat turn is starting keeps your message and ends as a stopped answer you can retry; Stop then a
+  quick send runs one turn.
+- `everyai://prompt` links fill the new chat again.
+- The `app` tool's `android` and `ios` sources drive a running device the session didn't start.
+- Chat sources show each site's favicon (through DuckDuckGo's icon service, so the sites aren't contacted), and a
+  drag on the sources row no longer breaks text selection.
+
+## 0.1.0-alpha.5 (2026-11-07): a new look, local models, and tools to test your app
+
+### A new look
+- **One EveryAI design on every OS.** New colours, type (Geist), icons (Lucide) and motion, with dark, light and
+  Pure black themes picked from pictures. The design-language picker is gone.
+- **Shell and sidebar:** an inset content panel, a Chat | Code switch, project groups that fold, and harness logos with
+  a status dot on every session.
+- **Code session:** a five-tab panel (Session, Diff, Preview, Files, Processes), a terminal drawer with tabs, a calmer
+  New session page, and a Terminal button on Code home.
+- **Board:** Needs you, Running and Done columns. Approve, deny and answer questions on the card; cards glide between
+  columns; columns resize; Done cards clear.
+- **Settings** opens as a window over the app, with grouped sections that fold and pages laid out on cards.
+- **Windows and Linux** draw their own title bar, with room to drag the window.
+- The app reopens where you left it. The terminal draws Powerline and Nerd Font prompts.
+- **What's new** shows once after an update; Settings → About opens it again. The intro no longer
+  comes back after updates.
+
+### Local models
+- **Models on your computer.** EveryAI finds Ollama, LM Studio, llama.cpp, Jan, vLLM and MLX servers, and Apple's
+  on-device model through `fm serve` (after you agree to Apple's terms once in EveryAI's terminal). Add any other
+  server by its URL.
+- **One-click packs.** Settings → Local models reads your RAM, GPU memory and free disk and offers Light, Balanced and
+  Best packs (a chat and a coding model), greyed out when they won't fit. Ollama downloads them in the background;
+  without Ollama, its official installer is typed into EveryAI's terminal for you.
+- **Chat runs where the model is.** A copy of the EveryAI server ships in the app and runs chats on local models and
+  on your own keys on your computer, so your keys no longer pass through our server. Web search works without a key.
+- **Apple's model is the default chat model on macOS** when it's there. With no key and no local model, Chat says
+  what to set up instead of failing.
+- **Code on local models.** The EveryAI harness calls the local server directly; small models get a lighter set of
+  tools and rules. Outside agents keep working with no key and no model.
+
+### Tools to see and test what you build
+- **Every process opens in a terminal.** Click a shell, server or Docker/Podman container in the Processes tab to
+  see its whole log and type into it. Background shells run in a real terminal, and agents can send them input.
+- **A live Preview.** The agent and the Preview share one Chrome per project. Watch the agent work with a ghost
+  cursor, take control and give it back.
+- **The `app` tool** lets every agent see and operate the app it builds: web and Electron pages, Flutter and React
+  Native apps, the iOS Simulator, the Android emulator, and desktop windows (macOS, with Windows and Linux in early
+  shape). It takes screenshots, lists elements, clicks, types, and reads logs.
+- **Guarded input:** real clicks and keys only reach the app's own window, never with secure input on, never into
+  password fields, and wait while you're using the mouse or keyboard. Real input on macOS needs a one-time consent
+  (Settings → Code → Driving apps).
+
 ## 0.1.0-alpha.4 (2026-11-06): a cheaper execution loop, and no AI credit in commits
 
 - **Runtime profiles.** Commands that take 3 s or more are timed on every harness (approval waits left out) and kept

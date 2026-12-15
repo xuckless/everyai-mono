@@ -1,10 +1,11 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/motion/motion.dart';
 import '../../../../core/theme/every_theme.dart';
 import '../../../../core/ui/adaptive.dart';
 import '../../../../core/ui/every_icons.dart';
-import '../../../billing/billing_providers.dart' show formatMicros;
+import '../../../../core/format/money.dart';
 import '../../../models/domain/model_catalog.dart';
 import '../../../models/models_providers.dart';
 import '../../../remote/remote_providers.dart' show remoteHostingProvider;
@@ -99,8 +100,9 @@ List<String> usageLines({
   if (budget == null)
     'No spending cap'
   else
-    'Cap ${formatMicros((budget * 1e6).round())} · '
-        '${((budgetFill(totals.chargedMicros, budget) ?? 0) * 100).round()}% spent',
+    // The plan report's limit shape, so the usage card draws it as a bar.
+    'Spending cap (${formatMicros((budget * 1e6).round())}): '
+        '${((budgetFill(totals.chargedMicros, budget) ?? 0) * 100).round()}% used',
   if (limit != null)
     'Limit reached${limit.resetsAt == null ? '' : ' · resets ${_clock(limit.resetsAt!.toLocal(), now ?? DateTime.now())}'}'
   else if (plan != null && plan.windows.isNotEmpty)
@@ -133,7 +135,12 @@ class _SessionInfoViewState extends ConsumerState<SessionInfoView> {
     if (ref.read(consolePanelProvider(id).notifier).takeRunningJump()) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final target = _running.currentContext;
-        if (target != null) Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 200));
+        if (target == null) return;
+        Scrollable.ensureVisible(
+          target,
+          duration: Motion.reduced(target) ? Duration.zero : Motion.move,
+          curve: Motion.easeInOut,
+        );
       });
     }
     final controller = ref.read(codeSessionProvider(id).notifier);

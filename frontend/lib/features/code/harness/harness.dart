@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/process/process_model.dart' show KillOutcome;
 import '../domain/agent_mode.dart';
 import '../domain/mcp_tool_check.dart' show McpToolsReport;
 import '../host/host.dart' show HostTools;
@@ -38,6 +39,7 @@ final class SessionSpec {
     required this.llmBaseUrl,
     required this.llmApiKey,
     required this.sessionTag,
+    this.processTag,
     this.initialMessage,
     this.runInitial = true,
     this.maxInputTokens,
@@ -61,6 +63,8 @@ final class SessionSpec {
     this.script,
     this.reviewModel,
     this.briefing,
+    this.liveId,
+    this.browserProfile,
     this.skillsOff = const {},
     this.runtimeProfiles = const [],
   });
@@ -73,6 +77,13 @@ final class SessionSpec {
   /// reach EveryAI's own tools and the session's skill; null for the EveryAI
   /// harness, which has them built in.
   final DriverBriefing? briefing;
+
+  /// The Code session this runs for, whose shared browser page the browser tool drives (see `LiveBrowsers`); null
+  /// gives the session a page of its own.
+  final String? liveId;
+
+  /// The browser profile folder: the project's, so sign-ins carry over (null: one in the session's folder).
+  final String? browserProfile;
 
   /// Skills of an outside lead that are off in this project (by the lead's own names).
   final Set<String> skillsOff;
@@ -102,6 +113,11 @@ final class SessionSpec {
 
   /// Sent as `X-EveryAI-Session` so usage is attributed to the session.
   final String sessionTag;
+
+  /// Set as `EVERYAI_SESSION` on the processes it starts (its shells, its CLI), so Stop ends them; null:
+  /// [sessionTag]. A fork's own id while it bills to its lead, so stopping it ends only its processes.
+  final String? processTag;
+  String get procTag => processTag ?? sessionTag;
   final String? initialMessage;
 
   /// Whether [initialMessage] starts the agent; off, it waits for the next
@@ -280,6 +296,60 @@ abstract interface class AsksAside {
 /// run carries on; only refusing every call at once (no [callIds]) parks it.
 abstract interface class PerCallApprovals {}
 
+/// What an outside lead's own approvals can keep beyond one answer: the CLI remembers an allow itself, so the app
+/// stores nothing (see `domain/native_approvals.dart`).
+enum NativeRemember {
+  /// Each answer covers one call.
+  onceOnly,
+
+  /// "For this session" (Codex's `acceptForSession`, OpenCode's `always`).
+  session,
+
+  /// "For this session", or saved for good in the CLI's own settings (Claude Code's permission updates).
+  sessionOrSaved,
+
+  /// The agent's own "always" (ACP `allow_always`); how long it keeps it is the agent's.
+  agentAlways,
+}
+
+/// How long an allow sent to an outside lead's CLI lasts.
+enum NativeGrant {
+  /// Until the CLI's session ends.
+  session,
+
+  /// The CLI's own "always" (saved in its settings, or as the agent keeps it).
+  always,
+}
+
+/// A driver whose CLI keeps an allow itself: what it can keep ([remembers]). A driver without it keeps nothing
+/// ([NativeRemember.onceOnly]).
+abstract interface class RemembersApprovals {
+  NativeRemember get remembers;
+}
+
+/// A session of a [RemembersApprovals] driver: sends an allow with how long the CLI keeps it.
+abstract interface class AllowsRemembered {
+  /// Allows [callIds] (or every one still undecided) and has the CLI remember it as [grant]. A call whose request
+  /// didn't offer that is allowed once, with a notice.
+  Future<void> allowRemembered(NativeGrant grant, {List<String>? callIds});
+}
+
+/// A session that runs helper processes itself (the EveryAI harness: MCP servers, language servers) and can stop
+/// them: when the session is deleted, and after it has sat idle. Its next run starts them again.
+/// A session whose harness runs the agent's commands itself (the EveryAI harness): Stop ends them, verified.
+abstract interface class KillsOwnProcesses {
+  Future<KillOutcome> killProcesses();
+}
+
+/// A harness that keeps its sessions in memory: a deleted session is dropped from it.
+abstract interface class ForgetsSessions {
+  void forget(String conversationId);
+}
+
+abstract interface class StopsHelpers {
+  Future<void> stopHelpers();
+}
+
 /// A session that retries failed model calls itself (the EveryAI harness):
 /// the user can cut the wait before the next attempt short.
 abstract interface class RetriesModelCalls {
@@ -307,7 +377,9 @@ typedef BackgroundTask = ({
 /// harness).
 abstract interface class HasBackgroundShells {
   List<BackgroundTask> get backgroundTasks;
-  Future<void> stopBackground(String id);
+
+  /// Stops background shell [id] (verified): what came of it.
+  Future<KillOutcome> stopBackground(String id);
 }
 
 /// A session that takes a message into the turn that is running, without
@@ -315,6 +387,13 @@ abstract interface class HasBackgroundShells {
 /// sent the message (see `steerOrResend`).
 abstract interface class SteersRuns {
   Future<void> steer(String text, {List<String> images = const []});
+}
+
+/// A session that reads a message sent while its turn runs after its current tool call, without stopping (the
+/// EveryAI harness). Unlike [SteersRuns] it isn't the user's ⌥Enter, which interrupts it; message_fork and a fork
+/// row's Message use it.
+abstract interface class TakesMessagesMidRun {
+  Future<void> tellMidRun(String text, {List<String> images = const []});
 }
 
 /// One of a harness's own `/` commands, as the harness lists it.
@@ -396,6 +475,12 @@ abstract interface class ReportsPlanUsage {
   Future<String> planUsage();
 }
 
+/// A session whose harness can be asked for the plan's limits now (Codex's `account/rateLimits/read`), not only when
+/// it volunteers them. The answer arrives as a [PlanLimits] event, like the ones the harness sends on its own.
+abstract interface class RefreshesPlanLimits {
+  Future<void> refreshPlanLimits();
+}
+
 abstract interface class AnswersSideQuestion {
   /// The answer to [question], or a [HarnessError] saying why there is none.
   Future<String> sideAnswer(String question);
@@ -473,20 +558,24 @@ typedef NativeModeSet = ({List<NativeMode> modes, String? current});
 NativeMode? nativeModeOf(List<NativeMode> modes, String? id) => modes.where((m) => m.id == id).firstOrNull;
 
 /// The offered entry of [modes] for the app's [mode]: one with that policy,
-/// else the most permissive one below it (Plan < Ask < Auto-edit < Full auto;
-/// Start building on a lead without an edit mode lands in its asking mode).
+/// else the most permissive one below it (Plan < Ask < Auto-edit < Auto < Full auto;
+/// Start building on a lead without an edit mode lands in its asking mode). A lead's own reviewer (Auto) is chosen
+/// for Auto only.
 /// Null when none is that careful (a Plan the harness has no mode for).
 NativeMode? nativeModeFor(List<NativeMode> modes, AgentMode mode) {
   int rank(AgentMode m) => switch (m) {
     AgentMode.plan => 0,
     AgentMode.ask => 1,
     AgentMode.autoEdit => 2,
-    AgentMode.fullAuto => 3,
-    AgentMode.bypass => 4,
+    AgentMode.auto => 3,
+    AgentMode.fullAuto => 4,
+    AgentMode.bypass => 5,
   };
   NativeMode? best;
   for (final m in modes) {
     if (m.blocked != null || rank(m.policy) > rank(mode)) continue;
+    // A lead's own reviewer is picked for Auto only: Full auto and Bypass keep EveryAI's checks deciding.
+    if (m.policy == AgentMode.auto && mode != AgentMode.auto) continue;
     if (best == null || rank(m.policy) > rank(best.policy)) best = m;
   }
   return best;

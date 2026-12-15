@@ -4,6 +4,9 @@ import 'dart:io';
 
 import 'package:sqlite3/sqlite3.dart';
 
+import '../../../core/process/supervisor.dart';
+import '../drivers/detection/cli_scan.dart' show findCli;
+import '../drivers/short_run.dart';
 import '../harness/everyai/shell_io.dart' show ShellEnv;
 
 Future<Map<String, String>> resumeEnv() async {
@@ -47,5 +50,42 @@ Future<List<Map<String, Object?>>?> sqliteRows(String path, String sql, List<Obj
     return null;
   } finally {
     db?.close();
+  }
+}
+
+Future<void> deletePath(String path) async {
+  try {
+    switch (FileSystemEntity.typeSync(path, followLinks: false)) {
+      case FileSystemEntityType.directory:
+        await Directory(path).delete(recursive: true);
+      case FileSystemEntityType.notFound:
+        return;
+      default:
+        await File(path).delete();
+    }
+  } on FileSystemException {
+    // Gone already, or not ours to delete: the session stays hidden either way.
+  }
+}
+
+Future<int?> runCli(String command, List<String> args, {required Duration timeout}) async {
+  final path = await findCli(command);
+  if (path == null) return null;
+  final Map<String, String> env;
+  try {
+    env = await resumeEnv();
+  } on Object {
+    return null;
+  }
+  final r = await runShort(path, args, timeout: timeout, env: env, owner: const ProbeOwner('resume'));
+  switch (r) {
+    case Finished(:final code):
+      return code;
+    // Ran out of time (stopped, verified): -1, as before.
+    case TimedOut(:final kill) || Cancelled(:final kill):
+      logStop('$command ${args.join(' ')}', kill);
+      return -1;
+    case StartFailed() || Refused():
+      return null;
   }
 }

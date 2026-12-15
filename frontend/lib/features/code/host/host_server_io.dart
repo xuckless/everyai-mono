@@ -1,5 +1,7 @@
 // Copyright 2026 xuckless and Syed Ali. Licensed under FSL-1.1-ALv2; see LICENCE.md and NOTICE.
 
+import '../live/live_pool.dart' show LivePool;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -8,6 +10,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../workflows/workflow_agents_tool.dart' show workflowAgentsSpec;
 import '../domain/agent_mode.dart' show askUserQuestionTool, clientToolSpecs, presentPlanTool, securityAlertSpec;
 import '../harness/everyai/project_notes_io.dart' show memoryToolSpec;
 import '../harness/everyai/tools_io.dart' show builtInToolSpecs;
@@ -49,9 +52,11 @@ final List<Map<String, Object?>> hostToolSpecs = List.unmodifiable([
   hostBugCheckSpec,
   checkSpec,
   diffStatsSpec,
+  hostDiagnosticsSpec,
   goalCheckSpec,
   if (hostScriptsAvailable) hostRunScriptSpec,
   runWorkflowSpec,
+  _mcpTool(workflowAgentsSpec),
   reportIssueSpec,
   {
     ..._mcpTool(builtInToolSpecs(only: [browserTool]).single),
@@ -60,7 +65,16 @@ final List<Map<String, Object?>> hostToolSpecs = List.unmodifiable([
   },
   screenshotSpec,
   appRunSpec,
+  appSpec,
 ]);
+
+/// [result] with the pool's nudge when session [session] holds a resource idle while others queue: on any host
+/// tool's result, as the EveryAI harness does (the browser tool's own result already carries it).
+HostResult _withNudge(HostResult result, String session, String tool) {
+  if (tool == browserTool || session.isEmpty) return result;
+  final nudge = LivePool.nudgeForSession(session);
+  return nudge == null ? result : (text: '${result.text}\n\n$nudge', isError: result.isError);
+}
 
 /// An OpenAI-style spec (flat or `{function: …}`) in MCP's shape.
 Map<String, Object?> _mcpTool(Map<String, Object?> spec) {
@@ -161,14 +175,12 @@ final class _HostServer implements HostServer {
   }
 
   @override
-  Future<HostToken> mint(String sessionId, HostTools tools, {Set<String>? only}) async {
+  Future<HostToken> mint(String sessionId, HostTools tools, {Set<String>? only, Set<String> without = const {}}) async {
     _sweep();
-    final specs = only == null
-        ? hostToolSpecs
-        : [
-            for (final s in hostToolSpecs)
-              if (only.contains(s['name'])) s,
-          ];
+    final specs = [
+      for (final s in hostToolSpecs)
+        if ((only == null || only.contains(s['name'])) && !without.contains(s['name'])) s,
+    ];
     final token = 'eai_host_${base64Url.encode(List.generate(32, (_) => _random.nextInt(256))).replaceAll('=', '')}';
     final grant = _Grant(token, sessionId, tools, specs, now());
     _grants.add(grant);
@@ -567,8 +579,10 @@ final class _HostServer implements HostServer {
           })
         : null;
     unawaited(
-      Future.sync(() => grant.tools.call(call))
-          .then(pending.finish, onError: (Object e) => pending.finish((text: 'Error: $e', isError: true))),
+      Future.sync(() => grant.tools.call(call)).then(
+        (r) => pending.finish(_withNudge(r, grant.sessionId, name)),
+        onError: (Object e) => pending.finish((text: 'Error: $e', isError: true)),
+      ),
     );
     final result = await pending.result.future;
     beat?.cancel();

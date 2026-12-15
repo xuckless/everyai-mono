@@ -15,7 +15,9 @@ Future<SessionWorktree> createWorktree({
   required String slug,
   required String worktreesDir,
   required String hooksDir,
+  String? from,
 }) async => _unsupported();
+Future<String> handoffCommit(SessionWorktree w) async => _unsupported();
 Future<List<FileChange>> changes(SessionWorktree w) async => const [];
 Future<List<FileDiff>> diff(SessionWorktree w) async => const [];
 Future<List<FileDiff>> uncommittedDiff(SessionWorktree w) async => const [];
@@ -25,6 +27,10 @@ Future<bool> ghReady(String dir) async => false;
 Future<bool> isDirty(SessionWorktree w) async => false;
 Future<String> headCommit(SessionWorktree w) async => '';
 Future<BranchPr?> prFor(SessionWorktree w) async => null;
+Future<PrStatus?> prStatus(String dir, String target) async => null;
+Future<PrMergeMethod> prMergeMethod(String dir, PrStatus pr) async => PrMergeMethod.squash;
+Future<String?> prMergeBlocker(String dir, PrStatus pr) async => "Merging isn't available here.";
+Future<void> mergePr(String dir, PrStatus pr, PrMergeMethod method) async => _unsupported();
 Future<void> revertHunk(SessionWorktree w, FileDiff file, int hunk) async => _unsupported();
 Future<bool> commitAll(SessionWorktree w, String message, {List<String>? paths}) async => _unsupported();
 Future<String?> commitOnNewBranch(SessionWorktree w, String branch, String message, {List<String>? paths}) async =>
@@ -36,7 +42,8 @@ Future<bool> isDirtyAmong(SessionWorktree w, List<String> paths) async => false;
 Future<String> checkpoint(SessionWorktree w, int turn) async => _unsupported();
 Future<void> restoreCheckpoint(SessionWorktree w, String ref) async => _unsupported();
 Future<({int ahead, int behind})> aheadBehind(SessionWorktree w) async => (ahead: 0, behind: 0);
-Future<String> squashMerge(SessionWorktree w, String message) async => _unsupported();
+Future<String> fastForwardMerge(SessionWorktree w, String sha) async => _unsupported();
+Future<({String sha, String subject})> mergeCandidate(SessionWorktree w) async => (sha: '', subject: '');
 Future<void> push(SessionWorktree w) async => _unsupported();
 Future<String> createPr(SessionWorktree w, {required String title, required String body}) async => _unsupported();
 Future<void> removeWorktree(SessionWorktree w, {required String hooksDir, bool deleteBranch = true}) async {}
@@ -51,3 +58,7 @@ Future<LaneLanding> landWithCommits(
   required String message,
   String? newBranch,
 }) async => _unsupported();
+
+Future<List<OrphanFork>> orphanForks(String forksDir, Set<String> held) async => const [];
+Future<void> removeOrphanFork(OrphanFork o) async {}
+Future<List<FileDiff>> forkDiff(ForkCopy copy) async => const [];

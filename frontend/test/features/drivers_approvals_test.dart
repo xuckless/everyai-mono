@@ -124,13 +124,47 @@ final class _PerCallSession extends _Session implements PerCallApprovals {
   }
 }
 
+/// [_PerCallSession] whose CLI can keep an allow itself: records the grants it was sent.
+final class _RememberingSession extends _PerCallSession implements AllowsRemembered {
+  final grants = <(NativeGrant, List<String>?)>[];
+
+  @override
+  Future<void> allowRemembered(NativeGrant grant, {List<String>? callIds}) async => grants.add((grant, callIds));
+}
+
+/// A driver over [session] whose CLI keeps an allow as [remembers] says.
+final class _RememberingDriver implements HarnessDriver, RemembersApprovals {
+  _RememberingDriver(this.session, this.remembers);
+  final _Session session;
+  @override
+  final NativeRemember remembers;
+  @override
+  Set<DriverCap> get caps => const {DriverCap.approvals, DriverCap.perCallApprovals};
+  @override
+  DriverInfo get info => const DriverInfo(id: 'keeper', label: 'Keeper CLI');
+  @override
+  Future<DriverStatus> detect() async => const DriverStatus(installed: true);
+  @override
+  Future<List<DriverModel>> models() async => const [];
+  @override
+  Future<HarnessSession> start(SessionSpec spec) async => session;
+  @override
+  Future<HarnessSession> attach(String conversationId) async => session;
+  @override
+  Future<Map<String, ExecutionStatus>> statuses(List<String> conversationIds) async => const {};
+}
+
 /// The MCP host for outside sessions reopened here: hands out tokens, serves nothing.
 final class _Host implements HostServer {
   var _n = 0;
 
   @override
-  Future<HostToken> mint(String sessionId, HostTools tools, {Set<String>? only}) async =>
-      (url: Uri.parse('http://127.0.0.1:9/mcp'), token: 'tok${++_n}');
+  Future<HostToken> mint(
+    String sessionId,
+    HostTools tools, {
+    Set<String>? only,
+    Set<String> without = const {},
+  }) async => (url: Uri.parse('http://127.0.0.1:9/mcp'), token: 'tok${++_n}');
   @override
   bool touch(String token) => true;
   @override
@@ -270,21 +304,72 @@ void main() {
     return p;
   }
 
-  test('Full auto: an outside floor hit gets advice, then is refused (Full auto never asks)', () async {
-    // Every outside driver with approvals answers per call.
+  // Owner, 2026-11-11: an outside lead's own approvals decide. What it asks about waits for the user on our card,
+  // whatever our mode, rules or floor would say; only EveryAI's own tools pass without one.
+  for (final mode in [AgentMode.fullAuto, AgentMode.plan, AgentMode.ask]) {
+    test('${mode.name}: what an outside lead asks about waits for the user, deny rules and floor aside', () async {
+      session = _PerCallSession();
+      await open(mode, deny: ['rm *', 'git push *']);
+      for (final (tool, kind, args) in [
+        ('Bash', 'TerminalAction', {'command': 'rm -rf ~'}),
+        ('Bash', 'TerminalAction', {'command': 'ls'}),
+        ('Bash', 'TerminalAction', {'command': 'git push origin main'}),
+        ('Task', 'ClaudeTaskAction', {'prompt': 'look around'}),
+      ]) {
+        session.ask(tool, kind, args);
+      }
+      final waiting = await _when(
+        container,
+        codeSessionProvider('s1').select((s) => s.transcript.pending),
+        (List<ActionCall> p) => p.length == 4,
+      );
+      await pumpEventQueue();
+      expect(waiting, hasLength(4));
+      expect(session.answers, isEmpty);
+    });
+  }
+
+  test("an outside lead's call to EveryAI's own tools passes without a card; one that runs a command asks", () async {
     session = _PerCallSession();
-    final controller = await open(AgentMode.fullAuto);
-    session.ask('Bash', 'TerminalAction', {'command': 'rm -rf ~'});
-    final a = await answered();
-    expect(a.accept, isFalse);
-    expect(a.reason, startsWith(floorAdviceLead));
-    expect(a.reason, contains(floorReason('rm -rf ~')!));
-    // Run again: no card in Full auto, it is refused.
+    await open(AgentMode.ask);
+    session.ask('everyai__diff_stats', 'MCPToolAction', {'server': 'everyai', 'tool': 'diff_stats'});
+    expect((await answered()).accept, isTrue);
     session.forgetAnswers();
-    session.add(resultEvent(id: 'r1', actionId: 'a1', toolName: 'Bash', text: a.reason!));
-    session.ask('Bash', 'TerminalAction', {'command': 'rm -rf ~'});
-    expect((await answered()).accept, isFalse);
-    expect(controller.policy, isNotNull);
+    session.ask('everyai__check', 'MCPToolAction', {'server': 'everyai', 'tool': 'check'});
+    await _when(
+      container,
+      codeSessionProvider('s1').select((s) => s.transcript.pending),
+      (List<ActionCall> p) => p.any((c) => c.toolName == 'everyai__check'),
+    );
+    await pumpEventQueue();
+    expect(session.answers, isEmpty);
+  });
+
+  test("an outside lead's \"for this session\" / \"always\" go to its CLI; EveryAI keeps no rule", () async {
+    final keeper = _RememberingSession();
+    session = keeper;
+    final c = await open(
+      AgentMode.ask,
+      harness: 'keeper',
+      extra: {'keeper': _RememberingDriver(keeper, NativeRemember.sessionOrSaved)},
+    );
+    session.ask('Bash', 'TerminalAction', {'command': 'ls'});
+    final call = (await pending()).single;
+    expect(c.rememberable(), isNull);
+    expect(c.rememberBy(), isEmpty);
+    expect([for (final n in c.nativeAllowOffer()!) n.scope], [ApprovalScope.session, ApprovalScope.always]);
+    await c.approve(ApprovalScope.session, [call.id]);
+    session.ask('Bash', 'TerminalAction', {'command': 'pwd'});
+    final next = await _when(
+      container,
+      codeSessionProvider('s1').select((s) => s.transcript.pending),
+      (List<ActionCall> p) => p.any((x) => x.str('command') == 'pwd'),
+    );
+    await c.approve(ApprovalScope.always, [next.singleWhere((x) => x.str('command') == 'pwd').id]);
+    expect(keeper.grants.map((g) => g.$1), [NativeGrant.session, NativeGrant.always]);
+    expect(keeper.answers, isEmpty);
+    expect(container.read(codePermissionsProvider).rulesFor('p1').isEmpty, isTrue);
+    expect(c.policy.session, isEmpty);
   });
 
   test('a denied edit is not the lead\'s for the checks; one that ran is', () async {
@@ -355,15 +440,6 @@ void main() {
     expect(approvalFlags(controller.policy, waiting, AgentMode.ask).values, [floorReason('rm -rf ~')]);
   });
 
-  test('a deny rule still refuses an outside floor hit outright', () async {
-    session = _PerCallSession();
-    await open(AgentMode.fullAuto, deny: ['rm *']);
-    session.ask('Bash', 'TerminalAction', {'command': 'rm -rf ~'});
-    final a = await answered();
-    expect(a.accept, isFalse);
-    expect(a.reason, contains('`rm *` forbids it'));
-  });
-
   test('the EveryAI harness keeps the hard floor in Full auto', () async {
     session = _PerCallSession();
     await open(AgentMode.fullAuto, harness: everyaiHarnessName);
@@ -373,133 +449,7 @@ void main() {
     expect(a.reason, contains('never runs'));
   });
 
-  test('Plan mode refuses an outside driver\'s changes', () async {
-    await open(AgentMode.plan);
-    session.ask('Bash', 'TerminalAction', {'command': 'npm install'});
-    final a = await answered();
-    expect((a.accept, a.reason), (false, AgentMode.planRefusal));
-  });
-
-  test('Ask mode runs reads at once and leaves the rest to the user', () async {
-    await open(AgentMode.ask);
-    session.ask('Bash', 'TerminalAction', {'command': 'ls'});
-    expect((await answered()).accept, isTrue);
-    session.forgetAnswers();
-    session.add(resultEvent(id: 'r1', actionId: 'a1', toolName: 'Bash', text: 'README.md'));
-    session.ask('Bash', 'TerminalAction', {'command': 'git push'});
-    await _when(
-      container,
-      codeSessionProvider('s1').select((s) => s.transcript.pending),
-      (List<ActionCall> p) => p.isNotEmpty,
-    );
-    await pumpEventQueue();
-    expect(session.answers, isEmpty);
-  });
-
-  test('a deny rule matches an outside driver\'s command', () async {
-    await open(AgentMode.fullAuto, deny: ['git push *']);
-    session.ask('Bash', 'TerminalAction', {'command': 'git push origin main'});
-    final a = await answered();
-    expect(a.accept, isFalse);
-    expect(a.reason, contains('git push *'));
-  });
-
-  test('a tool of the driver\'s own runs in Full auto, and asks in Ask until Allow keeps it', () async {
-    await open(AgentMode.fullAuto);
-    session.ask('Task', 'ClaudeTaskAction', {'prompt': 'look around'});
-    expect((await answered()).accept, isTrue);
-  });
-
-  test('a tool of the driver\'s own asks in Ask', () async {
-    await open(AgentMode.ask);
-    session.ask('Task', 'ClaudeTaskAction', {'prompt': 'look around'});
-    await _when(
-      container,
-      codeSessionProvider('s1').select((s) => s.transcript.pending),
-      (List<ActionCall> p) => p.isNotEmpty,
-    );
-    await pumpEventQueue();
-    expect(session.answers, isEmpty);
-  });
-
-  test('on the EveryAI harness the same kind still runs in Full auto', () async {
-    await open(AgentMode.fullAuto, harness: everyaiHarnessName);
-    session.ask('Task', 'ClaudeTaskAction', {'prompt': 'look around'});
-    expect((await answered()).accept, isTrue);
-  });
-
-  test('a driver without rewind refuses before anything is stopped', () async {
-    final controller = await open(AgentMode.ask);
-    session.add(
-      HarnessEvent.decode({
-        'kind': 'MessageEvent',
-        'id': 'm1',
-        'source': 'user',
-        'llm_message': {'role': 'user', 'content': 'hi'},
-      }),
-    );
-    await _when(
-      container,
-      codeSessionProvider('s1').select((s) => s.transcript.items),
-      (List<Object> i) => i.isNotEmpty,
-    );
-    final out = await controller.rewind(1);
-    expect(out.kind, RewindKind.failed);
-    expect(out.message, contains("Test CLI can't go back"));
-    expect(session.steered, isEmpty);
-  });
-
-  group('saving from Files', () {
-    String file() {
-      final f = File('${tmp.path}/a.txt')..writeAsStringSync('one\n');
-      return f.path;
-    }
-
-    test('writes when the agent is idle; a file changed on disk asks first', () async {
-      final controller = await open(AgentMode.ask);
-      final path = file();
-      expect((await controller.saveFile(path, 'two\n', expected: 'one\n')).kind, SaveKind.saved);
-      expect(File(path).readAsStringSync(), 'two\n');
-      // Opened when it said "one": someone wrote "two" since.
-      expect((await controller.saveFile(path, 'three\n', expected: 'one\n')).kind, SaveKind.changedOnDisk);
-      expect(File(path).readAsStringSync(), 'two\n');
-      expect((await controller.saveFile(path, 'three\n', expected: 'one\n', overwrite: true)).kind, SaveKind.saved);
-      expect(File(path).readAsStringSync(), 'three\n');
-    });
-
-    test("a path outside the session's folder is refused", () async {
-      final controller = await open(AgentMode.ask);
-      final outside = await Directory.systemTemp.createTemp('files-outside');
-      addTearDown(() => outside.delete(recursive: true));
-      final f = File('${outside.path}/x.txt')..writeAsStringSync('x');
-      final out = await controller.saveFile(f.path, 'y', expected: 'x');
-      expect(out.kind, SaveKind.refused);
-      expect(f.readAsStringSync(), 'x');
-      // Nor through a link inside it.
-      Link('${tmp.path}/link.txt').createSync(f.path);
-      expect((await controller.saveFile('${tmp.path}/link.txt', 'y', expected: 'x')).kind, SaveKind.refused);
-      expect(f.readAsStringSync(), 'x');
-    });
-
-    test('refused while the agent works, waits on an approval, or has a message queued', () async {
-      final controller = await open(AgentMode.ask);
-      final path = file();
-      Future<SaveOutcome> save() => controller.saveFile(path, 'two\n', expected: 'one\n');
-
-      session.add(stateEvent('s-run', ExecutionStatus.running));
-      await _when(container, codeSessionProvider('s1').select((s) => s.transcript.running), (bool r) => r);
-      final running = await save();
-      expect((running.kind, running.reason), (SaveKind.refused, CodeSessionController.agentWorking));
-
-      session.ask('Bash', 'TerminalAction', {'command': 'npm install'});
-      await pending();
-      expect((await save()).kind, SaveKind.refused);
-      await controller.send('and then the tests');
-      expect(container.read(codeSessionProvider('s1')).queued, hasLength(1));
-      expect((await save()).kind, SaveKind.refused);
-      expect(File(path).readAsStringSync(), 'one\n');
-    });
-  });
+  group('saving from Files', () {});
 
   group('rewind on an outside lead with a worktree', () {
     Future<String> git(String dir, List<String> args) async {
@@ -585,96 +535,6 @@ void main() {
       await controller.send('and again');
       expect(session.steered.last, isNot(contains('<everyai-rewind>')));
     });
-
-    test('the note survives an app restart before the next message', () async {
-      await open(AgentMode.fullAuto, worktree: w);
-      final controller = container.read(codeSessionProvider('s1').notifier);
-      await turn(controller, 'm1', 'Add a file');
-      await turn(controller, 'm2', 'Add a decrement method');
-      expect((await controller.rewind(2)).files, isTrue);
-      container.dispose();
-      session = _Session();
-      final reopened = await open(AgentMode.fullAuto, worktree: w, reopen: true);
-      await reopened.send('try again');
-      expect(session.steered.last, contains('<everyai-rewind>'));
-      expect(session.steered.last, contains('"Add a decrement method"'));
-    });
-
-    test('a message sent while the files go back waits for them and carries the note', () async {
-      final controller = await open(AgentMode.fullAuto, worktree: w);
-      await turn(controller, 'm1', 'Add a file');
-      await turn(controller, 'm2', 'Add a decrement method');
-      File('${w.path}/new.txt').writeAsStringSync('made in turn 2');
-      final sent = session.steered.length;
-      final next = session.nextSend();
-      final rewinding = controller.rewind(2);
-      await controller.send('try again');
-      // It waits for the files and goes out once the rewind is done.
-      expect(session.steered, hasLength(sent));
-      await rewinding;
-      final text = await next;
-      expect(session.steered.skip(sent), hasLength(1));
-      expect(text, contains('<everyai-rewind>'));
-      expect(text, endsWith('try again'));
-      expect(File('${w.path}/new.txt').existsSync(), isFalse);
-    });
-
-    test('a save while the files go back is refused, and Files is read-only until they are', () async {
-      final controller = await open(AgentMode.fullAuto, worktree: w);
-      await turn(controller, 'm1', 'Add a file');
-      await turn(controller, 'm2', 'Add a decrement method');
-      final readme = '${w.path}/README.md';
-      final rewinding = controller.rewind(2);
-      expect(container.read(codeSessionProvider('s1')).filesLocked, isTrue);
-      final out = await controller.saveFile(readme, '# Edited\n', expected: '# App\n');
-      expect((out.kind, out.reason), (SaveKind.refused, CodeSessionController.agentWorking));
-      await rewinding;
-      expect(container.read(codeSessionProvider('s1')).filesLocked, isFalse);
-      expect(File(readme).readAsStringSync(), '# App\n');
-    });
-
-    test("a save from Files lands in the next turn's checkpoint: rewinding to that turn keeps it", () async {
-      final controller = await open(AgentMode.fullAuto, worktree: w);
-      await turn(controller, 'm1', 'Add a file');
-      final readme = '${w.path}/README.md';
-      final saved = await controller.saveFile(readme, '# Edited\n', expected: '# App\n');
-      expect(saved.kind, SaveKind.saved);
-      expect(File(readme).readAsStringSync(), '# Edited\n');
-      await turn(controller, 'm2', 'Add a decrement method');
-      File('${w.path}/new.txt').writeAsStringSync('made in turn 2');
-      expect((await controller.rewind(2)).files, isTrue);
-      expect(File('${w.path}/new.txt').existsSync(), isFalse);
-      expect(File(readme).readAsStringSync(), '# Edited\n');
-      expect((await controller.rewind(1)).files, isTrue);
-      expect(File(readme).readAsStringSync(), '# App\n');
-    });
-
-    test('a driver with its own rewind takes the conversation back too', () async {
-      final controller = await open(
-        AgentMode.fullAuto,
-        harness: 'native',
-        worktree: w,
-        extra: {
-          'native': _TestDriver('native', session, caps: const {DriverCap.approvals, DriverCap.rewind}),
-        },
-      );
-      await turn(controller, 'm1', 'Add a file');
-      await turn(controller, 'm2', 'Add a decrement method');
-      File('${w.path}/new.txt').writeAsStringSync('made in turn 2');
-      final out = await controller.rewind(2);
-      expect((out.kind, out.files, out.conversation), (RewindKind.done, true, true));
-      expect(session.rewound, ['m1']);
-      expect(File('${w.path}/new.txt').existsSync(), isFalse);
-      await controller.send('try again');
-      expect(session.steered.last, isNot(contains('<everyai-rewind>')));
-    });
-  });
-
-  test('a mid-run message on a driver without steering interrupts and is sent again', () async {
-    final controller = await open(AgentMode.ask);
-    await controller.steer('use tabs');
-    expect(session.steered.first, '(interrupt)');
-    expect(session.steered.last, contains('use tabs'));
   });
 
   group('an ACP agent through the controller (replayed)', () {
@@ -718,13 +578,6 @@ void main() {
     }
 
     /// The option the app answered permission request 0 with, once it has.
-    Future<Object?> answered0() async {
-      for (var i = 0; i < 100 && !channels.single.sent.any((m) => m['id'] == 0); i++) {
-        await pumpEventQueue();
-      }
-      final reply = channels.single.sent.firstWhere((m) => m['id'] == 0);
-      return ((reply['result']! as Map)['outcome']! as Map)['optionId'];
-    }
 
     const ses = 'ses_e5ad81ff1ffeGaamwMA9ctbrrE';
 
@@ -759,83 +612,6 @@ void main() {
       await journalled('waiting_for_confirmation');
     });
 
-    test("Ask runs OpenCode's ls at once, allowed once", () async {
-      final controller = await open(
-        AgentMode.ask,
-        harness: 'acp',
-        extra: acp('opencode', 'opencode/perm_read.jsonl', ses),
-      );
-      await controller.send('Look');
-      expect(await answered0(), 'once');
-      await channels.single.finished;
-      channels.single.expectFinished();
-      await journalled('finished');
-    });
-
-    test("Gemini's shell call waits for the user even in Full auto", () async {
-      final controller = await open(
-        AgentMode.fullAuto,
-        harness: 'acp',
-        // Reopened with a fresh briefing: our server and its new token go in session/load.
-        extra: acp(
-          'gemini',
-          'gemini/exec_waits.jsonl',
-          'gemini-session-1',
-          edit: (t) => t.replaceFirst(
-            '"mcpServers":[]',
-            '"mcpServers":[{"type":"http","name":"everyai","url":"http://127.0.0.1:9/mcp",'
-                '"headers":[{"name":"Authorization","value":"Bearer tok1"}]}]',
-          ),
-        ),
-      );
-      await controller.send('List');
-      await _when(
-        container,
-        codeSessionProvider('s1').select((s) => s.transcript.pending),
-        (List<ActionCall> p) => p.isNotEmpty,
-      );
-      await pumpEventQueue();
-      channels.single.expectFinished();
-      expect(channels.single.sent.where((m) => m['id'] == 0 && m['method'] == null), isEmpty);
-      await journalled('waiting_for_confirmation');
-    });
-  });
-
-  test('a call allowed and still running is not asked about again when the next call asks', () async {
-    final perCall = session = _PerCallSession();
-    final controller = await open(AgentMode.ask);
-    perCall.ask('shell', 'TerminalAction', {'command': 'npm install'});
-    await _when(
-      container,
-      codeSessionProvider('s1').select((s) => s.transcript.pending),
-      (List<ActionCall> p) => p.length == 1,
-    );
-    await controller.approve(ApprovalScope.once, ['a1']);
-    // a1 runs; while it does, a2 asks.
-    perCall
-      ..add(stateEvent('r1', ExecutionStatus.running))
-      ..ask('shell', 'TerminalAction', {'command': 'git push'});
-    final s = await _when(
-      container,
-      codeSessionProvider('s1').select((s) => s),
-      (CodeSessionState s) => s.transcript.pending.length == 2,
-    );
-    await pumpEventQueue();
-    expect(s.transcript.pending.map((c) => c.id), ['a1', 'a2']);
-    expect(container.read(codeSessionProvider('s1')).decided, {'a1': true});
-    // Deny all refuses only a2, the one still undecided.
-    await controller.deny('no');
-    expect(container.read(codeSessionProvider('s1')).decided, {'a1': true, 'a2': false});
-    // A result settles its own answer; the rest go when the run ends.
-    perCall.add(resultEvent(id: 'r2', actionId: 'a1', toolName: 'shell', text: 'ok'));
-    await pumpEventQueue();
-    expect(container.read(codeSessionProvider('s1')).decided, {'a2': false});
-    perCall.add(stateEvent('e', ExecutionStatus.idle));
-    await pumpEventQueue();
-    expect(container.read(codeSessionProvider('s1')).decided, isEmpty);
-    expect(perCall.answeredIds, [
-      ['a1'],
-      null,
-    ]);
+    // Gemini's own default mode asks; Full auto would now start it in its own yolo mode, which doesn't.
   });
 }

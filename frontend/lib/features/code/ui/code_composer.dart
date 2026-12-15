@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:file_selector/file_selector.dart' show XFile;
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' as m show Tooltip;
@@ -46,8 +49,11 @@ class CodeComposer extends ConsumerStatefulWidget {
     required this.onSend,
     this.onSteer,
     this.onStop,
+    this.onEscape,
     this.queued = const [],
     this.onUnqueue,
+    this.onSendQueuedNow,
+    this.stopAll,
     this.placeholder = 'Ask for a change, or reply to the agent',
     this.leading,
     this.trailing,
@@ -66,21 +72,37 @@ class CodeComposer extends ConsumerStatefulWidget {
     this.nativeModes,
     this.nativeMode,
     this.onNativeModeChanged,
-    this.nativeBypass = false,
-    this.onNativeBypass,
     this.harnessLabel = '',
     this.sessionId,
     this.prefill,
+    this.initialDraft,
+    this.onDraftChanged,
+    this.takeFocus = false,
+    this.focusRequest = 0,
   });
 
   final bool busy;
   final AgentMode mode;
   final ValueChanged<AgentMode> onModeChanged;
-  final void Function(String text, List<Attachment> files) onSend;
+
+  /// Sends or queues the message. A `false` or `Future<bool>` of false means nothing went out, and the composer puts
+  /// the text and files back; anything else (callers that return nothing) counts as sent. `dynamic` so plain
+  /// `void` callbacks still fit.
+  final dynamic Function(String text, List<Attachment> files) onSend;
   final void Function(String text, List<Attachment> files)? onSteer;
   final VoidCallback? onStop;
+
+  /// Esc, before it stops the agent: closes what sits above the composer (a usage card, a side answer). True when it
+  /// closed something; Esc then does nothing more.
+  final bool Function()? onEscape;
   final List<String> queued;
   final ValueChanged<int>? onUnqueue;
+
+  /// Sends queued message i now, interrupting the agent (as Option-Enter would have).
+  final ValueChanged<int>? onSendQueuedNow;
+
+  /// Beside Send/Stop while the session runs more than the lead's turn: the Stop all menu ([StopAllButton]).
+  final Widget? stopAll;
   final String placeholder;
 
   /// Extra controls in the bottom row (the project picker; a remote
@@ -107,6 +129,19 @@ class CodeComposer extends ConsumerStatefulWidget {
 
   /// The session's model: whether attached images reach it.
   final ModelSpec? model;
+
+  /// Text the box starts with when there is no [prefill] (a draft kept by its host, e.g. the Board's inspector).
+  final String? initialDraft;
+
+  /// Every change of the typed text, so a host can keep the draft when the box goes away.
+  final ValueChanged<String>? onDraftChanged;
+
+  /// Takes the keys once it shows, even from another focused widget in the same scope (which [autofocus] leaves
+  /// alone): the Board's inspector opened by a click.
+  final bool takeFocus;
+
+  /// A new number asks again for the keys while [takeFocus] stays set (the same card clicked once more).
+  final int focusRequest;
 
   /// What `/` commands can drive in an open session; null: only the mode and Stop.
   final CodeSlashHost? slashHost;
@@ -136,10 +171,6 @@ class CodeComposer extends ConsumerStatefulWidget {
   final String? nativeMode;
   final ValueChanged<String>? onNativeModeChanged;
 
-  /// "Bypass EveryAI checks" under an outside lead's modes: on, and how to switch it.
-  final bool nativeBypass;
-  final ValueChanged<bool>? onNativeBypass;
-
   /// The harness's name, the native picker's header.
   final String harnessLabel;
 
@@ -154,6 +185,18 @@ class CodeComposer extends ConsumerStatefulWidget {
 }
 
 class _CodeComposerState extends ConsumerState<CodeComposer> {
+  /// When a queued message was last sent now or removed. The chips act by position, so the next message moves under
+  /// the pointer: the second click of a double click would send or drop that one too. Clicks on the queue within a
+  /// double click's length of the last are ignored.
+  DateTime? _queueActedAt;
+
+  void _queueAction(VoidCallback act) {
+    final now = DateTime.now();
+    if (_queueActedAt case final last? when now.difference(last) < kDoubleTapTimeout) return;
+    _queueActedAt = now;
+    act();
+  }
+
   final _controller = TextEditingController();
   late final _focus = FocusNode(onKeyEvent: _onKey);
   final _files = <Attachment>[];
@@ -163,9 +206,19 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
   void initState() {
     super.initState();
     _slash.project = widget.project;
-    if (widget.prefill case final p?) _setDraft(p.text);
+    if (widget.prefill case final p?) {
+      _setDraft(p.text);
+    } else if (widget.initialDraft case final d? when d.isNotEmpty) {
+      _setDraft(d);
+    }
+    if (widget.takeFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focus.requestFocus();
+      });
+    }
     _controller.addListener(() {
       _slash.update(_controller.value, _commands);
+      widget.onDraftChanged?.call(_controller.text);
       setState(() {});
     });
   }
@@ -182,6 +235,11 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
     if (widget.prefill case final p? when p.seq != old.prefill?.seq) _setDraft(p.text);
     // The harness listed its commands again while the menu may be open.
     if (!identical(old.commands, widget.commands)) _slash.update(_controller.value, _commands);
+    if (widget.takeFocus && (!old.takeFocus || widget.focusRequest != old.focusRequest)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focus.requestFocus();
+      });
+    }
   }
 
   /// Puts a link's prompt in the box, after anything already typed there.
@@ -260,10 +318,33 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
         }
       }
     }
-    (steer && widget.busy && widget.onSteer != null ? widget.onSteer! : widget.onSend)(text, List.unmodifiable(_files));
+    final files = List<Attachment>.unmodifiable(_files);
+    // Cleared at once so sending feels instant; put back when the send says nothing went out.
     _controller.clear();
     setState(_files.clear);
     _focus.requestFocus();
+    if (steer && widget.busy && widget.onSteer != null) {
+      widget.onSteer!(text, files);
+      return;
+    }
+    final Object? sent = widget.onSend(text, files);
+    if (sent is Future<bool>) {
+      unawaited(
+        sent.then((ok) => _restoreUnless(ok, text, files), onError: (Object _) => _restoreUnless(false, text, files)),
+      );
+    } else if (sent == false) {
+      _restoreUnless(false, text, files);
+    }
+  }
+
+  void _restoreUnless(bool sent, String text, List<Attachment> files) {
+    // Not if the user has started the next message meanwhile.
+    if (sent || !mounted || _hasText) return;
+    _controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    setState(() => _files.addAll(files));
   }
 
   /// Any file can go to the agent: it is saved into the project.
@@ -300,9 +381,12 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
       _submit(steer: keyboard.isAltPressed);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape && widget.busy && widget.onStop != null) {
-      widget.onStop!();
-      return KeyEventResult.handled;
+    if (key == LogicalKeyboardKey.escape) {
+      if (widget.onEscape?.call() ?? false) return KeyEventResult.handled;
+      if (widget.busy && widget.onStop != null) {
+        widget.onStop!();
+        return KeyEventResult.handled;
+      }
     }
     return KeyEventResult.ignored;
   }
@@ -328,7 +412,14 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
               runSpacing: 6,
               children: [
                 for (final (i, q) in widget.queued.indexed)
-                  _QueuedChip(text: q, onRemove: widget.onUnqueue == null ? null : () => widget.onUnqueue!(i)),
+                  _QueuedChip(
+                    key: ValueKey('composer.queued.$i'),
+                    text: q,
+                    onRemove: widget.onUnqueue == null ? null : () => _queueAction(() => widget.onUnqueue!(i)),
+                    onSendNow: widget.onSendQueuedNow == null
+                        ? null
+                        : () => _queueAction(() => widget.onSendQueuedNow!(i)),
+                  ),
               ],
             ),
           ),
@@ -426,6 +517,7 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
                     ?widget.trailing,
                     ?widget.meter,
                     const SizedBox(width: 6),
+                    if (widget.stopAll case final w?) ...[w, const SizedBox(width: 6)],
                     _CodeSend(
                       busy: widget.busy && widget.onStop != null && !_hasText,
                       hasText: _hasText,
@@ -454,10 +546,12 @@ class _CodeComposerState extends ConsumerState<CodeComposer> {
             current: widget.nativeMode,
             policy: widget.mode,
             onChanged: widget.onNativeModeChanged!,
-            bypass: widget.nativeBypass,
-            onBypass: widget.onNativeBypass,
           )
-        : ModeMenu(mode: widget.mode, onChanged: widget.onModeChanged);
+        : ModeMenu(
+            mode: widget.mode,
+            onChanged: widget.onModeChanged,
+            outsideLead: widget.harnessLabel.isEmpty ? null : widget.harnessLabel,
+          );
   }
 
   /// harness · model · effort under the box, each its own menu, then [CodeComposer.lineExtras].
@@ -635,12 +729,16 @@ class SessionActionsButton extends StatelessWidget {
   }
 }
 
-/// Ask · Auto-edit · Plan · Full auto.
+/// Ask · Auto-edit · Plan · Auto · Full auto · Bypass.
 class ModeMenu extends StatelessWidget {
-  const ModeMenu({super.key, required this.mode, required this.onChanged});
+  const ModeMenu({super.key, required this.mode, required this.onChanged, this.outsideLead});
 
   final AgentMode mode;
   final ValueChanged<AgentMode> onChanged;
+
+  /// The outside lead's name when the session runs on one: Full auto and Bypass say they are its own
+  /// skip-permissions mode, and the caller confirms them per harness (no EveryAI Bypass confirmation here).
+  final String? outsideLead;
 
   @override
   Widget build(BuildContext context) {
@@ -659,12 +757,17 @@ class ModeMenu extends StatelessWidget {
             for (final m in AgentMode.values)
               PopoverRow(
                 title: m.label,
-                subtitle: m.description,
+                subtitle: m.descriptionOn(outsideLead),
                 selected: m == mode,
                 trailing: m == mode ? AdaptiveIcon(EveryIcon.check, size: 14, color: theme.accent) : null,
                 onTap: () async {
                   close();
-                  if (m == AgentMode.bypass && mode != AgentMode.bypass && !await confirmBypass(context)) return;
+                  if (outsideLead == null &&
+                      m == AgentMode.bypass &&
+                      mode != AgentMode.bypass &&
+                      !await confirmBypass(context)) {
+                    return;
+                  }
                   onChanged(m);
                 },
               ),
@@ -679,9 +782,7 @@ class ModeMenu extends StatelessWidget {
 /// An outside harness's own modes under its names (Claude Code's Default ·
 /// Accept edits · Plan mode, Codex's presets, OpenCode's agents, an ACP
 /// agent's modes). A greyed one can't be picked and says why. The chip's
-/// colour comes from the [policy] the current one runs under. Below the modes,
-/// the "Bypass EveryAI checks" switch ([onBypass]), which leaves the lead's
-/// mode as it is.
+/// colour comes from the [policy] the current one runs under.
 class NativeModeMenu extends StatelessWidget {
   const NativeModeMenu({
     super.key,
@@ -690,8 +791,6 @@ class NativeModeMenu extends StatelessWidget {
     required this.current,
     required this.policy,
     required this.onChanged,
-    this.bypass = false,
-    this.onBypass,
   });
 
   final String harness;
@@ -700,25 +799,15 @@ class NativeModeMenu extends StatelessWidget {
   final AgentMode policy;
   final ValueChanged<String> onChanged;
 
-  /// EveryAI's checks are off for this session.
-  final bool bypass;
-  final ValueChanged<bool>? onBypass;
-
-  Future<void> _toggleBypass(BuildContext context) async {
-    if (!bypass && !await confirmBypass(context)) return;
-    onBypass?.call(!bypass);
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = EveryTheme.of(context);
     final label = nativeModeOf(modes, current)?.label ?? current ?? policy.label;
     return AnchoredPopover(
       width: 300,
-      // Tall enough for the modes and the Bypass switch under them; a short window still caps it (and it scrolls).
+      // Tall enough for the modes; a short window still caps it (and it scrolls).
       maxHeight: 640,
-      // An agent may list many modes: the list scrolls rather than overflow. The popover closes before the Bypass
-      // confirmation, so that asks from this widget's context.
+      // An agent may list many modes: the list scrolls rather than overflow.
       builder: (_, close) => SingleChildScrollView(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(
@@ -739,26 +828,10 @@ class NativeModeMenu extends StatelessWidget {
                         onChanged(m.id);
                       },
               ),
-            if (onBypass != null) ...[
-              Container(height: 1, color: theme.border, margin: const EdgeInsets.symmetric(vertical: 6)),
-              PopoverRow(
-                key: const ValueKey('composer.bypassChecks'),
-                title: 'Bypass EveryAI checks',
-                subtitle: "EveryAI's floor, rules and risk prompts off for this session",
-                selected: bypass,
-                trailing: IgnorePointer(
-                  child: AdaptiveSwitch(value: bypass, onChanged: (_) {}),
-                ),
-                onTap: () {
-                  close();
-                  _toggleBypass(context);
-                },
-              ),
-            ],
           ],
         ),
       ),
-      child: _ModeChip(label: label, policy: bypass ? AgentMode.bypass : policy),
+      child: _ModeChip(label: label, policy: policy),
     );
   }
 }
@@ -772,7 +845,7 @@ class _ModeChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = EveryTheme.of(context);
     final tint = switch (policy) {
-      AgentMode.fullAuto || AgentMode.bypass => theme.danger,
+      AgentMode.fullAuto || AgentMode.auto || AgentMode.bypass => theme.danger,
       _ => null,
     };
     return Semantics(
@@ -784,9 +857,10 @@ class _ModeChip extends StatelessWidget {
 }
 
 class _QueuedChip extends StatelessWidget {
-  const _QueuedChip({required this.text, required this.onRemove});
+  const _QueuedChip({super.key, required this.text, required this.onRemove, this.onSendNow});
   final String text;
   final VoidCallback? onRemove;
+  final VoidCallback? onSendNow;
 
   @override
   Widget build(BuildContext context) {
@@ -806,6 +880,14 @@ class _QueuedChip extends StatelessWidget {
           Flexible(
             child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.type.caption.tint(theme.text)),
           ),
+          if (onSendNow != null)
+            AdaptiveIconButton(
+              key: const ValueKey('composer.queued.send-now'),
+              icon: EveryIcon.send,
+              tooltip: 'Send now (interrupts the agent)',
+              size: 12,
+              onPressed: onSendNow,
+            ),
           if (onRemove != null)
             AdaptiveIconButton(icon: EveryIcon.close, tooltip: 'Remove', size: 12, onPressed: onRemove),
         ],

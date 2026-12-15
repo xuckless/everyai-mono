@@ -19,6 +19,8 @@
 //! error {message, retryable}.
 const std = @import("std");
 const byok = @import("byok.zig");
+const local = @import("local.zig");
+const local_models = @import("local_models.zig");
 const anole = @import("anole");
 const App = @import("main.zig").App;
 const auth = @import("auth.zig");
@@ -236,6 +238,8 @@ const CallOpts = struct {
     /// Makes the call use this tool (`tool_choice` names it). Sits after the
     /// tools and system prompt in the body, so the cached prefix is unchanged.
     force_tool: ?[]const u8 = null,
+    /// A small local model ([local.light]): the light prompt, no mode block.
+    light: bool = false,
 };
 
 /// True when `name` is one of the tools every chat request defines.
@@ -288,7 +292,11 @@ fn buildBody(arena: std.mem.Allocator, model: []const u8, mode: Mode, with_tools
     try s.beginObject();
     try s.objectField("role");
     try s.write("system");
-    try writeSystem(&s, modes.block(mode, with_tools), bp, ttl);
+    if (opts.light) {
+        try writeContent(&s, tools.light_system_prompt, null, false, ttl);
+    } else {
+        try writeSystem(&s, modes.block(mode, with_tools), bp, ttl);
+    }
     try s.endObject();
     for (messages, 0..) |m, i| {
         try s.beginObject();
@@ -381,7 +389,7 @@ fn stream(app: *App, req: *anole.Request, res: *anole.Response) !void {
     for (body.messages) |m| if (m.content != .string and m.content != .array)
         return req.invalid("messages", "chat.content_shape", "content must be a string or an array of parts");
 
-    app.catalog.ensureFresh(app.upstream, req.io, app.cfg.markup);
+    app.catalog.ensureFresh(app.upstream, req.io, app.cfg.priceMarkup());
     // The Auto model: the decider picks the mode, rich answers and the
     // model, and the turn runs as if the app had sent them.
     var picked: ?auto.Pick = null;
@@ -394,12 +402,21 @@ fn stream(app: *App, req: *anole.Request, res: *anole.Response) !void {
         picked = p;
     };
     var model = body.model orelse app.cfg.default_model;
-    var facts = app.catalog.facts(req.io, model);
+    // A local model (local.zig): what the app says it can do, on the server it named.
+    const on_local = app.isLocal(req, model);
+    if (app.cfg.local_mode and local.isLocalId(model) and !on_local)
+        return req.invalid("model", "chat.local_server", "a local model needs X-Local-Base-Url");
+    var facts = if (on_local) local.facts(local.capsOf(req)) else app.catalog.facts(req.io, model);
     // Research is led by the user's model with tools; one without them hands
-    // the question to the deep-research model instead.
+    // the question to the deep-research model instead. A local model without
+    // tools stays put and answers as in Chat (the research model is on OpenRouter).
     if (body.mode == .research and !(facts.tools and body.tools_enabled)) {
-        model = app.cfg.research_model;
-        facts = app.catalog.facts(req.io, model);
+        if (on_local) {
+            body.mode = .chat;
+        } else {
+            model = app.cfg.research_model;
+            facts = app.catalog.facts(req.io, model);
+        }
     }
     // Only the newest user message's attachments are being sent now; earlier
     // ones (resent with the history) become notes when the model can't read them.
@@ -413,7 +430,7 @@ fn stream(app: *App, req: *anole.Request, res: *anole.Response) !void {
     }
     body.messages = msgs;
     const native_ok = modes.nativeOk(body.mode, body.tools_enabled and facts.tools);
-    const on_key = byok.Keys.of(req).covers(model, native_ok);
+    const on_key = on_local or byok.Keys.of(req).covers(model, native_ok);
     // A self-run server without its own key: the user's key or nothing.
     if (app.keyless(on_key, model, native_ok)) {
         res.status = .bad_request;
@@ -435,16 +452,49 @@ fn stream(app: *App, req: *anole.Request, res: *anole.Response) !void {
         if (p.outcome) |o| try sink.send("usage", .{ .kind = "decide", .model = o.model, .prompt_tokens = o.prompt_tokens, .completion_tokens = o.completion_tokens, .cached_tokens = o.cached_tokens, .cache_write_tokens = 0, .charged_micros = o.charged_micros, .byok_cost_micros = o.byok_cost_micros });
     }
 
-    run(app, req, who, model, body, facts, sink) catch |err| switch (err) {
+    // A local model's state (local_models.zig): loading until the turn runs.
+    const tracked: ?local_models.Registry.Model = if (on_local) blk: {
+        const server = local.serverOf(req, .chat).?;
+        break :blk .{ .kind = server.kind, .base_url = server.base_url, .name = local.nameOf(model), .api_key = server.api_key };
+    } else null;
+    const loading = if (tracked) |m| local_models.turnStarts(app, req.io, m) else false;
+    run(app, req, who, model, body, facts, sink) catch |err| {
+        if (tracked) |m| local_models.turnEnded(app, req.io, m, loading, if (isConnectError(err))
+            "Couldn't reach the local model's server."
+        else if (err == error.Upstream)
+            "The local server refused the request."
+        else
+            @errorName(err));
+        return turnFailed(err, on_local, req, sink, &ev);
+    };
+    if (tracked) |m| local_models.turnEnded(app, req.io, m, loading, null);
+    try ev.end();
+}
+
+fn turnFailed(err: anyerror, on_local: bool, req: *anole.Request, sink: Sink, ev: anytype) !void {
+    switch (err) {
         error.Upstream, error.OutOfCredits => {}, // already reported
         // A restart: the app retries the turn once the server is back.
         error.ServerDraining => sink.send("error", .{ .message = "The server is restarting. Try again in a moment.", .retryable = true }) catch {},
         else => {
             req.log().err("chat turn failed", .{ .err = @errorName(err) });
-            sink.send("error", .{ .message = "Something went wrong while answering.", .retryable = true }) catch {};
+            // A local model's server that isn't there (stopped, moved ports): say so, not a generic failure.
+            const message = if (on_local and isConnectError(err))
+                "Couldn't reach the local model's server. Start it (Settings → Local models), or pick another model."
+            else
+                "Something went wrong while answering.";
+            sink.send("error", .{ .message = message, .retryable = true }) catch {};
         },
-    };
+    }
     try ev.end();
+}
+
+/// Errors that mean nothing listens where the request went.
+fn isConnectError(err: anyerror) bool {
+    return switch (err) {
+        error.ConnectionRefused, error.ConnectionResetByPeer, error.NetworkUnreachable, error.HostUnreachable, error.ConnectionTimedOut, error.UnknownHostName => true,
+        else => false,
+    };
 }
 
 fn run(app: *App, req: *anole.Request, who: auth.Identity, model: []const u8, body: ChatRequest, facts: @import("models.zig").Catalog.Facts, sink: Sink) !void {
@@ -465,17 +515,26 @@ fn run(app: *App, req: *anole.Request, who: auth.Identity, model: []const u8, bo
             else => try messages.append(arena, .{ .role = role, .content = textOf(m.content) }),
         }
     }
-    const with_tools = body.tools_enabled and facts.tools;
+    const light = app.isLocal(req, model) and local.light(local.capsOf(req));
+    const with_tools = body.tools_enabled and facts.tools and !light;
     var inquiry: research.State = .{ .depth = body.research_depth orelse .standard };
     var docs: Artifacts = .{};
     for (messages.items) |m| if (std.mem.eql(u8, m.role, "assistant")) try docs.seed(arena, m.content);
     var pictures: ImageBook = .{};
     try pictures.seed(arena, body.images, body.messages);
+    // Pictures the app returned with its tool answers (the look tool), shown to the model after each step.
+    var looks: Looks = .{ .see = facts.inputs.image };
     var final_text: std.Io.Writer.Allocating = .init(arena);
     // The web plugin (Search without tools) and the Research model need OpenRouter.
     const route = try app.routeFor(req, model, modes.nativeOk(body.mode, with_tools));
     const effort: ?[]const u8 = if (body.effort) |e| (if (facts.reasoning) e.wire(route.provider) else null) else null;
-    const turn: Turn = .{ .app = app, .req = req, .who = who, .model = model, .body = body, .route = route, .with_tools = with_tools, .effort = effort };
+    // Search without tools where OpenRouter's web plugin isn't there (a local
+    // model, no OpenRouter key): search the question first and hand the
+    // results over with it.
+    if (modes.usesPlugin(body.mode, with_tools)) if (route.search) |engine| {
+        try preSearch(app, req, who, body, engine, &messages, sink);
+    };
+    const turn: Turn = .{ .app = app, .req = req, .who = who, .model = model, .body = body, .route = route, .with_tools = with_tools, .effort = effort, .light = light };
 
     var steps: u8 = 0;
     var continuations: u8 = 0;
@@ -543,9 +602,11 @@ fn run(app: *App, req: *anole.Request, who: auth.Identity, model: []const u8, bo
             const output = if (cut_call == i)
                 try truncation.notRun(arena, call.name)
             else
-                try runTool(app, req, who, body, call, sink, &docs, &pictures, &inquiry);
+                try runTool(app, req, who, body, call, sink, &docs, &pictures, &inquiry, &looks);
             try messages.append(arena, .{ .role = "tool", .tool_call_id = call.id, .content = output });
         }
+        // Tool results take text only: the pictures follow them as one user message.
+        if (try looks.take(arena)) |parts| try messages.append(arena, .{ .role = "user", .parts = parts });
         steps += 1;
         // A model that stopped for another reason than tools is done.
         if (!std.mem.eql(u8, result.finish_reason, "tool_calls") and !cut_off and result.text.len > 0) break;
@@ -601,6 +662,8 @@ const Turn = struct {
     body: ChatRequest,
     route: App.Route,
     with_tools: bool,
+    /// A small local model: the light prompt ([local.light]).
+    light: bool = false,
     /// `reasoning.effort` for every call of the turn, or null.
     effort: ?[]const u8 = null,
 
@@ -614,6 +677,7 @@ const Turn = struct {
         };
         var o = opts;
         o.effort = self.effort;
+        o.light = self.light;
         const request_body = try buildBody(self.req.arena, self.model, self.body.mode, self.with_tools, messages, app.cfg.cache_ttl, app.cfg.search_engine, o);
         var up_err: openrouter.UpstreamError = .{ .status = 0, .message = "" };
         const result = openrouter.complete(self.route.up, openrouter.ctxOf(self.req), self.req.arena, request_body, &.{}, deltas, &up_err) catch |err| switch (err) {
@@ -686,10 +750,15 @@ const Artifacts = struct {
             if (openrouter.jsonString(args, "content")) |c| try self.map.put(arena, id, c);
             return null;
         }
+        // A figure (a figure call with an id) is an artifact too: its source is what edit_artifact edits.
+        if (try figureSource(arena, tool, args)) |source| {
+            try self.map.put(arena, id, source);
+            return null;
+        }
         if (!std.mem.eql(u8, tool, "edit_artifact")) return null;
         var content = self.map.get(id) orelse return .{
             .applied = 0,
-            .message = try std.fmt.allocPrint(arena, "Error: there is no artifact \"{s}\" in this chat. Use create_artifact.", .{id}),
+            .message = try std.fmt.allocPrint(arena, "Error: there is no artifact \"{s}\" in this chat. Use create_artifact (an svg_script figure made in this turn can't be edited yet: run svg_script again with the same id and the changed program).", .{id}),
         };
         const edits = if (args == .object) args.object.get("edits") else null;
         const list = if (edits) |e| (if (e == .array) e.array.items else &.{}) else &.{};
@@ -714,6 +783,43 @@ const Artifacts = struct {
         return .{ .applied = applied, .message = message };
     }
 };
+
+/// A figure or deck call's source as the app keeps it (SVG, Mermaid, or a chart's or deck's arguments as JSON
+/// without its id); null for other tools.
+fn figureSource(arena: std.mem.Allocator, tool: []const u8, args: std.json.Value) !?[]const u8 {
+    if (std.mem.eql(u8, tool, "render_svg")) return openrouter.jsonString(args, "svg") orelse "";
+    if (std.mem.eql(u8, tool, "render_diagram")) return openrouter.jsonString(args, "mermaid") orelse "";
+    if (!(std.mem.eql(u8, tool, "render_chart") or std.mem.eql(u8, tool, "make_slides")) or args != .object) return null;
+    var spec: std.json.ObjectMap = .empty;
+    var it = args.object.iterator();
+    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "id")) try spec.put(arena, e.key_ptr.*, e.value_ptr.*);
+    return try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = spec }, .{});
+}
+
+test "artifacts: a figure with an id can be edited like an artifact" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var docs: Artifacts = .{};
+    const svg = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"fig-sun","svg":"<svg viewBox=\"0 0 10 10\"><circle id=\"sun\" fill=\"#fc0\"/></svg>"}
+    , .{});
+    try std.testing.expect(try docs.track(a, "render_svg", svg) == null);
+    const edit = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"fig-sun","edits":[{"old_text":"#fc0","new_text":"#f60"}]}
+    , .{});
+    const out = (try docs.track(a, "edit_artifact", edit)).?;
+    try std.testing.expectEqual(@as(usize, 1), out.applied);
+    try std.testing.expect(std.mem.indexOf(u8, docs.map.get("fig-sun").?, "#f60") != null);
+    // A figure call without an id is a one-off: nothing to track.
+    const loose = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"svg\":\"<svg/>\"}", .{});
+    try std.testing.expect(try docs.track(a, "render_svg", loose) == null);
+    const chart = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"fig-sales","type":"bar","labels":["a"]}
+    , .{});
+    _ = try docs.track(a, "render_chart", chart);
+    try std.testing.expectEqualStrings("{\"type\":\"bar\",\"labels\":[\"a\"]}", docs.map.get("fig-sales").?);
+}
 
 test "artifacts: seed from history, edit, report misses" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -819,7 +925,7 @@ fn toolCallsJson(arena: std.mem.Allocator, calls: []const openrouter.ToolCall) !
 }
 
 /// Runs or forwards one tool call; returns the text the model sees.
-fn runTool(app: *App, req: *anole.Request, who: auth.Identity, body: ChatRequest, call: openrouter.ToolCall, sink: Sink, docs: *Artifacts, pictures: *ImageBook, inquiry: *research.State) ![]const u8 {
+fn runTool(app: *App, req: *anole.Request, who: auth.Identity, body: ChatRequest, call: openrouter.ToolCall, sink: Sink, docs: *Artifacts, pictures: *ImageBook, inquiry: *research.State, looks: *Looks) ![]const u8 {
     const session = body.session;
     const args_text = if (call.arguments.len == 0) "{}" else call.arguments;
     const args = std.json.parseFromSliceLeaky(std.json.Value, req.arena, args_text, .{}) catch {
@@ -837,7 +943,7 @@ fn runTool(app: *App, req: *anole.Request, who: auth.Identity, body: ChatRequest
             // An edit is checked here first, so the model learns about misses.
             const edited = try docs.track(req.arena, call.name, args);
             if (edited) |e| if (e.applied == 0) return e.message;
-            if (declared(body.client_tools, call.name)) return waitForApp(app, req, who, call, args, sink);
+            if (declared(body.client_tools, call.name)) return waitForApp(app, req, who, call, args, sink, looks);
             if (tools.clientOnly(call.name))
                 return std.fmt.allocPrint(req.arena, "Error: {s} is turned off in the user's app. Carry on without it.", .{call.name});
             try sink.send("tool", .{ .id = call.id, .name = call.name, .arguments = args });
@@ -887,7 +993,7 @@ const app_result_max = 100_000;
 
 /// Hands a call to the app (`tool_wait`) and returns its answer for the model:
 /// the result, an "Error: …" the app reported, or a typed timeout.
-fn waitForApp(app: *App, req: *anole.Request, who: auth.Identity, call: openrouter.ToolCall, args: std.json.Value, sink: Sink) ![]const u8 {
+fn waitForApp(app: *App, req: *anole.Request, who: auth.Identity, call: openrouter.ToolCall, args: std.json.Value, sink: Sink, looks: *Looks) ![]const u8 {
     var w: tool_wait.Waiter = .{ .user_id = who.user_id, .call_id = call.id };
     // Linked before the app hears of it, so a quick answer finds it.
     app.waits.add(req.io, &w);
@@ -904,10 +1010,11 @@ fn waitForApp(app: *App, req: *anole.Request, who: auth.Identity, call: openrout
         },
         .answered => |a| {
             try sink.send("tool_status", .{ .id = call.id, .name = call.name, .status = if (a.is_error) "failed" else "done" });
-            const text = if (a.text.len > app_result_max)
+            var text = if (a.text.len > app_result_max)
                 try std.mem.concat(req.arena, u8, &.{ a.text[0..app_result_max], "\n[truncated]" })
             else
                 a.text;
+            if (a.images.len > 0) text = try std.mem.concat(req.arena, u8, &.{ text, try looks.add(req.arena, call.name, a.images) });
             if (!a.is_error) return if (text.len == 0) "Done." else text;
             if (std.mem.startsWith(u8, text, "Error")) return text;
             return std.mem.concat(req.arena, u8, &.{ "Error: ", if (text.len == 0) "the app could not run this tool." else text });
@@ -921,7 +1028,66 @@ const ToolResultBody = struct {
     result: std.json.Value = .null,
     /// The app could not run the tool; `result` says why.
     is_error: bool = false,
+    /// Pictures the model should see with the result (the look tool's renders): PNG, JPEG or WebP data URLs.
+    images: []const []const u8 = &.{},
 };
+
+/// The most pictures one tool answer may carry, and their total size.
+const max_result_images = 6;
+const max_result_image_bytes = 24 * 1024 * 1024;
+
+/// Why `images` can't go to the model, or null.
+fn imagesProblem(pics: []const []const u8) ?[]const u8 {
+    if (pics.len > max_result_images) return "images: at most 6 pictures per tool result";
+    var total: usize = 0;
+    for (pics) |img| {
+        total += img.len;
+        const ok = for ([_][]const u8{ "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64," }) |prefix| {
+            if (std.mem.startsWith(u8, img, prefix) and img.len > prefix.len) break true;
+        } else false;
+        if (!ok) return "images: each must be a PNG, JPEG or WebP data URL";
+    }
+    if (total > max_result_image_bytes) return "images: 24 MiB at most in one tool result";
+    return null;
+}
+
+/// Pictures that came with the app's tool answers in one model step: they go to the model as one user message
+/// after the step's tool results (tool messages carry text only), or, for a model that can't see images, as a note.
+const Looks = struct {
+    see: bool,
+    parts: std.ArrayList(std.json.Value) = .empty,
+
+    /// Keeps `images` for the next message; the line to add to the tool's text result.
+    fn add(self: *Looks, arena: std.mem.Allocator, tool: []const u8, pics: []const []const u8) ![]const u8 {
+        if (!self.see) return std.fmt.allocPrint(arena, "\n[The app made {d} picture(s) here, but this model can't see images: go by the text.]", .{pics.len});
+        try self.parts.append(arena, try textPart(arena, try std.fmt.allocPrint(arena, "[Pictures from your {s} call, in order:]", .{tool})));
+        for (pics) |img| try self.parts.append(arena, try imagePart(arena, img));
+        return std.fmt.allocPrint(arena, "\n[{d} picture(s) follow in the next message.]", .{pics.len});
+    }
+
+    /// The step's pictures as content parts (and empties the list), or null when there were none.
+    fn take(self: *Looks, arena: std.mem.Allocator) !?[]const std.json.Value {
+        if (self.parts.items.len == 0) return null;
+        const out = try self.parts.toOwnedSlice(arena);
+        return out;
+    }
+};
+
+fn textPart(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    var o: std.json.ObjectMap = .empty;
+    try o.put(arena, "type", .{ .string = "text" });
+    try o.put(arena, "text", .{ .string = text });
+    return .{ .object = o };
+}
+
+fn imagePart(arena: std.mem.Allocator, url: []const u8) !std.json.Value {
+    var inner: std.json.ObjectMap = .empty;
+    try inner.put(arena, "url", .{ .string = url });
+    var o: std.json.ObjectMap = .empty;
+    try o.put(arena, "type", .{ .string = "image_url" });
+    try o.put(arena, "image_url", .{ .object = inner });
+    return .{ .object = o };
+}
 
 /// POST /v1/chat/tool_result: the app's answer to a `tool_wait`.
 fn toolResult(app: *App, req: *anole.Request, res: *anole.Response) !void {
@@ -936,7 +1102,8 @@ fn toolResult(app: *App, req: *anole.Request, res: *anole.Response) !void {
         .null => "",
         else => try std.json.Stringify.valueAlloc(req.arena, body.result, .{}),
     };
-    if (!try app.waits.resolve(req.io, app.gpa, who.user_id, body.call_id, text, body.is_error))
+    if (imagesProblem(body.images)) |why| return res.fail(.unprocessable_entity, why);
+    if (!try app.waits.resolveWith(req.io, app.gpa, who.user_id, body.call_id, text, body.is_error, body.images))
         return res.fail(.not_found, "no chat turn is waiting for this call (it finished or timed out)");
     return res.json(.{ .ok = true });
 }
@@ -1025,7 +1192,7 @@ pub fn webSearch(app: *App, req: anytype, who: auth.Identity, session: ?[]const 
     const limit: usize = @intCast(std.math.clamp(intArg(args, "max_results") orelse web.default_results, 1, web.max_results));
     // The web plugin bills per search even on a free model, so a search
     // needs credit even when the chat model is free.
-    billing.preflight(app, req, who.user_id, aux.byok) catch |err| switch (err) {
+    billing.preflight(app, req, who.user_id, aux.byok or aux.search != null) catch |err| switch (err) {
         error.PaymentRequired => return "Error: the user is out of credits, so web_search is unavailable. Answer without it and say so if it matters.",
         else => return err,
     };
@@ -1034,6 +1201,13 @@ pub fn webSearch(app: *App, req: anytype, who: auth.Identity, session: ?[]const 
     const now = util.now(req.io);
     const cached = if (key) |k| try app.searches.get(req.io, arena, k, now) else null;
     const sources = cached orelse blk: {
+        // No OpenRouter here: the keyless engine or the user's own search service.
+        if (aux.search) |engine| {
+            const found = local.search(req.io, arena, app.web, app.search_fake, engine, query, limit) catch |err|
+                return std.fmt.allocPrint(arena, "Error: the search failed ({t}). Try again or carry on without it.", .{err});
+            if (key) |k| if (found.len > 0) try app.searches.put(req.io, app.gpa, k, found, now);
+            break :blk found;
+        }
         const body = try web.searchBody(arena, app.cfg.utility_model, app.cfg.search_engine, query, limit);
         const s = try aux.up.post(openrouter.ctxOf(req), "/chat/completions", body, &.{});
         defer s.close();
@@ -1053,6 +1227,30 @@ pub fn webSearch(app: *App, req: anytype, who: auth.Identity, session: ?[]const 
     const numbered = try arena.alloc(web.Numbered, sources.len);
     for (sources, numbered) |src, *out| out.* = .{ .n = try sink.number(src), .source = src };
     return web.formatResults(arena, query, numbered, cached != null);
+}
+
+/// Search mode without tools and without OpenRouter's web plugin: the
+/// user's question searched once on `engine`, the numbered results (sent to
+/// the app as `sources`) put just before it. A failed search leaves a note
+/// instead, so the model says it couldn't look.
+fn preSearch(app: *App, req: *anole.Request, who: auth.Identity, body: ChatRequest, engine: local.Engine, messages: *std.ArrayList(Msg), sink: Sink) !void {
+    const arena = req.arena;
+    const last = body.messages[body.messages.len - 1];
+    const asked = std.mem.trim(u8, textOf(last.content), " \t\r\n");
+    if (asked.len == 0 or messages.items.len == 0) return;
+    const query = asked[0..@min(asked.len, 300)];
+    const key = try web.SearchCache.key(arena, who.user_id, body.session, query, web.default_results);
+    const now = util.now(req.io);
+    const cached = if (key) |k| try app.searches.get(req.io, arena, k, now) else null;
+    const found = cached orelse local.search(req.io, arena, app.web, app.search_fake, engine, query, web.default_results) catch null;
+    const note = if (found) |sources| blk: {
+        if (cached == null) if (key) |k| if (sources.len > 0) try app.searches.put(req.io, app.gpa, k, sources, now);
+        try sink.onDelta(.{ .sources = sources });
+        const numbered = try arena.alloc(web.Numbered, sources.len);
+        for (sources, numbered) |src, *out| out.* = .{ .n = try sink.number(src), .source = src };
+        break :blk try std.fmt.allocPrint(arena, "Web results for the question that follows (cite them as [n]):\n{s}", .{try web.formatResults(arena, query, numbered, cached != null)});
+    } else "The web search for the question that follows failed. Answer from what you know and say the results couldn't be checked.";
+    try messages.insert(arena, messages.items.len - 1, .{ .role = "user", .content = note });
 }
 
 /// Content types `readableText` makes sense of; an absent one is tried.
@@ -1260,6 +1458,8 @@ fn followUps(app: *App, req: *anole.Request, who: auth.Identity, body: ChatReque
     , .{ question[0..@min(question.len, 2000)], answer[0..@min(answer.len, 3000)], try routing.followUpLanguage(req.arena, body.reply_language, question) });
     const model = routing.modelFor(app.cfg, .followups);
     const aux = try app.aux(req);
+    // Local mode with no side-job model: no follow-ups.
+    if (aux.unavailable) return;
     // Follow-ups are extra; a free-model turn with no credit left skips them.
     billing.preflight(app, req, who.user_id, app.catalog.facts(req.io, model).free or aux.byok) catch |err| switch (err) {
         error.PaymentRequired => return,
@@ -1302,6 +1502,21 @@ test {
     _ = web;
     _ = summarise;
     _ = auto;
+}
+
+test "a small local model gets the light prompt and no mode block" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = [_]Msg{.{ .role = "user", .content = "Hello" }};
+    const body = try buildBody(a, "local/system", .learn, false, &msgs, "5m", "exa", .{ .light = true });
+    try std.testing.expect(std.mem.indexOf(u8, body, "running on the user's own computer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\"") == null);
+    try std.testing.expect(body.len < 2000);
+    try std.testing.expect(local.light(.{ .tools = false }));
+    try std.testing.expect(local.light(.{ .tools = true, .context = 8192 }));
+    try std.testing.expect(!local.light(.{ .tools = true, .context = 32768 }));
+    try std.testing.expect(!local.light(.{ .tools = true }));
 }
 
 test buildBody {

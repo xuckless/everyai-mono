@@ -17,6 +17,8 @@ import '../../code/drivers/driver_registry.dart';
 import '../../code/code_settings_providers.dart';
 import '../../code/migration/ui/bring_over_sheet.dart' show showBringOver;
 import '../../code/ui/harness_setup_row.dart';
+import '../../local_models/local_model_bridge.dart' show localDetectionProvider;
+import '../../local_models/ui/local_models_section.dart' show LocalSetupCard;
 import '../../settings/byok_keys.dart';
 import '../../settings/domain/byok_providers.dart';
 import '../../settings/domain/key_check.dart';
@@ -37,7 +39,7 @@ const devBuildTerms = [
 ];
 
 /// The alpha entry screen: a short guided tour that ends with the user
-/// accepting the dev-build terms. Shown once per [appVersion].
+/// accepting the dev-build terms. Shown once; updates show What's new instead.
 class OnboardingScreen extends ConsumerStatefulWidget {
   const OnboardingScreen({super.key, this.desktop});
 
@@ -69,7 +71,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
     final theme = EveryTheme.of(context);
     final last = _index == _steps.length - 1;
     // The agents list needs more room than the other steps.
-    final width = _step == _Step.code && _desktop ? 580.0 : 480.0;
+    final width = (_step == _Step.code || _step == _Step.keys) && _desktop ? 580.0 : 480.0;
     return ColoredBox(
       color: theme.background,
       child: SafeArea(
@@ -196,7 +198,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen> {
   String _headline(_Step step) => switch (step) {
     _Step.welcome => "Hi. You're early.",
     _Step.bugs => 'Things will break.',
-    _Step.keys => 'Chat runs on your key.',
+    _Step.keys => _desktop ? 'Pick a model to chat with.' : 'Chat runs on your key.',
     _Step.code => _desktop ? 'Code works with the agents you already use.' : 'Code runs on your computer.',
     _Step.agree => 'One last thing.',
   };
@@ -475,11 +477,48 @@ class _Keys extends ConsumerStatefulWidget {
   ConsumerState<_Keys> createState() => _KeysState();
 }
 
+/// The key step's check:
+///
+/// ```text
+///  idle ──Check / Enter──► checking(provider, key) ──answer──► checked(provider, key, result)
+///   ▲                                                              │
+///   └──────────── typing, or another provider ─────────────────────┘
+/// ```
+/// The provider can't change while checking, and the key is saved under the provider it was checked for. A result
+/// whose generation isn't the current one is dropped.
+sealed class _KeyCheckState {
+  const _KeyCheckState();
+}
+
+final class _KeyIdle extends _KeyCheckState {
+  const _KeyIdle();
+}
+
+final class _KeyChecking extends _KeyCheckState {
+  const _KeyChecking(this.provider, this.key, this.gen);
+  final ByokProvider provider;
+  final String key;
+  final int gen;
+}
+
+final class _KeyChecked extends _KeyCheckState {
+  const _KeyChecked(this.provider, this.key, this.result);
+  final ByokProvider provider;
+  final String key;
+  final KeyCheck result;
+}
+
 class _KeysState extends ConsumerState<_Keys> {
   final _field = TextEditingController();
   ByokProvider _provider = byokProviders.first;
-  bool _checking = false;
-  KeyCheck? _result;
+  _KeyCheckState _check = const _KeyIdle();
+  var _gen = 0;
+
+  bool get _checking => _check is _KeyChecking;
+  KeyCheck? get _result => switch (_check) {
+    _KeyChecked(:final result) => result,
+    _ => null,
+  };
 
   @override
   void dispose() {
@@ -489,24 +528,81 @@ class _KeysState extends ConsumerState<_Keys> {
 
   Future<void> _save() async {
     final key = _field.text.trim();
-    if (key.isEmpty) return;
-    setState(() {
-      _checking = true;
-      _result = null;
-    });
-    final result = await ref.read(keyCheckProvider)(_provider, key);
+    if (key.isEmpty || _checking) return;
+    final provider = _provider;
+    final gen = ++_gen;
+    setState(() => _check = _KeyChecking(provider, key, gen));
+    KeyCheck result;
+    try {
+      result = await ref.read(keyCheckProvider)(provider, key);
+    } on Object catch (e) {
+      result = (valid: false, message: "Couldn't check the key ($e).");
+    }
     // A rejected key isn't kept; "couldn't tell" (offline) is, with the reason shown.
-    if (result.valid != false) await ref.read(byokKeysProvider.notifier).save(_provider.id, key);
-    if (!mounted) return;
+    if (result.valid != false) {
+      try {
+        await ref.read(byokKeysProvider.notifier).save(provider.id, key);
+      } on Object catch (e) {
+        result = (valid: false, message: "Couldn't save the key ($e).");
+      }
+    }
+    if (!mounted || gen != _gen) return;
     setState(() {
-      _checking = false;
-      _result = result;
-      if (result.valid != false) _field.clear();
+      _check = _KeyChecked(provider, key, result);
+      // Only the key that was checked goes; anything typed meanwhile stays.
+      if (result.valid != false && _field.text.trim() == key) _field.clear();
     });
   }
 
+  void _reset() {
+    if (_check is _KeyChecked) setState(() => _check = const _KeyIdle());
+  }
+
+  /// On a desktop: a model on this computer (first) or an API key.
+  bool _onDevice = true;
+
   @override
   Widget build(BuildContext context) {
+    // Off on phones and in tests: then this step is the key alone.
+    final local = ref.watch(localDetectionProvider);
+    if (!local) return _keyStep(context);
+    final theme = EveryTheme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LayoutBuilder(
+          builder: (context, box) => KitSegmented<bool>(
+            key: const ValueKey('onboarding.model-kind'),
+            width: box.maxWidth,
+            values: const [true, false],
+            selected: _onDevice,
+            label: (v) => v ? 'On this computer' : 'API key',
+            onSelected: (v) => setState(() => _onDevice = v),
+          ),
+        ),
+        const SizedBox(height: 18),
+        StateSwap(
+          alignment: Alignment.topCenter,
+          child: _onDevice
+              ? Column(
+                  key: const ValueKey('onboarding.local'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Free and private: the model runs here, and your chats never leave this computer.',
+                      style: theme.type.body.tint(theme.textMuted),
+                    ),
+                    const SizedBox(height: 16),
+                    const LocalSetupCard(),
+                  ],
+                )
+              : KeyedSubtree(key: const ValueKey('onboarding.keys'), child: _keyStep(context)),
+        ),
+      ],
+    );
+  }
+
+  Widget _keyStep(BuildContext context) {
     final theme = EveryTheme.of(context);
     final saved = ref.watch(byokKeysProvider).value ?? const {};
     final result = _result;
@@ -536,13 +632,18 @@ class _KeysState extends ConsumerState<_Keys> {
         LayoutBuilder(
           builder: (context, box) => KitSegmented<ByokProvider>(
             width: box.maxWidth,
-            values: byokProviders,
+            values: [for (final p in byokProviders) if (p.connected) p],
             selected: _provider,
             label: (p) => p.name,
-            onSelected: (p) => setState(() {
-              _provider = p;
-              _result = null;
-            }),
+            // The key being checked is saved under the provider it was checked for.
+            enabled: (p) => !_checking || p == _provider,
+            onSelected: (p) {
+              if (_checking) return;
+              setState(() {
+                _provider = p;
+                _check = const _KeyIdle();
+              });
+            },
           ),
         ),
         const SizedBox(height: 12),
@@ -565,9 +666,7 @@ class _KeysState extends ConsumerState<_Keys> {
                   borderless: true,
                   placeholder: _provider.keyHint,
                   obscureText: true,
-                  onChanged: (_) {
-                    if (_result != null) setState(() => _result = null);
-                  },
+                  onChanged: (_) => _reset(),
                   onSubmitted: (_) => _save(),
                 ),
               ),
@@ -606,12 +705,6 @@ class _KeysState extends ConsumerState<_Keys> {
               style: KitButtonStyle.ghost,
               icon: EveryIcon.external,
               onPressed: () => launchUrl(Uri.parse(_provider.keysUrl), mode: LaunchMode.externalApplication),
-            ),
-            const KitButton(
-              key: ValueKey('onboarding.local'),
-              label: 'Local models: coming soon',
-              style: KitButtonStyle.ghost,
-              onPressed: null,
             ),
           ],
         ),

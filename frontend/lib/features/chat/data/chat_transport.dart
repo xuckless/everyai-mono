@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/local_backend/local_gateway.dart';
 import '../../../core/net/api_client.dart';
 import '../../../core/net/api_error.dart';
 import '../../artifacts/domain/artifact.dart';
@@ -360,8 +361,8 @@ final class SseTransport implements ChatTransport {
 abstract interface class ToolResults {
   /// Sends [result] (a string, or any JSON) for [callId]; [isError] says the
   /// app could not run the tool and [result] tells why. False when no turn
-  /// waits for the call any more (it timed out or finished).
-  Future<bool> resolve(String callId, Object? result, {bool isError = false});
+  /// waits for the call any more (it timed out or finished). [images] (PNG data URLs) go to the model with it.
+  Future<bool> resolve(String callId, Object? result, {bool isError = false, List<String> images = const []});
 }
 
 /// `POST /v1/chat/tool_result {call_id, result, is_error}`.
@@ -372,12 +373,13 @@ final class HttpToolResults implements ToolResults {
   final bool authenticated;
 
   @override
-  Future<bool> resolve(String callId, Object? result, {bool isError = false}) async {
+  Future<bool> resolve(String callId, Object? result, {bool isError = false, List<String> images = const []}) async {
     try {
       await _api.postJson('v1/chat/tool_result', {
         'call_id': callId,
         'result': result,
         'is_error': isError,
+        if (images.isNotEmpty) 'images': images,
       }, authenticated: authenticated);
       return true;
     } on HttpStatusError catch (e) {
@@ -416,7 +418,7 @@ Map<String, String> toolOutputsByMessage(List<Message> history) {
       }
       final visual = Visual.fromPart(call);
       if (visual == null) continue;
-      if (artifactTools.contains(call.toolName)) {
+      if (isArtifactCall(call)) {
         final id = visual.str('id').isEmpty ? visual.callId : visual.str('id');
         if (latest[call.callId ?? visual.callId] case final artifact?) {
           final v = artifact.latest;
@@ -503,4 +505,52 @@ String? memoryCallNote(ToolCallPart call) {
     'remove' => '[Removed from memory ($target): ${args['old_text']}]',
     _ => null,
   };
+}
+
+/// Whether [request] runs on the bundled server: local models (`local/…`)
+/// and turns on the user's own keys, which then never reach our server.
+bool runsLocally(ChatRequest request) => request.model.id.value.startsWith('local/') || request.providerKeys.isNotEmpty;
+
+/// Sends local-model and own-key turns to the bundled server ([local]) and
+/// the rest to the deployed one ([remote]). Without a bundled server both
+/// fail with [localProblem]: own keys never reach the deployed server.
+final class SplitTransport implements ChatTransport {
+  const SplitTransport({required this.remote, required this.local, required this.localProblem});
+
+  final ChatTransport remote;
+  final Future<ChatTransport?> Function() local;
+  final String? Function() localProblem;
+
+  @override
+  Stream<ChatEvent> send(ChatRequest request, {Future<void>? cancel}) async* {
+    if (!runsLocally(request)) {
+      yield* remote.send(request, cancel: cancel);
+      return;
+    }
+    final transport = await local();
+    if (transport != null) {
+      yield* transport.send(request, cancel: cancel);
+    } else if (request.model.id.value.startsWith('local/')) {
+      throw ProtocolError(localProblem() ?? "Local models need the app's built-in server, which isn't running.");
+    } else {
+      // Own keys never go to the hosted server (it refuses them anyway).
+      throw ProtocolError(localProblem() ?? LocalGateway.missing);
+    }
+  }
+}
+
+/// Answers a client tool on whichever server holds the turn: the bundled one
+/// first (when it runs), then the deployed one.
+final class SplitToolResults implements ToolResults {
+  const SplitToolResults({required this.remote, required this.local});
+
+  final ToolResults remote;
+  final Future<ToolResults?> Function() local;
+
+  @override
+  Future<bool> resolve(String callId, Object? result, {bool isError = false, List<String> images = const []}) async {
+    final l = await local();
+    if (l != null && await l.resolve(callId, result, isError: isError, images: images)) return true;
+    return remote.resolve(callId, result, isError: isError, images: images);
+  }
 }

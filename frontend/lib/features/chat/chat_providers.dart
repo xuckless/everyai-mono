@@ -6,6 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/net/api_error.dart';
 import '../../core/preferences.dart';
 import '../../core/providers.dart';
+import '../artifacts/checks/capture.dart' show shrinkPngs;
+import '../artifacts/checks/look.dart';
+import '../artifacts/script/svg_script.dart';
 import '../artifacts/checks/tool_checks.dart';
 import '../attachments/attachment.dart';
 import '../code/session_notifications.dart' show appFocusedProvider, systemNotifierProvider;
@@ -24,6 +27,9 @@ import 'domain/message.dart';
 import 'domain/reasoning_effort.dart';
 import 'domain/security_alert.dart';
 import '../settings/byok_keys.dart' show modelBillingProvider;
+import '../../core/local_backend/local_backend_providers.dart';
+import '../local_models/local_model_bridge.dart' show chatTurnHeaders;
+import '../../core/net/api_client.dart';
 import '../settings/reply_language.dart';
 
 final chatRepositoryProvider = Provider<ChatRepository>((ref) {
@@ -34,33 +40,81 @@ final chatRepositoryProvider = Provider<ChatRepository>((ref) {
 final chatTransportProvider = Provider<ChatTransport>((ref) {
   final api = ref.watch(apiClientProvider);
   // With dev auth the backend serves anonymous requests as its dev user.
-  final authenticated = !ref.watch(appConfigProvider).devSkipAuth;
-  return TransportRouter(
-    stream: SseTransport(api, authenticated: authenticated),
-    image: ImageTransport(api, authenticated: authenticated),
+  final authenticated = true;
+  final local = ref.watch(localApiProvider);
+  return SplitTransport(
+    remote: TransportRouter(
+      stream: SseTransport(api, authenticated: authenticated),
+      image: ImageTransport(api, authenticated: authenticated),
+    ),
+    local: () async => switch (await local.client()) {
+      // The bundled server has one user and no sign-in.
+      final ApiClient c => TransportRouter(stream: SseTransport(c), image: ImageTransport(c)),
+      null => null,
+    },
+    localProblem: () => local.backend.problem,
   );
 });
 
 /// Names new chats after their first reply. Null when chat turns don't go to
 /// the backend (a fake transport in tests), so no title call goes out either.
 final chatTitlerProvider = Provider<ChatTitler?>((ref) {
-  if (ref.watch(chatTransportProvider) is! TransportRouter) return null;
-  return HttpChatTitler(ref.watch(apiClientProvider), authenticated: !ref.watch(appConfigProvider).devSkipAuth);
+  if (ref.watch(chatTransportProvider) is! SplitTransport) return null;
+  final local = ref.watch(localApiProvider);
+  return _SplitTitler(
+    HttpChatTitler(ref.watch(apiClientProvider), authenticated: true),
+    () async => switch (await local.client()) {
+      final ApiClient c => HttpChatTitler(c),
+      null => null,
+    },
+  );
 });
+
+/// Titles a chat where its turns ran: on the bundled server for local-model
+/// and own-key chats (their headers say so), else on ours.
+final class _SplitTitler implements ChatTitler {
+  const _SplitTitler(this.remote, this.local);
+
+  final ChatTitler remote;
+  final Future<ChatTitler?> Function() local;
+
+  @override
+  Future<String?> title({
+    required String user,
+    required String assistant,
+    required String session,
+    Map<String, String> headers = const {},
+  }) async {
+    if (headers.isEmpty) return remote.title(user: user, assistant: assistant, session: session);
+    // Own keys and local models never go to ours: no bundled server, no title.
+    final titler = await local();
+    return titler?.title(user: user, assistant: assistant, session: session, headers: headers);
+  }
+}
 
 /// Answers client-executed tool calls (`POST /v1/chat/tool_result`).
 final toolResultsProvider = Provider<ToolResults>((ref) {
-  return HttpToolResults(ref.watch(apiClientProvider), authenticated: !ref.watch(appConfigProvider).devSkipAuth);
+  final local = ref.watch(localApiProvider);
+  return SplitToolResults(
+    remote: HttpToolResults(ref.watch(apiClientProvider), authenticated: true),
+    // Only once it runs: answering a tool must not start the server.
+    local: () async => switch (local.backend.running ? await local.client() : null) {
+      final ApiClient c => HttpToolResults(c),
+      null => null,
+    },
+  );
 });
 
 /// UI tools the app runs itself and answers with [ChatController.resolveTool]
-/// (sent as `client_tools`): the question card (`ask_user`).
+/// (sent as `client_tools`): the question card (`ask_user`), `look` (pictures of what the model made).
 final chatClientToolsProvider = Provider<Set<String>>(
   // …and the artifact and diagram checks (Mermaid errors, bad TeX).
   // …and, with memory on, the local memory and chat-search tools.
   // …and, when the user has skills for Chat, load_skill and read_skill_file.
   (ref) => {
     askUserTool,
+    lookTool,
+    if (svgScriptAvailable) svgScriptTool,
     ...ref.watch(appToolCheckerProvider).tools,
     ...ref.watch(enabledLocalChatToolsProvider),
     if (ref.watch(chatSkillsProvider).isNotEmpty) ...skillChatTools,
@@ -82,6 +136,17 @@ final class ChatController extends Notifier<ChatSessionState> {
 
   final String conversationId;
   Completer<void>? _cancel;
+
+  /// Numbers each turn's [Starting], so a stopped start can't mistake a newer one for its own.
+  var _turns = 0;
+
+  /// The conversation's row being made by the first turn (see [_startTurn]).
+  Future<Conversation>? _creating;
+  Starting _starting() => Starting(++_turns);
+
+  /// The [Starting.turn] Stop was pressed in (see [cancel]).
+  int? _stopAsked;
+  bool _stopped(int? turn) => turn != null && _stopAsked == turn;
   StreamSubscription<ChatEvent>? _turn;
   final _buffer = StringBuffer();
   final _reasoning = StringBuffer();
@@ -99,7 +164,7 @@ final class ChatController extends Notifier<ChatSessionState> {
   @override
   ChatSessionState build() {
     ref.onDispose(() {
-      _cancel?.complete();
+      if (_cancel case final c? when !c.isCompleted) c.complete();
       _turn?.cancel();
     });
     unawaited(_load());
@@ -123,9 +188,12 @@ final class ChatController extends Notifier<ChatSessionState> {
   }
 
   /// Changes the conversation's model (the composer's model picker).
+  /// The pick is also what new chats start with from now on (Apple's model is
+  /// the default only until the user picks one).
   void selectModel(ModelSpec model) {
     if (state.phase.busy) return;
     state = state.copyWith(model: model);
+    ref.read(defaultModelProvider.notifier).set(model);
   }
 
   /// Idle/Failed → Awaiting. Ignored while a turn is in flight.
@@ -202,8 +270,8 @@ final class ChatController extends Notifier<ChatSessionState> {
     if (lastUser == -1) return;
     final dropped = state.messages.sublist(lastUser + 1);
     final previousModel = dropped.map((m) => m.model).nonNulls.map((id) => _catalog[id]).nonNulls.firstOrNull;
-    state = state.copyWith(messages: List.unmodifiable(state.messages.take(lastUser + 1)));
-    await _repo.deleteMessages(dropped.map((m) => m.id));
+    state = state.copyWith(messages: List.unmodifiable(state.messages.take(lastUser + 1)), phase: _starting());
+    if (!await _beforeTurn(() => _repo.deleteMessages(dropped.map((m) => m.id)))) return;
     final (model: mentioned, :prompt) = parseMention(state.messages[lastUser].plainText, _catalog);
     await _startTurn(prompt: prompt, model: model ?? previousModel ?? mentioned ?? state.model, userText: null);
   }
@@ -216,8 +284,8 @@ final class ChatController extends Notifier<ChatSessionState> {
     final dropped = state.messages.sublist(index);
     // The edited message keeps its attachments.
     final attachments = dropped.first.attachments;
-    state = state.copyWith(messages: List.unmodifiable(state.messages.take(index)), phase: const Idle());
-    await _repo.deleteMessages(dropped.map((m) => m.id));
+    state = state.copyWith(messages: List.unmodifiable(state.messages.take(index)), phase: _starting());
+    if (!await _beforeTurn(() => _repo.deleteMessages(dropped.map((m) => m.id)))) return;
     final (:model, :prompt) = parseMention(text, _catalog);
     await _startTurn(prompt: prompt, model: model ?? state.model, userText: text.trim(), attachments: attachments);
   }
@@ -269,10 +337,74 @@ final class ChatController extends Notifier<ChatSessionState> {
   /// [ChatSessionState.pendingTools]). [result] is a string or any JSON;
   /// [isError] says the app could not run it. False when the call isn't
   /// pending or the server no longer waits for it (timed out, turn over).
-  Future<bool> resolveTool(String callId, Object? result, {bool isError = false}) async {
+  Future<bool> resolveTool(
+    String callId,
+    Object? result, {
+    bool isError = false,
+    List<String> images = const [],
+  }) async {
     if (!state.pendingTools.any((t) => t.id == callId)) return false;
     _settleTool(callId);
-    return ref.read(toolResultsProvider).resolve(callId, result, isError: isError);
+    return ref.read(toolResultsProvider).resolve(callId, result, isError: isError, images: images);
+  }
+
+  /// Answers an `svg_script` call: runs the program in Deno (no permissions), keeps what it printed on the part
+  /// (the card shows that SVG, and with an id it is a figure), and answers with the checks and a picture.
+  Future<void> _answerSvgScript(ToolWait wait) async {
+    final args = switch (_decodeArgs(wait.argumentsJson)) {
+      final Map<String, Object?> m => m,
+      _ => const <String, Object?>{},
+    };
+    final run = await runSvgScript(args['code'] as String? ?? '');
+    if (!ref.mounted) return;
+    _recordResult?.call(wait.id, jsonEncode({'svg': run.svg, 'error': run.error}));
+    final printed = run.output.isEmpty
+        ? ''
+        : '\nIt also printed:\n${run.output.length > 2000 ? '${run.output.substring(0, 2000)}…' : run.output}';
+    try {
+      if (run.svg case final svg?) {
+        final id = (args['id'] as String?)?.trim() ?? '';
+        final answer = await ref.read(lookerProvider).figure(id.isEmpty ? 'this figure' : id, svg, 'SVG figure');
+        final shown =
+            'The program ran; its SVG (${(svg.length / 1024).toStringAsFixed(1)} KB) is shown to the user'
+            '${id.isEmpty ? '' : ' as figure "$id"'}.$printed';
+        await resolveTool(wait.id, '$shown\n${answer.text}', images: [for (final p in answer.pictures) pngDataUrl(p)]);
+      } else {
+        await resolveTool(wait.id, 'Error: the program made no figure: ${run.error}$printed', isError: true);
+      }
+    } on Object {
+      // The turn ended or the server stopped waiting; it times out on its own.
+    }
+  }
+
+  /// Answers a `look` call: draws what the model named, this turn's own calls included, and sends the pictures
+  /// with the findings.
+  Future<void> _answerLook(ToolWait wait) async {
+    final turn = Message(
+      id: '_live',
+      conversationId: conversationId,
+      role: Role.assistant,
+      parts: state.liveParts,
+      createdAt: DateTime.now(),
+    );
+    final answer = await ref.read(lookerProvider).look(wait.argumentsJson, [...state.messages, turn]);
+    if (!ref.mounted) return;
+    final id = switch (_decodeArgs(wait.argumentsJson)) {
+      {'id': final String id} => id,
+      _ => '',
+    };
+    _recordResult?.call(wait.id, lookRecord(id, answer, thumbnails: await shrinkPngs(answer.pictures.take(3))));
+    if (!ref.mounted) return;
+    try {
+      await resolveTool(
+        wait.id,
+        answer.text,
+        isError: answer.isError,
+        images: [for (final p in answer.pictures) pngDataUrl(p)],
+      );
+    } on Object {
+      // The turn ended or the server stopped waiting; it times out on its own.
+    }
   }
 
   /// Answers a pending `ask_user` card: the outcome is kept on its part (so
@@ -338,10 +470,35 @@ final class ChatController extends Notifier<ChatSessionState> {
     state = state.copyWith(pendingTools: List.unmodifiable(state.pendingTools.where((t) => t.id != callId)));
   }
 
-  /// Awaiting/Streaming → Idle, keeping whatever text arrived.
+  /// Awaiting/Streaming → Idle, keeping whatever text arrived. Starting: the turn finishes its setup (the user's
+  /// message is saved, an edit or regenerate keeps its new text) and ends as a stopped answer without a request, so
+  /// it can be retried like any other stop; dropping it there would lose the message.
   void cancel() {
     if (!state.phase.busy) return;
-    _cancel?.complete();
+    if (state.phase case Starting(:final turn)) {
+      _stopAsked = turn;
+      return;
+    }
+    if (_cancel case final c? when !c.isCompleted) c.complete();
+  }
+
+  /// Runs one step of a turn's [Starting] work. False when the turn shouldn't go on: the chat closed, or Stop was
+  /// pressed meanwhile. A failure puts the chat back to Idle (it can't be stuck Starting) and is rethrown.
+  ///
+  /// Only this turn's own start counts: after Stop and a new send the phase is Starting again, but another turn's.
+  Future<bool> _beforeTurn(Future<void> Function() step) async {
+    final mine = switch (state.phase) {
+      Starting(:final turn) => turn,
+      _ => null,
+    };
+    bool current() => ref.mounted && mine != null && state.phase is Starting && (state.phase as Starting).turn == mine;
+    try {
+      await step();
+    } on Object {
+      if (current()) state = state.copyWith(phase: const Idle());
+      rethrow;
+    }
+    return current();
   }
 
   /// [userText] null: answer the last user message again (retry, regenerate).
@@ -353,20 +510,35 @@ final class ChatController extends Notifier<ChatSessionState> {
     String? forceTool,
     String context = '',
   }) async {
+    // Synchronous from the caller's entry: nothing else starts a turn from here on.
+    if (state.phase is! Starting) state = state.copyWith(phase: _starting());
+    final turn = (state.phase as Starting).turn;
     if (state.title == null) {
-      final c = await _repo.createConversationWithId(
-        id: conversationId,
-        title: titleFromPrompt(prompt.isNotEmpty ? prompt : attachments.firstOrNull?.name ?? 'Attachment'),
-        model: state.model.id,
-      );
-      if (!ref.mounted) return;
-      state = state.copyWith(title: c.title);
-      _untitled = (placeholder: c.title, prompt: prompt, model: model);
+      final ok = await _beforeTurn(() async {
+        final title = titleFromPrompt(prompt.isNotEmpty ? prompt : attachments.firstOrNull?.name ?? 'Attachment');
+        // One row per chat: a turn stopped mid-create and the next send share the same insert.
+        final c = await (_creating ??= _repo
+            .createConversationWithId(id: conversationId, title: title, model: state.model.id)
+            .catchError((Object e, StackTrace st) {
+              _creating = null; // the next send tries again
+              Error.throwWithStackTrace(e, st);
+            }));
+        if (!ref.mounted) return;
+        // The row was made for a turn that was stopped: this turn's message names the chat.
+        var named = c.title;
+        if (named != title && await _repo.renameIf(conversationId, from: named, to: title)) named = title;
+        if (!ref.mounted) return;
+        state = state.copyWith(title: named);
+        _untitled = (placeholder: named, prompt: prompt, model: model);
+      });
+      if (!ok) return;
     }
 
     // The user's skills: a catalog after the memory block, loaded on demand.
-    final skills = state.toolsEnabled ? await chatSkillsNow(ref) : const <ChatSkill>[];
-    if (!ref.mounted) return;
+    var skills = const <ChatSkill>[];
+    if (state.toolsEnabled && !_stopped(turn) && !await _beforeTurn(() async => skills = await chatSkillsNow(ref))) {
+      return;
+    }
 
     var history = state.messages;
     if (userText == null) {
@@ -402,6 +574,12 @@ final class ChatController extends Notifier<ChatSessionState> {
 
     _buffer.clear();
     _reasoning.clear();
+    if (_stopped(turn)) {
+      // Stopped while it was set up: the message stays, the answer is a stop with nothing in it (Retry asks again).
+      state = state.copyWith(messages: List.unmodifiable(messages));
+      _finish(assistant, const [], MessageStatus.cancelled, phase: const Idle());
+      return;
+    }
     final cancel = _cancel = Completer<void>();
     state = state.copyWith(
       messages: List.unmodifiable(messages),
@@ -467,7 +645,7 @@ final class ChatController extends Notifier<ChatSessionState> {
             effort: state.effort.wireFor(model),
             replyLanguage: ref.read(replyLanguageProvider.notifier).wire,
             forceTool: state.toolsEnabled ? forceTool : null,
-            providerKeys: ref.read(modelBillingProvider).headersFor(model.id),
+            providerKeys: chatTurnHeaders(model.id.value, ref.read(modelBillingProvider).headersFor(model.id)),
             researchDepth: state.researchDepth,
           ),
           cancel: cancel.future,
@@ -509,6 +687,8 @@ final class ChatController extends Notifier<ChatSessionState> {
               pendingTools: List.unmodifiable([...state.pendingTools, wait]),
             );
             if (ref.read(appToolCheckerProvider).handles(wait.name)) unawaited(_answerCheck(wait));
+            if (wait.name == lookTool) unawaited(_answerLook(wait));
+            if (wait.name == svgScriptTool) unawaited(_answerSvgScript(wait));
             if (ref.read(localChatToolsProvider).handles(wait.name)) unawaited(_answerLocal(wait));
           // The server stopped waiting (answered elsewhere, or timed out). A
           // question card shows its own state, and a checked visual its own
@@ -627,7 +807,7 @@ final class ChatController extends Notifier<ChatSessionState> {
       user: untitled.prompt,
       assistant: reply,
       session: conversationId,
-      headers: ref.read(modelBillingProvider).headersFor(untitled.model.id),
+      headers: chatTurnHeaders(untitled.model.id.value, ref.read(modelBillingProvider).headersFor(untitled.model.id)),
     );
     if (title == null || title == untitled.placeholder) return;
     final renamed = await repo.renameIf(conversationId, from: untitled.placeholder, to: title);
@@ -642,3 +822,11 @@ String toolStatusLabel(String tool, String? detail) => switch (tool) {
   'summarise_parts' => 'Reading a long source${detail == null || detail.isEmpty ? '' : ' · $detail'}…',
   _ => 'Working…',
 };
+
+Object? _decodeArgs(String json) {
+  try {
+    return jsonDecode(json);
+  } on FormatException {
+    return null;
+  }
+}

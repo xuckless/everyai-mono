@@ -17,19 +17,29 @@ import '../core/platform/platform_kind.dart';
 import '../core/net/api_client.dart' show ServerStatus;
 import '../core/preferences.dart';
 import '../core/providers.dart' show apiClientProvider, serverStatusProvider;
+import '../features/auth/auth_providers.dart';
 import '../features/updates/update_providers.dart' show updateProvider;
+import '../features/updates/ui/whats_new_dialog.dart' show showWhatsNewOnce;
 import '../core/theme/every_theme.dart';
 import '../core/ui/adaptive.dart' show AdaptiveButton, AdaptiveProgress, GlassSurface, GlassLevel, showAdaptiveToast;
 import '../features/code/automations/schedule_providers.dart' show scheduleRunnerProvider;
-import '../features/code/code_providers.dart' show driverShutdownProvider;
+import '../features/code/code_providers.dart' show driverShutdownProvider, workflowResumeProvider;
+import 'app_quit.dart' show appQuitProvider;
+import '../features/code/forks/orphan_forks.dart' show orphanForksProvider;
+import '../features/local_models/local_models_providers.dart' show serverLifecyclesProvider;
+import '../features/local_models/local_model_bridge.dart' show localRoutesProvider, localUseTrackerProvider;
 import '../features/code/drivers/driver_registry.dart' show driverStatusesProvider;
+import '../features/code/ui/real_input_consent.dart' show connectRealInput;
 import '../features/history/ui/sidebar.dart';
+import '../features/code/board/board_plan_providers.dart' show boardPlanWatchProvider;
 import '../features/onboarding/onboarding_providers.dart';
+import '../features/processes/ui/processes_section.dart' show ProcessNotices;
 import '../features/onboarding/ui/onboarding_screen.dart';
 import '../features/remote/remote_providers.dart' show remoteHostingProvider;
 import '../features/settings/byok_keys.dart' show modelBillingProvider;
 import '../features/settings/settings_registry.dart';
 import '../features/settings/ui/settings_modal.dart';
+import 'app_menu.dart';
 import 'router.dart';
 
 /// Lets pages toggle the sidebar and know whether it is showing.
@@ -95,14 +105,18 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   AppLifecycleListener? _lifecycle;
   StreamSubscription<Uri>? _links;
-  PromptLink? _awaitingLink;
+
+  /// A prompt link waiting for the page it opened: offered when the shell arrives at [route], dropped when the
+  /// navigation lands anywhere else (a redirect), so an unrelated page never takes it later.
+  ({PromptLink link, String route})? _awaitingLink;
 
   @override
   void didUpdateWidget(AppShell old) {
     super.didUpdateWidget(old);
-    if (widget.location != old.location && _awaitingLink != null) {
-      final link = _awaitingLink!;
+    if (widget.location == old.location) return;
+    if (_awaitingLink case (:final link, :final route)) {
       _awaitingLink = null;
+      if (!landedOn(route, widget.location)) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) ref.read(pendingPromptProvider.notifier).offer(link);
       });
@@ -121,10 +135,12 @@ class _AppShellState extends ConsumerState<AppShell> {
             ref.read(pendingPromptProvider.notifier).offer(offered); // the page is already showing
           } else {
             // Offered once the new page is up: the page being left must not take it.
-            _awaitingLink = offered;
+            _awaitingLink = (link: offered, route: to);
             context.go(to);
           }
         });
+      case SignInLink():
+        unawaited(ref.read(authProvider.notifier).pollNow());
       case OversizedLink():
         showAdaptiveToast(context, 'That link\'s text is too long.');
       case null:
@@ -135,6 +151,22 @@ class _AppShellState extends ConsumerState<AppShell> {
   @override
   void initState() {
     super.initState();
+    // The menu's items act on this shell once the entry screen is done (greyed out before, as during sign-in).
+    ref.listenManual(onboardingAcceptedProvider, (_, accepted) {
+      if (accepted) {
+        AppMenuActions.instance.lend(
+          this,
+          ShellMenuActions(
+            openSettings: _openSettings,
+            newChat: () => _navigate(Routes.newChat),
+            toggleSidebar: () => _toggle(WindowSize.of(context) == WindowSize.compact),
+            openModels: () => _navigate(Routes.models),
+          ),
+        );
+      } else {
+        AppMenuActions.instance.release(this);
+      }
+    }, fireImmediately: true);
     if (!kIsWeb) {
       // Also delivers the link the app was started with.
       _links = AppLinks().uriLinkStream.listen(_onLink, onError: (Object _) {});
@@ -145,10 +177,18 @@ class _AppShellState extends ConsumerState<AppShell> {
       // Which coding CLIs are installed: the last check at once, a new one in
       // the background, and again when the app comes back after a while.
       if (mounted && Host.isDesktop) ref.read(driverStatusesProvider);
+      // Fork worktrees no session holds: the empty ones go now, the ones with work wait in Settings → Code.
+      if (mounted && Host.isDesktop) ref.read(orphanForksProvider);
+      // Workflow runs the app quit in the middle of carry on now, not when their session is next opened.
+      if (mounted && Host.isDesktop) ref.read(workflowResumeProvider);
       // Updates: one check per launch (the controller waits a moment, and does nothing on dev or store installs).
       if (mounted && Host.isDesktop) ref.read(updateProvider);
+      // After an update: this build's notes, once (never over the entry screen).
+      if (mounted && ref.read(onboardingAcceptedProvider)) showWhatsNewOnce(context, ref);
     });
     if (Host.isDesktop) {
+      // Agents driving app windows ask once before they use the real pointer and keyboard.
+      connectRealInput(ref.read(preferencesProvider), () => context);
       _lifecycle = AppLifecycleListener(
         onResume: () => unawaited(ref.read(driverStatusesProvider.notifier).refreshIfStale()),
       );
@@ -157,6 +197,7 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   @override
   void dispose() {
+    AppMenuActions.instance.release(this);
     _lifecycle?.dispose();
     unawaited(_links?.cancel());
     super.dispose();
@@ -186,8 +227,18 @@ class _AppShellState extends ConsumerState<AppShell> {
     if (Host.isDesktop) {
       // Outside coding CLIs end with the app, whichever way they were started.
       ref.listen(driverShutdownProvider, (_, _) {});
+      // The one quit sequence (sessions, browsers, devices, local servers, then every process left), and SIGTERM.
+      ref.listen(appQuitProvider, (_, _) {});
+      // Keeps LocalRoutes.current filled for the Code harness, which reads it per call.
+      ref.listen(localRoutesProvider, (_, _) {});
+      ref.listen(localUseTrackerProvider, (_, _) {});
+      // Server phases (and Apple's server starting by itself) live as long as the app.
+      ref.listen(serverLifecyclesProvider, (_, _) {});
       // Scheduled tasks start their sessions while the app is open.
       ref.listen(scheduleRunnerProvider, (_, _) {});
+      // The Board's plans start the tasks waiting on finished ones, and races see their runners finish, wherever the
+      // user is.
+      ref.listen(boardPlanWatchProvider, (_, _) {});
       ref.listen(remoteHostingProvider.select((s) => s.link.pending.length), (before, now) {
         if (now > (before ?? 0)) {
           showAdaptiveToast(context, 'A device wants to use Code here. Approve it in Settings → Remote.');
@@ -199,7 +250,7 @@ class _AppShellState extends ConsumerState<AppShell> {
       if (next != null) _openPendingSettings();
     });
 
-    // The pre-alpha entry screen, once per build version, before anything else.
+    // The entry screen, once (updates keep it accepted), before anything else.
     if (!ref.watch(onboardingAcceptedProvider)) {
       return m.Material(
         color: theme.background,
@@ -244,85 +295,30 @@ class _AppShellState extends ConsumerState<AppShell> {
       child: Focus(autofocus: true, child: body),
     );
 
-    if (Host.isApple && defaultTargetPlatform == TargetPlatform.macOS) {
-      body = PlatformMenuBar(
-        menus: [
-          PlatformMenu(
-            label: 'EveryAI',
-            menus: [
-              const PlatformMenuItemGroup(
-                members: [PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.about)],
-              ),
-              PlatformMenuItemGroup(
-                members: [
-                  PlatformMenuItem(
-                    label: 'Settings…',
-                    shortcut: shortcut(LogicalKeyboardKey.comma),
-                    onSelected: _openSettings,
-                  ),
-                ],
-              ),
-              const PlatformMenuItemGroup(
-                members: [
-                  PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.hide),
-                  PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.quit),
-                ],
-              ),
-            ],
-          ),
-          PlatformMenu(
-            label: 'File',
-            menus: [
-              PlatformMenuItem(
-                label: 'New Chat',
-                shortcut: shortcut(LogicalKeyboardKey.keyN),
-                onSelected: () => _navigate(Routes.newChat),
-              ),
-            ],
-          ),
-          PlatformMenu(
-            label: 'View',
-            menus: [
-              PlatformMenuItem(
-                label: 'Toggle Sidebar',
-                shortcut: shortcut(LogicalKeyboardKey.keyS, shift: true),
-                onSelected: () => _toggle(compact),
-              ),
-              PlatformMenuItem(
-                label: 'Models',
-                shortcut: shortcut(LogicalKeyboardKey.keyM, shift: true),
-                onSelected: () => _navigate(Routes.models),
-              ),
-              const PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.toggleFullScreen),
-            ],
-          ),
-          const PlatformMenu(
-            label: 'Window',
-            menus: [
-              PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.minimizeWindow),
-              PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.zoomWindow),
-            ],
-          ),
-        ],
-        child: body,
-      );
-    }
+    // The macOS menu bar is the app root's (app_menu.dart); this shell only lends it its actions (initState).
 
     // A deployed backend may still be starting: say so instead of failing quietly.
+    // The Stack is always there: wrapping the page only while the banner shows would rebuild the whole page
+    // (and mount a second PlatformMenuBar before the old one lets go of the menu, which asserts).
     final server = ref.watch(serverStatusProvider).value;
-    if (server == ServerStatus.waking || server == ServerStatus.unreachable) {
-      body = Stack(
-        children: [
-          body,
-          Positioned(
-            top: 12,
-            left: 0,
-            right: 0,
-            child: Center(child: _ServerBanner(status: server!)),
+    body = Stack(
+      children: [
+        body,
+        Positioned(
+          top: 12,
+          left: 0,
+          right: 0,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (server == ServerStatus.waking || server == ServerStatus.unreachable) _ServerBanner(status: server!),
+              // Processes that didn't close, and what the last run left: loud, wherever the user is.
+              if (Host.isDesktop) const ProcessNotices(),
+            ],
           ),
-        ],
-      );
-    }
+        ),
+      ],
+    );
 
     // Material widgets need a Material ancestor for text editing.
     return m.Material(color: theme.background, child: body);
@@ -492,4 +488,13 @@ class ShellSplitView extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Whether navigating to [route] ended at [location]. A new chat is redirected to the chat it makes
+/// (`/chat/new` → `/chat/<id>`), so any chat page counts for it; other routes must match by path.
+@visibleForTesting
+bool landedOn(String route, String location) {
+  final want = Uri.parse(route).path, at = Uri.parse(location).path;
+  if (want == Routes.newChat) return at.startsWith('/chat/') && at != Routes.newChat;
+  return want == at;
 }

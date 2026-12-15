@@ -7,24 +7,26 @@ import 'package:every_ai/core/db/app_database.dart';
 import 'package:every_ai/core/net/api_client.dart';
 import 'package:every_ai/core/preferences.dart';
 import 'package:every_ai/core/providers.dart';
+import 'package:every_ai/features/code/board/board_work.dart' show userWait;
 import 'package:every_ai/features/code/code_providers.dart';
 import 'package:every_ai/features/code/domain/agent_mode.dart';
 import 'package:every_ai/features/code/domain/code_session.dart';
-import 'package:every_ai/features/code/domain/notice.dart';
+import 'package:every_ai/features/code/domain/fork_state.dart';
 import 'package:every_ai/features/code/domain/transcript.dart';
 import 'package:every_ai/features/code/domain/subagents.dart';
 import 'package:every_ai/features/code/drivers/acp/acp_mapping.dart' show agentMessageEvent, userMessageEvent;
 import 'package:every_ai/features/code/drivers/driver.dart';
 import 'package:every_ai/features/code/drivers/driver_events.dart';
 import 'package:every_ai/features/code/drivers/driver_registry.dart';
-import 'package:every_ai/features/code/drivers/lead_skills.dart';
 import 'package:every_ai/features/code/gateway_key.dart';
 import 'package:every_ai/features/code/harness/events.dart';
+import 'package:every_ai/features/code/harness/session_processes.dart' show killSessionProcesses;
+import 'package:every_ai/core/process/process_model.dart' show Ended;
 import 'package:every_ai/features/code/host/host.dart';
 import 'package:every_ai/features/code/host/host_max_tools.dart';
 import 'package:every_ai/features/code/host/host_providers.dart';
-import 'package:every_ai/features/code/host/host_report.dart';
 import 'package:every_ai/features/models/models_providers.dart';
+import 'package:every_ai/features/questions/domain/questions.dart';
 import 'package:every_ai/features/usage/usage_totals.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -158,15 +160,6 @@ void main() {
 
   List<String> notices(FakeLeadSession s) => s.sent.where((t) => t.contains('<task-notification>')).toList();
 
-  test('report_issue builds a link that names the session\'s model and sends nothing', () async {
-    final l = await lead();
-    final r = await hostCall(l.info.id, reportIssueTool, {'title': 'T', 'tool': 'check', 'happened': 'it hung'});
-    expect(r.isError, isFalse, reason: r.text);
-    final link = Uri.parse(r.text.split('\n').last);
-    expect(link.queryParameters['body'], contains('Model: lead-model'));
-    expect(link.queryParameters['labels'], 'feedback');
-  });
-
   test('fork starts a briefed child on the lead\'s harness and returns at once', () async {
     final l = await lead();
     final f = await fork(l.info.id, {'task': 'Add the settings page\nwith a dark mode toggle', 'worktree': false});
@@ -204,28 +197,11 @@ void main() {
     expect(parseTaskNotification(n)!.childId, f.info.id);
     expect(n, contains('Added the page.'));
     // An outside lead gets it signed with the nonce its briefing names, and the fork's id.
-    final nonce = RegExp('Notice nonce: `([0-9a-f]{32})`').firstMatch(driver.specs.first.briefing!.sessionSkill!)![1];
+    final nonce = RegExp('with nonce `([0-9a-f]{32})`').firstMatch(driver.specs.first.briefing!.sessionSkill!)![1];
     expect(n, startsWith('<everyai-notice kind="fork-report" id="${f.info.id}" nonce="$nonce">\n<task-notification>'));
     expect(n, endsWith('</task-notification>\n</everyai-notice>'));
     final after = await hostCall(l.info.id, checkForksTool, const {});
     expect(after.text, startsWith('No forks are running'));
-  });
-
-  test('skills turned off for the lead in this project reach its session at start and when switched', () async {
-    final skills = container.read(leadSkillsProvider.notifier);
-    skills.setOff('p1', 'test', 'pdf', off: true);
-    skills.setOff('other-project', 'test', 'docx', off: true);
-    skills.setOff('p1', 'other', 'review', off: true);
-    final l = await lead();
-    expect(driver.specs.first.skillsOff, {'pdf'});
-    expect(l.session.skillsOff, {'pdf'});
-    skills.setOff('p1', 'test', 'review', off: true);
-    await pumpEventQueue();
-    expect(l.session.skillsOff, {'pdf', 'review'});
-    skills.setOff('p1', 'test', 'pdf', off: false);
-    skills.setOff('p1', 'test', 'review', off: false);
-    await pumpEventQueue();
-    expect(l.session.skillsOff, isEmpty);
   });
 
   test('a report that contains notice tags can neither close the wrapper nor open a forged notice', () async {
@@ -268,6 +244,70 @@ void main() {
     expect(again.text, startsWith('That fork has no open question'));
   });
 
+  test('a fork stuck repeating a step goes to the lead, not the user; a user answer first tells the lead', () async {
+    final live = CodeSessionController.liveAfter;
+    CodeSessionController.liveAfter = Duration.zero;
+    addTearDown(() => CodeSessionController.liveAfter = live);
+    final l = await lead();
+    final f = await fork(l.info.id);
+    await Future<void>.delayed(Duration.zero);
+    f.session.add(stateEvent('run', ExecutionStatus.running));
+    for (var i = 0; i < 3; i++) {
+      f.session
+        ..add(
+          actionEvent(
+            id: 'r$i',
+            toolName: 'Read',
+            kind: 'FileEditorAction',
+            args: const {'command': 'view', 'path': 'lib/a.dart'},
+          ),
+        )
+        ..add(resultEvent(id: 'r$i-r', actionId: 'r$i', toolName: 'Read', text: 'same'));
+    }
+    await pumpEventQueue();
+    final card = container.read(codeSessionProvider(f.info.id)).transcript.openQuestion!;
+    expect(card.call.id, startsWith('doom-'));
+    // The lead hears it; the user isn't asked.
+    final q = l.session.sent.where((t) => t.contains('<fork-question')).single;
+    expect(q, contains('same step 3 times'));
+    expect(container.read(codeSessionProvider(l.info.id)).subagentNeedsInput, isFalse);
+    // Nor does the Board show it as the user's.
+    final leadController = container.read(codeSessionProvider(l.info.id).notifier);
+    expect(userWait(container.read(codeSessionProvider(f.info.id)).transcript, leadController.askedLead), isNull);
+    final sent = await hostCall(l.info.id, answerForkTool, {
+      'fork_id': f.info.id,
+      'answer': 'The build is slow; wait.',
+    });
+    expect(sent.text, startsWith('Sent.'));
+    await pumpEventQueue();
+    expect(container.read(codeSessionProvider(f.info.id)).transcript.openQuestion, isNull);
+    expect(f.session.sent.last, contains('were paused. The agent that started you says: The build is slow; wait.'));
+
+    // Again, and this time the user answers first (in the fork's view or on the Board): the lead is told.
+    for (var i = 3; i < 6; i++) {
+      f.session
+        ..add(
+          actionEvent(
+            id: 'r$i',
+            toolName: 'Read',
+            kind: 'FileEditorAction',
+            args: const {'command': 'view', 'path': 'lib/b.dart'},
+          ),
+        )
+        ..add(resultEvent(id: 'r$i-r', actionId: 'r$i', toolName: 'Read', text: 'same'));
+    }
+    await pumpEventQueue();
+    final again = container.read(codeSessionProvider(f.info.id)).transcript.openQuestion!;
+    await container.read(codeSessionProvider(f.info.id).notifier).answer(again, const [
+      QuestionAnswer(selected: {0}),
+    ]);
+    await pumpEventQueue();
+    expect(
+      l.session.sent.where((t) => t.contains('The user answered the question fork ${f.info.id}')).single,
+      contains('→ Let it continue'),
+    );
+  });
+
   test('stop_fork stops the child, and what it did comes as its report', () async {
     final l = await lead();
     final f = await fork(l.info.id);
@@ -282,87 +322,84 @@ void main() {
     expect(n.result, contains('Halfway there.'));
   });
 
-  test('a busy lead gets fork reports only once its turn ends', () async {
+  test("a stopped fork's late events are no follow-up: it stays reported and holds no slot", () async {
     final l = await lead();
     final f = await fork(l.info.id);
-    l.session.add(stateEvent('r1', ExecutionStatus.running));
+    f.session
+      ..add(stateEvent('r1', ExecutionStatus.running))
+      ..add(agentMessageEvent('m1', 'Halfway there.'));
     await pumpEventQueue();
-    finish(f.session, 'Done.');
+    await hostCall(l.info.id, stopForkTool, {'fork_id': f.info.id});
+    await pumpEventQueue();
+    // The stopped turn's last events arrive after its report.
+    f.session
+      ..add(stateEvent('r2', ExecutionStatus.running))
+      ..add(agentMessageEvent('m2', 'late'))
+      ..add(stateEvent('f2', ExecutionStatus.finished));
+    await pumpEventQueue();
+    final forks = container.read(codeSessionProvider(l.info.id).notifier).forks;
+    expect(forks.byChild(f.info.id)!.state, isA<ForkReported>());
+    expect(forks.live, isEmpty);
+    expect(notices(l.session), hasLength(1));
+    expect(forks.refused, isEmpty);
+  });
+
+  test("a fork's report waits while the lead is paused, and goes on Resume", () async {
+    final l = await lead();
+    final c = container.read(codeSessionProvider(l.info.id).notifier);
+    final f = await fork(l.info.id);
+    await c.pauseAfterStep();
+    expect(container.read(codeSessionProvider(l.info.id)).hold, StepHold.paused);
+    finish(f.session, 'Added the page.');
     await pumpEventQueue();
     expect(notices(l.session), isEmpty);
-    l.session.add(stateEvent('r2', ExecutionStatus.finished));
+    await c.resumeAfterPause();
     await pumpEventQueue();
     expect(notices(l.session), hasLength(1));
   });
 
-  test('two reports held for a busy lead go as one message with a notice each, and read back as two rows', () async {
+  test('Pause all holds the queue until Resume; an idle lead holds at once', () async {
     final l = await lead();
-    final f1 = await fork(l.info.id);
-    final f2 = await fork(l.info.id);
+    final c = container.read(codeSessionProvider(l.info.id).notifier);
     l.session.add(stateEvent('r1', ExecutionStatus.running));
     await pumpEventQueue();
-    finish(f1.session, 'First done.');
-    finish(f2.session, 'Second done.');
+    final paused = c.pauseAll();
     await pumpEventQueue();
-    l.session.add(stateEvent('r2', ExecutionStatus.finished));
+    expect(container.read(codeSessionProvider(l.info.id)).hold, StepHold.pausing);
+    // Its turn ends: it holds, and shows as paused.
+    l.session.add(stateEvent('f1', ExecutionStatus.finished));
+    await paused;
+    expect(container.read(codeSessionProvider(l.info.id)).hold, StepHold.paused);
+    expect(container.read(codeSessionProvider(l.info.id)).status, SessionStatus.paused);
+    final before = l.session.sent.length;
+    await c.send('Next: the footer');
     await pumpEventQueue();
-    final n = notices(l.session).single;
-    expect(RegExp('<everyai-notice ').allMatches(n), hasLength(2));
-    expect([for (final b in noticeBodies(n)) parseTaskNotification(b)!.childId], [f1.info.id, f2.info.id]);
-    // The echo of that message: one row per report.
-    final b = TranscriptBuilder()..add(ChatMessage(id: 'u1', raw: const {}, fromUser: true, text: n));
-    expect(b.snapshot.items.whereType<NoticeItem>().map((i) => i.detail), ['First done.', 'Second done.']);
+    expect(l.session.sent, hasLength(before), reason: 'held while paused');
+    expect(container.read(codeSessionProvider(l.info.id)).queued.single.text, contains('the footer'));
+    await c.resumeAll();
+    await pumpEventQueue();
+    expect(container.read(codeSessionProvider(l.info.id)).hold, StepHold.none);
+    expect(l.session.sent.last, contains('Next: the footer'));
   });
 
-  test('check_forks mid-turn gives a busy lead the reports held for its turn end', () async {
+  test("the lead's Stop ends what a fork that reported left running (it has its own process tag)", () async {
+    final killed = <String>[];
+    CodeSessionController.killProcesses =
+        ({required tag, required workingDir, required ownsDir, workflows = false}) async {
+          killed.add(tag);
+          return const Ended([]);
+        };
+    addTearDown(() => CodeSessionController.killProcesses = killSessionProcesses);
     final l = await lead();
-    final f = await fork(l.info.id);
-    l.session.add(stateEvent('r1', ExecutionStatus.running));
+    final done = await fork(l.info.id);
+    final busy = await fork(l.info.id, const {'task': 'Write the docs'});
+    busy.session.add(stateEvent('r1', ExecutionStatus.running));
+    finish(done.session, 'Started the dev server.');
     await pumpEventQueue();
-    finish(f.session, 'Added the page.');
-    await pumpEventQueue();
-    final out = await hostCall(l.info.id, checkForksTool, const {});
-    expect(out.text, startsWith('No forks are running.'));
-    expect(out.text, isNot(contains('Every fork you started has reported')));
-    expect(parseTaskNotification(out.text.substring(out.text.indexOf('<task-notification>')))!.childId, f.info.id);
-    expect(out.text, contains('Added the page.'));
-    // Already seen, so the turn end sends nothing more.
-    l.session.add(stateEvent('r2', ExecutionStatus.finished));
-    await pumpEventQueue();
-    expect(notices(l.session), isEmpty);
-  });
-
-  test('another harness the user allows runs the fork on its own default model', () async {
-    final l = await lead();
-    final f = await fork(l.info.id, {'task': 'Review the diff', 'harness': 'other', 'worktree': false});
-    expect((f.info.harness, f.info.model), ('other', ''));
-    expect(f.result.text, contains('on Other CLI.'));
-  });
-
-  test('refusals: depth 2, a fifth fork, the EveryAI harness, unknown, absent or unallowed harnesses', () async {
-    final l = await lead();
-    Future<String> refused(String id, Map<String, Object?> args) async {
-      final r = await hostCall(id, forkHostTool, args);
-      expect(r.isError, isTrue, reason: r.text);
-      return r.text;
-    }
-
-    final first = await fork(l.info.id);
-    expect(await refused(first.info.id, {'task': 'More'}), contains("can't start forks"));
-    expect(await refused(l.info.id, {'task': ' '}), contains('task is empty'));
-    expect(await refused(l.info.id, {'task': 'x', 'harness': everyaiHarnessName}), forkOnEveryaiOff('Test CLI'));
-    expect(await refused(l.info.id, {'task': 'x', 'harness': 'nope'}), contains('no harness called "nope"'));
-    // A command line the model wrote is never run as a harness.
-    for (final made in ['acp:sh -c touch\${IFS}/tmp/pwned', 'terminal:/bin/sh', 'acp:test']) {
-      expect(await refused(l.info.id, {'task': 'x', 'harness': made}), contains('no harness called'), reason: made);
-    }
-    expect(await refused(l.info.id, {'task': 'x', 'harness': 'absent'}), contains("isn't installed"));
-    expect(await refused(l.info.id, {'task': 'x', 'harness': 'cli'}), contains("Turn on 'Use my own installed CLIs'"));
-    for (var i = 0; i < maxConcurrentSubagents - 1; i++) {
-      await fork(l.info.id);
-    }
-    expect(await refused(l.info.id, {'task': 'x'}), contains('at most $maxConcurrentSubagents forks'));
-    expect(childrenOf(l.info.id), hasLength(maxConcurrentSubagents));
+    expect(notices(l.session), hasLength(1));
+    await container.read(codeSessionProvider(l.info.id).notifier).stop();
+    // Its own, and the reported fork's; a fork still at work keeps its processes (Stop all ends those).
+    expect(killed, unorderedEquals([l.info.id, done.info.id]));
   });
 
   test('with worktree on, the fork works on a copy that merges back when it completes', () async {

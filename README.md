@@ -5,18 +5,19 @@
 <br/>
 
 **Every coding agent, one workspace.**<br/>
-<sub>Bring Claude Code, Codex, OpenCode, Antigravity and more, or our own agent, or all of them at once. EveryAI adds the workflows, checks and orchestration on top. Your keys, your subscriptions, and local models soon.</sub>
+<sub>Claude Code, Codex, OpenCode and more, or our own agent, with eyes and hands: the agent sees and uses what it builds in your browser, the iOS Simulator, the Android emulator and your desktop apps. Your keys, your subscriptions, models on your own computer, and no account needed.</sub>
 
 <br/><br/>
 
 <a href="https://github.com/xuckless/everyai-mono/releases/latest"><img alt="macOS" src="https://img.shields.io/badge/macOS-download-000000?style=for-the-badge&logo=apple&logoColor=white"/></a>
 <a href="https://apps.microsoft.com/detail/9PHCKCV3J9S9"><img alt="Windows" src="https://img.shields.io/badge/Microsoft%20Store-get%20it-0078D4?style=for-the-badge&logo=windows11&logoColor=white"/></a>
 <a href="https://github.com/xuckless/everyai-mono/releases/latest"><img alt="Linux" src="https://img.shields.io/badge/Linux-download-FCC624?style=for-the-badge&logo=linux&logoColor=black"/></a>
+<a href="https://app.everyai.dev"><img alt="Web" src="https://img.shields.io/badge/Web-open-7C5CFF?style=for-the-badge&logo=googlechrome&logoColor=white"/></a>
 <br/>
-<a href="https://github.com/xuckless/everyai-mono/releases"><img alt="alpha 0.1.0-alpha.4, signed" src="https://img.shields.io/badge/alpha-0.1.0--alpha.4%20·%20signed-FF6B9A?style=flat-square"/></a>
+<a href="https://github.com/xuckless/everyai-mono/releases"><img alt="alpha 0.2.0, signed" src="https://img.shields.io/badge/alpha-0.2.0%20·%20signed-FF6B9A?style=flat-square"/></a>
 <br/><br/>
 
-<img src="docs/readme/console.webp" alt="A Code session: each turn's work folded into a box, a subagent, and Session info in the right panel" width="92%"/>
+<img src="docs/readme/console.webp" alt="A finished Code session: answered questions, a subagent that wrote the tests, and Session info in the right panel" width="92%"/>
 
 </div>
 
@@ -26,7 +27,7 @@
 
 - **Runs the coding agents you already use** in one native app: Claude Code, Codex, OpenCode, Antigravity, Cursor, Copilot, Qwen, Kiro, Grok and any ACP agent, plus **the EveryAI harness**, our own agent for any model.
 - **Makes them better together**: our workflows, checks, rewind and tools work in every agent, and a session can move from one agent to another without losing a step.
-- **On your terms**: your own API keys (BYOK), your existing subscriptions, and local models (coming soon). EveryAI spends nothing on sessions it doesn't lead.
+- **On your terms**: your own API keys (BYOK), your existing subscriptions, and local models (Apple's on-device model, Ollama, LM Studio, llama.cpp and more). EveryAI spends nothing on sessions it doesn't lead.
 
 ## ✦ How it works
 
@@ -37,12 +38,13 @@ flowchart LR
         CX["Codex"]
         OC["OpenCode"]
         ACP["Antigravity · Cursor · Copilot<br/>any ACP agent"]
-        EH["EveryAI harness<br/>any model · your key · local soon"]
+        EH["EveryAI harness<br/>any model · your key · local models"]
     end
     subgraph WS["EveryAI workspace"]
         UI["One native UI<br/>their commands, modes and words"]
-        WF["Workflows<br/>Ultra · Max · Bug fix · Security review"]
+        WF["Workflows<br/>Bug fix · Security review · more"]
         TL["Checks · rewind · MCP tools<br/>skills · memory"]
+        LV["Live Preview · app tool<br/>web · iOS · Android · desktop"]
         OR["Handoff · resume<br/>Lead Mode (soon)"]
     end
     You(["You<br/>desktop · phone · web"])
@@ -58,18 +60,22 @@ flowchart LR
 <td width="50%" valign="top"><img src="docs/readme/picker.webp" alt="Picking the agent for a session"/><br/>🔀 <b>Pick the agent per session</b><br/><sub>Claude Code, Codex, OpenCode or our own harness, on the plan you already pay for.</sub></td>
 </tr>
 <tr>
-<td valign="top"><img src="docs/readme/workflows.webp" alt="The workflow picker"/><br/>✨ <b>Superpowers for every agent</b><br/><sub>Max, Ultra, Bug fix and Security review workflows, plus test checks, checkpoints and rewind, for Claude Code and Codex too.</sub></td>
-<td valign="top"><img src="docs/readme/running.webp" alt="A subagent under Running work"/><br/>🧭 <b>Watch the work</b><br/><sub>Each turn folds into one box, the answer stays in view, and forks and subagents show up live beside the chat.</sub></td>
+<td valign="top"><img src="docs/readme/workflows.webp" alt="The workflow picker"/><br/>✨ <b>Superpowers for every agent</b><br/><sub>Bug fix and Security review workflows, test checks, checkpoints and rewind, for Claude Code and Codex too.</sub></td>
+<td valign="top"><img src="docs/readme/board.webp" alt="The Board: sessions from several agents in Needs you, Running and Done"/><br/>🗂️ <b>Every session on one Board</b><br/><sub>Sessions from every agent in Needs you, Running and Done. Approve, deny and answer right on the card.</sub></td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/readme/approval.webp" alt="An approval card"/><br/>🛡️ <b>Safe by default</b><br/><sub>Per-call approvals, a safety floor for risky commands, and a checkpoint every turn.</sub></td>
-<td valign="top"><img src="docs/readme/keys.webp" alt="Adding your own API key"/><br/>🔑 <b>Your keys, your models</b><br/><sub>OpenRouter or Anthropic keys stay in your keychain. Local models are coming soon.</sub></td>
+<td valign="top"><img src="docs/readme/keys.webp" alt="Local models: Ollama found, starter packs sized to this Mac"/><br/>🔑 <b>Your keys, your models</b><br/><sub>OpenRouter or Anthropic keys stay in your keychain, or run Ollama, LM Studio and more on your own computer.</sub></td>
 </tr>
 </table>
 
+- 🧭 **Watch the work:** each turn folds into one box, the answer stays in view, and forks and subagents show up live beside the chat.
+- 💻 **Models on your computer:** Ollama, LM Studio, llama.cpp, Jan, vLLM, MLX and Apple's on-device model, found automatically, with one-click packs sized to your machine. Local and own-key chats run on a server inside the app.
+- 👀 **See what you build:** a live Preview that you and the agent share, with a take-over button, and an `app` tool that lets any agent see and operate web pages, Flutter and React Native apps, the iOS Simulator, the Android emulator and desktop windows (macOS and Linux today, Windows next).
+- 🧵 **Every process in a terminal:** click a shell, dev server or Docker container to see its whole log and type into it.
 - ⏪ **Pick up where you left off:** open a folder and resume any earlier session from any agent, with its full history.
 - 🔁 **Never stop on a limit:** when a plan runs out, another agent carries on and finishes the cut-off turn.
-- 📱 **Code from anywhere:** pair a phone, tablet or browser with your computer and drive its sessions live.
+- 📱 **Code from anywhere:** pair a phone, tablet or [the web app](https://app.everyai.dev) with your computer by QR code and drive its sessions live. No account needed; the relay only passes end-to-end encrypted frames.
 - 🤝 **One team** <sup>soon</sup>: Lead Mode, where EveryAI hands work to the other agents, each in its own worktree.
 
 ## ✦ Also in the box: Chat
@@ -89,11 +95,18 @@ flowchart LR
 
 | | Install | |
 |---|---|---|
-| **macOS** | [Download the DMG](https://github.com/xuckless/everyai-mono/releases/latest) or `brew trust xuckless/tap && brew install --cask xuckless/tap/everyai` | signed and notarized |
-| **Windows** | [Microsoft Store](https://apps.microsoft.com/detail/9PHCKCV3J9S9) or `winget install --source msstore 9PHCKCV3J9S9` | signed by the Store |
-| **Linux** | [AppImage or .deb](https://github.com/xuckless/everyai-mono/releases/latest) | GPG-signed ([key](packaging/linux/everyai-release-key.asc)) |
+| **macOS** | `curl -fsSL https://get.everyai.dev/install.sh \| sh`, [the DMG](https://github.com/xuckless/everyai-mono/releases/latest), or `brew trust xuckless/tap && brew install --cask xuckless/tap/everyai` | signed and notarized |
+| **Windows** | `irm https://get.everyai.dev/install.ps1 \| iex`, [Microsoft Store](https://apps.microsoft.com/detail/9PHCKCV3J9S9), or `winget install --source msstore 9PHCKCV3J9S9` | signed by the Store |
+| **Linux** | `curl -fsSL https://get.everyai.dev/install.sh \| sh`, or [the AppImage or .deb](https://github.com/xuckless/everyai-mono/releases/latest) | GPG-signed ([key](packaging/linux/everyai-release-key.asc)) |
+| **Web** | [app.everyai.dev](https://app.everyai.dev) | Chat, and remote control of your computer's sessions |
 
-Check a Linux download with `gpg --import everyai-release-key.asc && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS`.
+The install script checks what it downloads before installing: on macOS the SHA-256, EveryAI's Developer ID signature
+and Gatekeeper; on Linux the GPG-signed SHA256SUMS. On Linux it uses apt for the .deb where it can, otherwise it puts
+the AppImage in `~/.local/share/everyai` with a menu entry, icons and an `everyai` command. Both versions update
+themselves. Remove it with `curl -fsSL https://get.everyai.dev/install.sh | sh -s -- --uninstall` (your chats and
+settings stay). Script sources: [`packaging/install/`](packaging/install/).
+
+Check a Linux download by hand with `gpg --import everyai-release-key.asc && gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS`.
 The first launch walks you through a short tour: adding a key, the agents found on your computer, and the
 [Dev Build Terms](TERMS-DEV.md).
 

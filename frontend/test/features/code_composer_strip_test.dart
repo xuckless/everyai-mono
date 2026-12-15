@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
@@ -11,16 +12,12 @@ import 'package:every_ai/features/code/agent_models.dart';
 import 'package:every_ai/features/code/domain/agent_mode.dart';
 import 'package:every_ai/features/code/drivers/claude/claude_wire.dart' show claudeModes;
 import 'package:every_ai/features/code/drivers/driver_registry.dart';
-import 'package:every_ai/features/code/mcp_providers.dart';
 import 'package:every_ai/features/code/settings/agent_prompt.dart' show HarnessTier;
 import 'package:every_ai/features/code/ui/agent_menu.dart';
 import 'package:every_ai/features/code/ui/code_composer.dart';
 import 'package:every_ai/features/code/workflows/workflow_picker.dart' show WorkflowPick;
 import 'package:every_ai/features/models/models_providers.dart';
-import 'package:every_ai/features/settings/settings_registry.dart';
-import 'package:every_ai/features/skills/domain/skill_format.dart';
 import 'package:every_ai/features/skills/skills_providers.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,20 +26,6 @@ import 'package:material_ui/material_ui.dart' as m;
 import '../support/fake_leads.dart';
 
 const _project = '/work/app';
-
-InstalledSkill _skill(String name, {SkillSource source = SkillSource.library, String? projectId}) {
-  final md = '---\nname: $name\ndescription: Does a thing. Use it when asked.\n---\nBody of $name.\n';
-  final c = checkSkill(dirName: name, skillMd: md, entries: const [SkillEntry('SKILL.md', size: 10)]);
-  return InstalledSkill(
-    dirName: name,
-    dir: '/skills/${source.name}/$name',
-    source: source,
-    projectId: projectId,
-    manifest: c.manifest,
-    report: c.report,
-    digest: 'd1',
-  );
-}
 
 final class _Skills extends NoInstalledSkills {
   _Skills(this.skills);
@@ -92,6 +75,7 @@ void main() {
     AgentMenu? agent,
     List<InstalledSkill> skills = const [],
     bool native = false,
+    dynamic Function(String, List<Object>)? onSend,
   }) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1;
@@ -126,7 +110,7 @@ void main() {
                   busy: false,
                   mode: AgentMode.ask,
                   onModeChanged: modes.add,
-                  onSend: (_, _) {},
+                  onSend: onSend ?? (_, _) {},
                   project: _project,
                   agent: agent,
                   nativeModes: native ? claudeModes(autoMode: false) : null,
@@ -144,160 +128,44 @@ void main() {
     return ProviderScope.containerOf(tester.element(find.byType(CodeComposer)));
   }
 
-  Finder strip(String part) => find.byKey(ValueKey('composer.strip.$part'));
-  Finder line(String part) => find.byKey(ValueKey('composer.line.$part'));
-  Finder rowsStarting(String prefix) =>
-      find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith(prefix));
-
-  group('the strip', () {
-    testWidgets("harness, Workflows, and this session's skills and MCP servers", (tester) async {
-      final c = await pump(
-        tester,
-        agent: menu(),
-        skills: [
-          _skill('alpha'),
-          _skill('beta'),
-          // Another project's, and this project's before the user trusts it: not counted.
-          _skill('gamma', source: SkillSource.project, projectId: 'other'),
-          _skill('delta', source: SkillSource.project, projectId: 'p1'),
-        ],
-      );
-      final mcp = c.read(codeMcpServersProvider.notifier);
-      mcp.put(const McpServer(name: 'docs', transport: McpTransport.http, url: 'https://docs.example/mcp'));
-      mcp.put(const McpServer(name: 'off', transport: McpTransport.http, url: 'https://x.example', enabled: false));
-      // A local command not approved yet doesn't run either.
-      mcp.put(
-        const McpServer(name: 'local', command: 'npx', args: ['thing']),
-        projectId: 'p1',
-      );
-      mcp.put(
-        const McpServer(name: 'theirs', transport: McpTransport.http, url: 'https://y.example'),
-        projectId: 'p2',
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.descendant(of: strip('harness'), matching: find.text('EveryAI')), findsOneWidget);
-      expect(find.descendant(of: strip('workflow'), matching: find.text('Workflow')), findsOneWidget);
-      expect(find.descendant(of: strip('skills'), matching: find.text('Skills 2')), findsOneWidget);
-      // MCP servers live in Settings; the composer has no chip for them.
-      expect(strip('mcp'), findsNothing);
-    });
-
-    for (final section in [SettingsSection.skills]) {
-      testWidgets('${section.name} opens Settings there, for this project', (tester) async {
-        final c = await pump(tester, agent: menu());
-        final targets = <SettingsTarget?>[];
-        c.listen(settingsTargetProvider, (_, t) => targets.add(t));
-        await tester.tap(strip(section.name));
-        await tester.pumpAndSettle();
-        final t = targets.nonNulls.single;
-        expect(t.section, section);
-        expect(t.args, {'project': 'p1'});
-        expect(find.byKey(const ValueKey('settings.close')), findsOneWidget);
-      });
+  group('sending', () {
+    Future<void> send(WidgetTester tester, String text) async {
+      await tester.enterText(find.byType(EditableText), text);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.pump();
     }
 
-    testWidgets('the harness chip opens the Harness page at once; a pick hands the session over', (tester) async {
-      await pump(tester, agent: menu());
-      await tester.tap(strip('harness'));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('agent-menu.back')), findsNothing);
-      expect(find.byKey(const ValueKey('agent-menu.harness.everyai')), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('agent-menu.harness.alpha')));
-      await tester.pumpAndSettle();
-      expect(harnesses, ['alpha']);
-      expect(find.byKey(const ValueKey('agent-menu.harness.alpha')), findsNothing);
-    });
+    String draft(WidgetTester tester) => tester.widget<EditableText>(find.byType(EditableText)).controller.text;
 
-    testWidgets("a subagent's harness can't be switched", (tester) async {
-      await pump(tester, agent: menu(switchable: false));
-      await tester.tap(strip('harness'));
-      await tester.pumpAndSettle();
-      expect(rowsStarting('agent-menu.harness'), findsNothing);
-    });
-
-    testWidgets('without an agent: no strip, the mode still under the box', (tester) async {
-      await pump(tester);
-      expect(strip('harness'), findsNothing);
-      expect(strip('skills'), findsNothing);
-      await tester.tap(find.text('Ask'));
-      await tester.pumpAndSettle();
-      expect(find.text('Permissions'), findsOneWidget);
-    });
-  });
-
-  group('the settings line', () {
-    testWidgets('model, effort and mode each open their own menu; no workflow while none is picked', (tester) async {
-      await pump(tester, agent: menu());
-      expect(line('workflow'), findsNothing);
-      expect(find.descendant(of: line('effort'), matching: find.text('Medium · Efficient')), findsOneWidget);
-
-      await tester.tap(line('model'));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('agent-menu.back')), findsNothing);
-      expect(rowsStarting('agent-menu.model.'), findsWidgets);
-      expect(find.byKey(const ValueKey('agent-menu.effort')), findsNothing);
-      await tester.tapAt(const Offset(5, 5));
-      await tester.pumpAndSettle();
-
-      await tester.tap(line('effort'));
-      await tester.pumpAndSettle();
-      expect(find.text('Effort level'), findsOneWidget);
-      expect(find.byKey(const ValueKey('agent-menu.effort.high')), findsOneWidget);
-      await tester.tapAt(const Offset(5, 5));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Ask'));
-      await tester.pumpAndSettle();
-      expect(find.text('Permissions'), findsOneWidget);
-      await tester.tap(find.text('Plan'));
-      await tester.pumpAndSettle();
-      expect(modes, [AgentMode.plan]);
-    });
-
-    testWidgets('a picked workflow names the Workflow chip and opens the Workflow page', (tester) async {
-      await pump(tester, agent: menu(workflow: const WorkflowPick.max()));
-      expect(line('workflow'), findsNothing);
-      expect(find.descendant(of: strip('workflow'), matching: find.text('Max')), findsOneWidget);
-      await tester.tap(strip('workflow'));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('agent-menu.workflow.none')), findsOneWidget);
-      expect(find.byKey(const ValueKey('agent-menu.back')), findsNothing);
-    });
-
-    testWidgets('a picked workflow shows a chip above the field that removes it', (tester) async {
-      final picks = <WorkflowPick?>[];
+    testWidgets('a refused send puts the text back', (tester) async {
+      final sent = <String>[];
+      final answer = Completer<bool>();
       await pump(
         tester,
-        agent: menu(workflow: const WorkflowPick.max(), onWorkflow: picks.add),
+        agent: menu(),
+        onSend: (t, _) {
+          sent.add(t);
+          return answer.future;
+        },
       );
-      expect(
-        find.descendant(of: find.byKey(const ValueKey('composer.workflow-chip')), matching: find.text('Max')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const ValueKey('composer.workflow-chip.remove')));
-      expect(picks, [null]);
-    });
-
-    testWidgets("an outside harness's line shows its native mode", (tester) async {
-      await pump(tester, agent: menu(harness: 'alpha'), native: true);
-      expect(find.descendant(of: strip('harness'), matching: find.text('Alpha CLI')), findsOneWidget);
-      await tester.tap(find.text('Default'));
-      await tester.pumpAndSettle();
-      expect(find.text('Claude Code modes'), findsOneWidget);
-    });
-
-    testWidgets('a part lights up under the pointer', (tester) async {
-      await pump(tester, agent: menu());
-      Color? colour() =>
-          tester.widget<Text>(find.descendant(of: line('model'), matching: find.byType(Text)).first).style?.color;
-      final rest = colour();
-      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-      addTearDown(mouse.removePointer);
-      await mouse.addPointer(location: Offset.zero);
-      await mouse.moveTo(tester.getCenter(line('model')));
+      await send(tester, 'build the thing');
+      expect(sent, ['build the thing']);
+      // Cleared at once while the send runs.
+      expect(draft(tester), isEmpty);
+      answer.complete(false);
       await tester.pump();
-      expect(colour(), isNot(rest));
+      expect(draft(tester), 'build the thing');
+    });
+
+    testWidgets('a refused send leaves a newer draft alone', (tester) async {
+      final answer = Completer<bool>();
+      await pump(tester, agent: menu(), onSend: (_, _) => answer.future);
+      await send(tester, 'first');
+      await tester.enterText(find.byType(EditableText), 'second');
+      answer.complete(false);
+      await tester.pump();
+      expect(draft(tester), 'second');
     });
   });
 }

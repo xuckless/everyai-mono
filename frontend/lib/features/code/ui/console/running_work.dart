@@ -11,6 +11,7 @@ import '../../../../core/ui/adaptive.dart';
 import '../../../../core/ui/every_icons.dart';
 import '../../code_providers.dart';
 import '../subagent_banner.dart';
+import '../../domain/subagents.dart' show forkMessageFromUser;
 import '../../domain/code_session.dart';
 import '../../harness/harness.dart' show BackgroundTask;
 import '../../workflows/workflow_engine.dart' show WorkflowAgentStatus, WorkflowStatus;
@@ -66,7 +67,7 @@ class _RunningWorkState extends ConsumerState<RunningWork> {
           count: count,
           onTap: () => _toggle(key, active: active),
         ),
-        if (progress != null) Padding(padding: const EdgeInsets.fromLTRB(2, 0, 2, 8), child: _RunBar(progress)),
+        if (progress != null) Padding(padding: const EdgeInsets.fromLTRB(2, 0, 2, 8), child: RunBar(progress)),
         if (open) ...rows,
       ],
     );
@@ -88,9 +89,16 @@ class _RunningWorkState extends ConsumerState<RunningWork> {
   }
 
   Future<void> _steer(CodeSessionInfo child) async {
-    final text = await showAdaptivePrompt(context, title: 'Message ${child.title}', confirmLabel: 'Send');
+    final text = await showAdaptivePrompt(
+      context,
+      title: 'Message ${child.title}',
+      placeholder: 'It reads this after its current step and carries on',
+      confirmLabel: 'Send',
+    );
     if (text == null || text.trim().isEmpty) return;
-    await ref.read(codeSessionProvider(child.id).notifier).steer(text.trim());
+    await ref
+        .read(codeSessionProvider(child.id).notifier)
+        .tellWhileRunning(forkMessageFromUser(text.trim()), fromUser: true);
   }
 
   @override
@@ -122,6 +130,7 @@ class _RunningWorkState extends ConsumerState<RunningWork> {
       child: child,
       onOpen: () => panel.openChild(child.id),
       onSteer: () => _steer(child),
+      onChanges: child.forkCopy == null ? null : () => panel.showForkDiff(child.id),
       onStop: () => ref.read(codeSessionProvider(child.id).notifier).stop(),
     );
 
@@ -130,7 +139,7 @@ class _RunningWorkState extends ConsumerState<RunningWork> {
         if (!inRuns.contains(c.id)) c,
     ];
     bool over(CodeSessionInfo c) =>
-        const {SessionStatus.done, SessionStatus.failed, SessionStatus.idle}.contains(_statusOf(ref, c.id));
+        const {SessionStatus.done, SessionStatus.failed, SessionStatus.idle}.contains(liveStatusOf(ref, c.id));
     final working = [
       for (final c in forks)
         if (!over(c)) c,
@@ -256,7 +265,7 @@ String _elapsed(DateTime from) {
 }
 
 /// The status of a session that may not be open: live when its controller runs, else the last one the harness told.
-SessionStatus _statusOf(WidgetRef ref, String id) => ref.exists(codeSessionProvider(id))
+SessionStatus liveStatusOf(WidgetRef ref, String id) => ref.exists(codeSessionProvider(id))
     ? ref.watch(codeSessionProvider(id).select((s) => s.status))
     : ref.watch(codeStatusesProvider.select((all) => all[id])) ?? SessionStatus.idle;
 
@@ -306,16 +315,26 @@ class _Line extends StatelessWidget {
 }
 
 class _ChildRow extends ConsumerWidget {
-  const _ChildRow({super.key, required this.child, required this.onOpen, required this.onSteer, required this.onStop});
+  const _ChildRow({
+    super.key,
+    required this.child,
+    required this.onOpen,
+    required this.onSteer,
+    required this.onStop,
+    this.onChanges,
+  });
 
   final CodeSessionInfo child;
   final VoidCallback onOpen;
   final VoidCallback onSteer;
   final VoidCallback onStop;
 
+  /// Opens the Diff on its own changes; null when it has no worktree of its own (any more).
+  final VoidCallback? onChanges;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final status = _statusOf(ref, child.id);
+    final status = liveStatusOf(ref, child.id);
     final working = status == SessionStatus.running || status == SessionStatus.starting;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -330,8 +349,10 @@ class _ChildRow extends ConsumerWidget {
             title: child.title,
             subtitle: '${status.label} · ${_elapsed(child.createdAt)}',
             trailing: [
+              if (onChanges != null)
+                AdaptiveButton(label: 'Changes', emphasis: ButtonEmphasis.plain, onPressed: onChanges),
               if (working) ...[
-                AdaptiveButton(label: 'Steer', emphasis: ButtonEmphasis.plain, onPressed: onSteer),
+                AdaptiveButton(label: 'Message', emphasis: ButtonEmphasis.plain, onPressed: onSteer),
                 AdaptiveButton(label: 'Stop', emphasis: ButtonEmphasis.plain, onPressed: onStop),
               ],
             ],
@@ -391,7 +412,7 @@ class ChildChatView extends ConsumerWidget {
               style: theme.type.headline.tint(theme.text),
             ),
           ),
-          if (info != null) StatusPill(status: _statusOf(ref, childId), dense: true),
+          if (info != null) StatusPill(status: liveStatusOf(ref, childId), dense: true),
           if (info != null)
             Consumer(
               builder: (context, ref, _) {
@@ -467,8 +488,8 @@ class ChildChatView extends ConsumerWidget {
 }
 
 /// A run's share of finished agents: a thin bar that eases to its new length.
-class _RunBar extends StatelessWidget {
-  const _RunBar(this.fraction);
+class RunBar extends StatelessWidget {
+  const RunBar(this.fraction, {super.key});
 
   final double fraction;
 

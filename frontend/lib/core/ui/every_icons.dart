@@ -26,6 +26,7 @@ enum EveryIcon {
   attach(LucideIcons300.paperclip),
   mention(LucideIcons300.atSign),
   chevronDown(LucideIcons300.chevronDown),
+  chevronUp(LucideIcons300.chevronUp),
   chevronUpDown(LucideIcons300.chevronsUpDown),
   more(LucideIcons300.ellipsis),
   chat(LucideIcons300.messagesSquare),
@@ -46,6 +47,7 @@ enum EveryIcon {
   chart(LucideIcons300.chartColumn),
   diagram(LucideIcons300.workflow),
   image(LucideIcons300.image),
+  eye(LucideIcons300.eye),
   play(LucideIcons300.circlePlay),
   pause(LucideIcons300.circlePause),
   drawing(LucideIcons300.penLine),
@@ -74,6 +76,7 @@ enum EveryIcon {
   board(LucideIcons300.squareKanban),
   branch(LucideIcons300.gitBranch),
   workflow(LucideIcons300.zap),
+  cpu(LucideIcons300.cpu),
   arrowUpRight(LucideIcons300.arrowUpRight);
 
   const EveryIcon(this.data);

@@ -1,5 +1,7 @@
 import 'dart:math' show Random;
 
+import '../repo_configs/repo_config_note.dart';
+import 'skip_permissions_consent.dart';
 import '../../../core/preferences.dart';
 import '../../../core/motion/motion.dart';
 
@@ -35,7 +37,9 @@ import 'session_view.dart';
 import 'code_top_bar.dart' show SessionSettingsList;
 import 'console/session_actions.dart';
 import '../code_settings_providers.dart';
-import '../drivers/driver_registry.dart' show driverRegistryProvider;
+import '../drivers/driver_policy.dart' show leadBlocked;
+import '../drivers/driver_registry.dart' show driverRegistryProvider, driverStatusesProvider;
+import '../../local_models/local_model_bridge.dart' show everyaiHasNoModelProvider;
 import '../environments/environment_picker.dart';
 import '../harness/events.dart' show HarnessEvent;
 import '../resume/past_sessions.dart';
@@ -85,7 +89,10 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
 
   /// A spending cap for the new session (dollars), or null for none.
   double? _budget;
-  bool _starting = false;
+
+  /// Starting a new session or resuming an earlier one; one at a time (both end by opening the session).
+  _Launch _launch = const _LaunchIdle();
+  bool get _starting => _launch is _LaunchStarting;
 
   /// A prompt from an everyai:// link, put in the box for the user to review.
   ({String text, int seq})? _prefill;
@@ -118,7 +125,10 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
   }
 
   /// The earlier session being picked up (`harness|id`), while its history is read.
-  String? _resuming;
+  String? get _resuming => switch (_launch) {
+    _LaunchResuming(:final key) => key,
+    _ => null,
+  };
 
   /// The mode last used in [projectId]; Auto-edit the first time.
   AgentMode _modeFor(String? projectId) {
@@ -130,6 +140,16 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
   void _pickMode(AgentMode mode, String? projectId) {
     setState(() => _picked = mode);
     if (projectId != null) ref.read(preferencesProvider)[lastModeKey(projectId)] = mode.name;
+  }
+
+  /// [_pickMode] from the picker: on an outside lead, its skip-permissions mode is agreed to once per harness first.
+  Future<void> _pickModeChecked(AgentMode mode, CodeProject project) async {
+    final lead = _leadFor(project);
+    if (lead != everyaiHarnessName) {
+      final label = ref.read(driverRegistryProvider).resolve(lead)?.info.label ?? lead;
+      if (!await confirmSkipPermissions(context, ref, harness: lead, lead: label, mode: mode)) return;
+    }
+    if (mounted) _pickMode(mode, project.id);
   }
 
   Future<CodeProject?> _openFolder() async {
@@ -157,23 +177,47 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
   }
 
   /// The lead the new session runs on: the pick, except that the scripted demo always runs its own.
-  String _leadFor(CodeProject project) =>
-      isDemoPath(project.path) ? everyaiHarnessName : ref.read(codeLeadProvider).harness;
+  /// With no model for the EveryAI harness (no key, no local model) and no
+  /// lead picked yet, the first outside agent ready here leads instead.
+  String _leadFor(CodeProject project) {
+    if (isDemoPath(project.path)) return everyaiHarnessName;
+    final pick = ref.read(codeLeadProvider).harness;
+    final picked = ref.read(preferencesProvider)[CodeLead.key] != null;
+    if (pick != everyaiHarnessName || picked || !ref.read(everyaiHasNoModelProvider)) return pick;
+    final statuses = ref.read(driverStatusesProvider).value ?? const {};
+    final own = ref.read(codeSettingsProvider).ownClis;
+    for (final d in ref.read(driverRegistryProvider).listed) {
+      if (d.info.id == everyaiHarnessName) continue;
+      final status = statuses[d.info.id];
+      if (status != null &&
+          status.installed &&
+          leadBlocked(d.info, status, consented: own.contains(d.info.consentId)) == null) {
+        return d.info.id;
+      }
+    }
+    return pick;
+  }
 
   /// The model and effort for [harness]: an outside lead's own pick, else the EveryAI harness's.
   ({String model, String effort}) _modelFor(String harness) => harness == everyaiHarnessName
       ? (model: ref.read(codeAgentProvider).model, effort: ref.read(codeAgentProvider).effort)
       : ref.read(codeLeadProvider).of(harness);
 
-  Future<void> _start(CodeProject project, String prompt, List<Attachment> files) async {
+  /// False when nothing started (another start or a resume is under way, or it failed): the composer keeps the text.
+  Future<bool> _start(CodeProject project, String prompt, List<Attachment> files) async {
+    if (_launch is! _LaunchIdle) return false;
     final mode = _modeFor(project.id);
     ref.read(preferencesProvider)[lastModeKey(project.id)] = mode.name;
     final harness = _leadFor(project);
     final (:model, :effort) = _modelFor(harness);
     // The scripted demo runs no workflows.
     final workflow = isDemoPath(project.path) ? null : _workflow;
-    setState(() => _starting = true);
+    setState(() => _launch = const _LaunchStarting());
     try {
+      // The lead's CLI follows this project's own config for it: said once, before anything is made.
+      if (!await confirmRepoConfigs(context, ref, projectId: project.id, dir: project.path, harness: harness)) {
+        return false;
+      }
       final info = await ref
           .read(codeSessionsProvider.notifier)
           .start(
@@ -191,16 +235,19 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
       if (_budget case final usd?) ref.read(codeSettingsProvider.notifier).setBudget(info.id, usd);
       if (mounted) setState(() => _workflow = null);
       if (mounted) context.go(Routes.codeSession(info.id));
+      return true;
     } on Object catch (e) {
       if (mounted) showAdaptiveToast(context, 'Couldn\'t start the session: $e');
+      return false;
     } finally {
-      if (mounted) setState(() => _starting = false);
+      if (mounted) setState(() => _launch = const _LaunchIdle());
     }
   }
 
   /// Picks up [past] on its own harness: its history is read from the harness's files, then the session opens.
   Future<void> _resume(CodeProject project, PastSession past) async {
-    setState(() => _resuming = '${past.harness}|${past.nativeId}');
+    if (_launch is! _LaunchIdle) return;
+    setState(() => _launch = _LaunchResuming('${past.harness}|${past.nativeId}'));
     try {
       final source = sourceOf(ref.read(pastSessionSourcesProvider), past);
       var history = const <HarnessEvent>[];
@@ -216,7 +263,7 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
     } on Object catch (e) {
       if (mounted) showAdaptiveToast(context, "Couldn't resume the session: $e");
     } finally {
-      if (mounted) setState(() => _resuming = null);
+      if (mounted) setState(() => _launch = const _LaunchIdle());
     }
   }
 
@@ -283,14 +330,18 @@ class _CodeHomeState extends ConsumerState<CodeHome> {
                                   prefill: _prefill,
                                   project: project.path,
                                   slashHost: CodeSlashHost(
-                                    setMode: (name) => _pickMode(AgentMode.values.byName(name), project.id),
+                                    setMode: (name) => _pickModeChecked(AgentMode.values.byName(name), project),
                                     morning: ref.read(morningBriefProvider.notifier).refresh,
                                   ),
-                                  busy: _starting,
+                                  // Busy while resuming too: Enter then waits instead of starting a second session.
+                                  busy: _launch is! _LaunchIdle,
                                   mode: mode,
                                   minLines: 3,
                                   placeholder: 'Describe the task',
-                                  onModeChanged: (m) => _pickMode(m, project.id),
+                                  onModeChanged: (m) => _pickModeChecked(m, project),
+                                  harnessLabel: lead == everyaiHarnessName
+                                      ? ''
+                                      : ref.read(driverRegistryProvider).resolve(lead)?.info.label ?? lead,
                                   onSend: (text, files) => _start(project, text, files),
                                   agent: AgentMenu(
                                     harness: lead,
@@ -597,6 +648,7 @@ class SessionStatusIcon extends StatelessWidget {
       SessionStatus.running || SessionStatus.starting => ('status-running', DotStatus.running),
       SessionStatus.needsInput => ('status-needs-input', DotStatus.waiting),
       SessionStatus.failed => ('status-failed', DotStatus.failed),
+      SessionStatus.paused => ('status-paused', DotStatus.idle),
       SessionStatus.idle || SessionStatus.done => (null, null),
     };
     return SizedBox.square(
@@ -974,7 +1026,7 @@ class _TerminalButtonState extends State<_TerminalButton> {
           behavior: HitTestBehavior.opaque,
           onTap: widget.onPressed,
           child: AnimatedContainer(
-            duration: Motion.reduced(context) ? Duration.zero : const Duration(milliseconds: 140),
+            duration: Motion.reduced(context) ? Duration.zero : Motion.press,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: theme.accent.withValues(alpha: fill),
@@ -994,4 +1046,30 @@ class _TerminalButtonState extends State<_TerminalButton> {
       ),
     );
   }
+}
+
+/// Code home's launch:
+///
+/// ```text
+///  idle ──send──► starting ──opened / failed──► idle
+///   └──Open an earlier session──► resuming(key) ──opened / failed──► idle
+/// ```
+/// A send or Open while not idle is ignored, so one click can't start two sessions.
+sealed class _Launch {
+  const _Launch();
+}
+
+final class _LaunchIdle extends _Launch {
+  const _LaunchIdle();
+}
+
+final class _LaunchStarting extends _Launch {
+  const _LaunchStarting();
+}
+
+final class _LaunchResuming extends _Launch {
+  const _LaunchResuming(this.key);
+
+  /// `harness|id` of the earlier session.
+  final String key;
 }

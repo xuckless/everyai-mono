@@ -14,6 +14,7 @@ import '../../drivers/driver_registry.dart' show driverRegistryProvider;
 import '../schedule.dart';
 import '../schedule_providers.dart';
 import 'webhooks_part.dart';
+import '../unattended.dart';
 
 const _months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -351,11 +352,11 @@ class _TaskFormState extends ConsumerState<_TaskForm> {
                 ? 'Model id (empty: the one picked in Code)'
                 : 'Model (empty: the one picked for this lead)',
           ),
-          if (_mode == AgentMode.fullAuto)
+          if (_mode.runsFreely)
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(
-                'Full auto runs commands and edits with nobody watching. The safety floor and your deny rules still apply.',
+                '${_mode.label} runs commands and edits with nobody watching. ${unattendedChecks(_mode, _harness)}',
                 style: theme.type.caption.tint(theme.warning),
               ),
             ),

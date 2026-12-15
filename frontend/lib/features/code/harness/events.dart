@@ -75,6 +75,7 @@ sealed class HarnessEvent {
         contextTokens: (json['context_tokens'] as num?)?.toInt(),
         costMicros: (json['cost_micros'] as num?)?.toInt(),
         onPlan: json['on_plan'] == true,
+        estimated: json['estimated'] == true,
       ),
       'PlanLimits' => PlanLimits(
         id: id,
@@ -299,6 +300,9 @@ enum ExecutionStatus {
 /// `approvedEvent`): no longer waiting for an answer, results still to come.
 const approvedCallsKey = 'approved_calls';
 
+/// The lead's own reviewer handed these calls back to the user ([escalatedEvent]).
+const escalatedCallsKey = 'reviewer_escalated';
+
 final class StateChange extends HarnessEvent {
   const StateChange({required super.id, required super.raw, required this.executionStatus, required this.key});
   final ExecutionStatus executionStatus;
@@ -332,6 +336,14 @@ final class RetryState extends HarnessEvent {
 final class ConversationFailure extends HarnessEvent {
   const ConversationFailure({required super.id, required super.raw, required this.message});
   final String message;
+
+  /// Whether the run itself failed, rather than a note the user should see (a mode the agent refused, a rule it
+  /// couldn't remember, a reply cut at its token limit). From the event's `fatal`; events without one (recorded
+  /// before it existed) count as fatal unless the app wrote them as a note (`source: environment`).
+  bool get fatal => switch (raw['fatal']) {
+    final bool f => f,
+    _ => raw['source'] != 'environment',
+  };
 }
 
 /// Not from the server: the session's event socket connected or dropped
@@ -363,6 +375,7 @@ final class UsageReport extends HarnessEvent {
     this.contextTokens,
     this.costMicros,
     this.onPlan = false,
+    this.estimated = false,
   });
 
   /// One with its [raw] filled in, so the remote mirror carries it.
@@ -374,6 +387,7 @@ final class UsageReport extends HarnessEvent {
     int? contextTokens,
     int? costMicros,
     bool onPlan = false,
+    bool estimated = false,
   }) => UsageReport(
     id: id,
     raw: {
@@ -385,6 +399,7 @@ final class UsageReport extends HarnessEvent {
       'context_tokens': ?contextTokens,
       'cost_micros': ?costMicros,
       'on_plan': onPlan,
+      if (estimated) 'estimated': true,
     },
     input: input,
     output: output,
@@ -392,6 +407,7 @@ final class UsageReport extends HarnessEvent {
     contextTokens: contextTokens,
     costMicros: costMicros,
     onPlan: onPlan,
+    estimated: estimated,
   );
 
   final int input;
@@ -400,6 +416,9 @@ final class UsageReport extends HarnessEvent {
   final int? contextTokens;
   final int? costMicros;
   final bool onPlan;
+
+  /// Counted by us from the text that went by, not reported by the agent (shown with ≈).
+  final bool estimated;
 }
 
 /// One window of a plan's usage limit: how much of it is [used] (0 to 1),

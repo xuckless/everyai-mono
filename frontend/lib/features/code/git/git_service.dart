@@ -13,6 +13,13 @@ final class GitError implements Exception {
   String toString() => message;
 }
 
+/// A fast-forward merge found the base branch moved on since the session branch was prepared.
+final class BaseMoved implements Exception {
+  const BaseMoved();
+  @override
+  String toString() => 'The base branch moved on since this branch was prepared.';
+}
+
 /// Session worktrees and what the app does with them, on top of the `git`
 /// and `gh` command-line tools. See `git_service_io.dart`.
 abstract final class GitService {
@@ -49,13 +56,17 @@ abstract final class GitService {
   static Future<GitBaseline?> baseline(String dir) => impl.baseline(dir);
 
   /// A worktree for a new session on `everyai/<slug>`, branched from the main
-  /// checkout's current commit, with EveryAI's commit hooks.
+  /// checkout's current commit (or commit [from]), with EveryAI's commit hooks.
   static Future<SessionWorktree> createWorktree({
     required String repoRoot,
     required String slug,
     required String worktreesDir,
     required String hooksDir,
-  }) => impl.createWorktree(repoRoot: repoRoot, slug: slug, worktreesDir: worktreesDir, hooksDir: hooksDir);
+    String? from,
+  }) => impl.createWorktree(repoRoot: repoRoot, slug: slug, worktreesDir: worktreesDir, hooksDir: hooksDir, from: from);
+
+  /// A commit of everything in [w]'s folder now (its uncommitted work too), kept by a ref; [w] is left as it is.
+  static Future<String> handoffCommit(SessionWorktree w) => impl.handoffCommit(w);
 
   /// Files changed since the base commit, committed or not.
   static Future<List<FileChange>> changes(SessionWorktree w) => impl.changes(w);
@@ -85,6 +96,21 @@ abstract final class GitService {
   /// Which of [paths] (relative to [dir]; a folder ends in `/`) git ignores (`git check-ignore`), as given; empty
   /// outside git.
   static Future<Set<String>> ignoredAmong(String dir, List<String> paths) => impl.ignoredAmong(dir, paths);
+
+  /// [target]'s pull request (a number or a branch) as the Board's chip shows it; null when gh says there is none.
+  /// Throws [GitError] when it couldn't ask (no gh, the network, a rate limit, signed out, the folder gone).
+  static Future<PrStatus?> prStatus(String dir, String target) => impl.prStatus(dir, target);
+
+  /// How [pr] merges, from what its own repository allows ([prMergeMethodOf]).
+  static Future<PrMergeMethod> prMergeMethod(String dir, PrStatus pr) => impl.prMergeMethod(dir, pr);
+
+  /// Why [pr] shouldn't merge from the session in [dir] now (uncommitted changes, or the folder isn't at the pull
+  /// request's head), or null.
+  static Future<String?> prMergeBlocker(String dir, PrStatus pr) => impl.prMergeBlocker(dir, pr);
+
+  /// Merges [pr] with [method], only at the commit it was shown at (`--match-head-commit`); throws [GitError] when
+  /// gh refuses.
+  static Future<void> mergePr(String dir, PrStatus pr, PrMergeMethod method) => impl.mergePr(dir, pr, method);
 
   /// Whether the GitHub CLI is installed and signed in.
   static Future<bool> ghReady(String dir) => impl.ghReady(dir);
@@ -136,9 +162,21 @@ abstract final class GitService {
 
   static Future<({int ahead, int behind})> aheadBehind(SessionWorktree w) => impl.aheadBehind(w);
 
-  /// Commits pending work, then squashes the session branch onto the base
-  /// branch in the main checkout. Returns the new commit.
-  static Future<String> squashMerge(SessionWorktree w, String message) => impl.squashMerge(w, message);
+  /// Fast-forwards the base branch in the main checkout to [sha] (the session's one prepared commit, as the user
+  /// confirmed it); [BaseMoved] when the base has moved on since.
+  static Future<String> fastForwardMerge(SessionWorktree w, String sha) => impl.fastForwardMerge(w, sha);
+
+  /// The session worktree's newest commit and its subject.
+  static Future<({String sha, String subject})> mergeCandidate(SessionWorktree w) => impl.mergeCandidate(w);
+
+  /// What a fork changed in its own worktree since its base.
+  static Future<List<FileDiff>> forkDiff(ForkCopy copy) => impl.forkDiff(copy);
+
+  /// The fork worktrees in [forksDir] no session holds ([held]: the roots of those that do).
+  static Future<List<OrphanFork>> orphanForks(String forksDir, Set<String> held) => impl.orphanForks(forksDir, held);
+
+  /// Deletes an orphaned fork worktree.
+  static Future<void> removeOrphanFork(OrphanFork o) => impl.removeOrphanFork(o);
 
   static Future<void> push(SessionWorktree w) => impl.push(w);
 

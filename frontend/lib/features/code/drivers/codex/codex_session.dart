@@ -4,13 +4,17 @@ import 'dart:async';
 
 import 'package:uuid/uuid.dart';
 
+import '../../../../core/process/supervisor.dart' show KillOutcome;
 import '../../domain/agent_mode.dart';
 import '../../harness/events.dart';
 import '../../harness/harness.dart';
 import '../briefing/briefing_types.dart' show RpcCall;
+import '../driver.dart' show ClosesVerified;
 import '../driver_events.dart';
+import '../driver_link.dart';
 import '../event_journal.dart';
 import '../json_rpc.dart';
+import '../short_run.dart';
 import '../usage_limit.dart';
 import 'codex_mapping.dart';
 
@@ -42,7 +46,9 @@ Future<Map<String, Object?>> codexHandshake(JsonRpcPeer peer) async {
   return account is Map<String, Object?> ? account : const {};
 }
 
-enum _Decision { accept, decline, cancel }
+/// Codex's answer to an approval (the names are its wire values); `acceptForSession` keeps the allow for the
+/// rest of Codex's session.
+enum _Decision { accept, acceptForSession, decline, cancel }
 
 /// An approval Codex is waiting for: [call] as the app shows it,
 /// [synthetic] when the request itself made it (no item stands behind it,
@@ -55,7 +61,16 @@ final class _Pending {
   final answer = Completer<_Decision>();
 }
 
-final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns, HasNativeCommands, NativeModes {
+final class CodexSession
+    implements
+        HarnessSession,
+        PerCallApprovals,
+        AllowsRemembered,
+        SteersRuns,
+        HasNativeCommands,
+        NativeModes,
+        RefreshesPlanLimits,
+        ClosesVerified {
   CodexSession(
     LineChannel channel, {
     required this.cwd,
@@ -65,14 +80,20 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
     String? effort,
   }) : _currentMode = mode,
        _model = model == null || model.isEmpty ? null : model,
-       _effort = effort == null || effort.isEmpty ? null : effort {
+       _effort = effort == null || effort.isEmpty ? null : effort,
+       _link = DriverLink.live('Codex session', (c) => c.close(), channel) {
     _bind(channel);
   }
+
+  /// The app server's process ([LinkState]); the session is closed when it is.
+  final DriverLink<LineChannel> _link;
 
   final String cwd;
   late JsonRpcPeer _peer;
   var _initRequests = const <RpcCall>[];
-  Future<void>? _reviving;
+
+  /// The revive under way (one, however many callers wait for it).
+  final _reviving = SingleFlight<int, void>();
   AgentMode _currentMode;
   String? _model;
   String? _effort;
@@ -117,7 +138,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   String? _limitsSaid;
   CodexTokens? _total;
   var _status = ExecutionStatus.idle;
-  var _closing = false;
+  bool get _closing => _link.isClosed;
 
   /// Runs once the session is closed, or its process went away with no
   /// [respawn] to bring it back.
@@ -143,7 +164,10 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   String? get native => _native;
   String? _native;
 
-  late final _modes = NativeModeFeed((modes: codexModes, current: _native ?? codexModeFor(_currentMode)));
+  /// The Codex preset the session runs in.
+  String get preset => _native ?? codexModeFor(_currentMode);
+
+  late final _modes = NativeModeFeed((modes: codexModes, current: preset));
 
   @override
   Stream<NativeModeSet> get nativeModes => _modes.stream;
@@ -186,7 +210,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   }
 
   Future<void> startThread({String? instructions}) async {
-    final p = codexPolicy(_currentMode);
+    final p = codexPolicy(preset);
     final res = await _peer.request('thread/start', {
       'cwd': cwd,
       'model': ?_model,
@@ -204,7 +228,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   /// Rejoins [threadId] without its turns: the transcript comes from our
   /// journal ([replay]), which has our own messages, refusals and usage ids.
   Future<void> resumeThread(String threadId) async {
-    final p = codexPolicy(_currentMode);
+    final p = codexPolicy(preset);
     await _peer.request('thread/resume', {
       'threadId': threadId,
       'cwd': cwd,
@@ -238,7 +262,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
     if (_closing) throw const HarnessError('This Codex session is closed.');
     final again = respawn;
     if (again == null) throw const HarnessError('Codex stopped. Open the session again to carry on.');
-    await (_reviving ??= _revive(again).whenComplete(() => _reviving = null));
+    await _reviving.run(0, () => _revive(again));
   }
 
   Future<void> _revive(Future<LineChannel> Function() again) async {
@@ -246,11 +270,12 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
     // only a baseline, so it must find no turn seen.
     _turnsSeen = false;
     try {
-      _bind(await again());
+      // The old process is stopped (verified) before this one starts; a close meanwhile stops what starts.
+      await _link.ensure(again, onLive: _bind);
       await open(initRequests: _initRequests);
       await resumeThread(_threadId);
     } on Object catch (e) {
-      if (!_peer.isClosed) await _peer.close();
+      await _link.drop();
       throw HarnessError("Codex didn't start again: $e");
     }
     _state(ExecutionStatus.idle);
@@ -299,6 +324,50 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
       onCancel: () => _listeners.remove(c),
     );
     return c.stream;
+  }
+
+  /// Merges one limit's snapshot (sparse: a field left out keeps what came before) and sends [PlanLimits] when the
+  /// numbers changed. A [full] snapshot (a read, not a notification) replaces the old one, and doesn't decide which
+  /// limit a later usage-limit error belongs to.
+  void _takeRateLimits(Map<String, Object?> update, {String? limitId, bool full = false}) {
+    final id = limitId ?? update['limitId'] as String? ?? 'codex';
+    _rateLimits[id] = {
+      if (!full) ...?_rateLimits[id],
+      for (final e in update.entries)
+        if (e.value != null) e.key: e.value,
+    };
+    if (!full) _lastLimit = id;
+    if (codexPlanLimits(_rateLimits, id: _newId()) case final limits?) {
+      final said = [
+        limits.warning,
+        for (final w in limits.windows)
+          '${w.name} ${w.used} ${w.minutes} ${w.resetsAt == null ? '' : w.resetsAt!.millisecondsSinceEpoch ~/ 60000}',
+      ].join('|');
+      if (said != _limitsSaid) {
+        _limitsSaid = said;
+        _emit(limits);
+      }
+    }
+  }
+
+  /// `/usage`: asks Codex for the plan's windows now (`account/rateLimits/read`, no model call); they arrive as a
+  /// [PlanLimits] event when they changed.
+  @override
+  Future<void> refreshPlanLimits() async {
+    final Object? res;
+    try {
+      res = await _peer.request('account/rateLimits/read', const <String, Object?>{}, codexSetupTimeout);
+    } on Object {
+      // An older Codex without the method, or no answer: no fresh windows; the card keeps the last ones it saw.
+      return;
+    }
+    if (res case {'rateLimitsByLimitId': final Map<String, Object?> byId} when byId.isNotEmpty) {
+      for (final e in byId.entries) {
+        if (e.value case final Map<String, Object?> snapshot) _takeRateLimits(snapshot, limitId: e.key, full: true);
+      }
+    } else if (res case {'rateLimits': final Map<String, Object?> snapshot}) {
+      _takeRateLimits(snapshot, full: true);
+    }
   }
 
   void _emit(HarnessEvent e) {
@@ -405,7 +474,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
       if (!starting.isCompleted) starting.complete();
     }
 
-    final p = codexPolicy(_currentMode);
+    final p = codexPolicy(preset);
     final Object? res;
     try {
       res = await _peer.request('turn/start', {
@@ -557,9 +626,17 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   Future<void> rewindTo(String? head) async => throw const HarnessError("Codex can't go back to an earlier turn.");
 
   @override
-  Future<void> close() async {
-    _closing = true;
+  Future<void> close() => closeVerified();
+
+  /// [close], with what the stop of the app server proved (one being revived is stopped when it lands).
+  @override
+  Future<KillOutcome> closeVerified() => _closed ??= _closeNow();
+  Future<KillOutcome>? _closed;
+
+  Future<KillOutcome> _closeNow() async {
+    final stopped = _link.close();
     // Pending approvals are settled once the peer is gone (no reply is sent).
+    final outcome = await stopped;
     await _peer.close();
     await _journal?.close();
     _modes.close();
@@ -567,6 +644,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
       unawaited(c.close());
     }
     _listeners.clear();
+    return outcome;
   }
 
   /// The process ended: by [close], or on its own (a crash), which the
@@ -574,6 +652,9 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   /// someone else's.
   void _gone(JsonRpcPeer peer) {
     if (!identical(peer, _peer)) return;
+    // Its output ended: the process is stopped (verified) before a revive starts another (the link logs a stop
+    // that isn't proven).
+    unawaited(_link.gone(peer.channel));
     final open = [..._pending.values];
     _pending.clear();
     for (final p in open) {
@@ -648,26 +729,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
         // 1637-1645 @ rust-v0.166.0).
         // Each snapshot is one limit's (`limitId`, "codex" in every
         // recording), so limits are kept apart.
-        if (params['rateLimits'] case final Map<String, Object?> update) {
-          final id = update['limitId'] as String? ?? 'codex';
-          _rateLimits[id] = {
-            ...?_rateLimits[id],
-            for (final e in update.entries)
-              if (e.value != null) e.key: e.value,
-          };
-          _lastLimit = id;
-          if (codexPlanLimits(_rateLimits, id: _newId()) case final limits?) {
-            final said = [
-              limits.warning,
-              for (final w in limits.windows)
-                '${w.name} ${w.used} ${w.minutes} ${w.resetsAt == null ? '' : w.resetsAt!.millisecondsSinceEpoch ~/ 60000}',
-            ].join('|');
-            if (said != _limitsSaid) {
-              _limitsSaid = said;
-              _emit(limits);
-            }
-          }
-        }
+        if (params['rateLimits'] case final Map<String, Object?> update) _takeRateLimits(update);
       case 'error':
         // Retries (willRetry: true, "Reconnecting... n/5") aren't shown.
         if (params['willRetry'] == true) return;
@@ -773,6 +835,7 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
 
   Future<Object?> _onRequest(String method, Object? params) async {
     final p = params is Map<String, Object?> ? params : const <String, Object?>{};
+    // Not filtered by thread: a native subagent's approval requests come here too and ask the user like the lead's.
     switch (method) {
       case 'item/commandExecution/requestApproval' || 'item/fileChange/requestApproval':
         final decision = await _ask(_approvalCall(method, p), p['turnId'] as String?);
@@ -788,7 +851,8 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
         );
         _call(call);
         final decision = await _ask(call, p['turnId'] as String?, synthetic: true);
-        return decision == _Decision.accept
+        // An MCP tool call has no "for the session": accepted once.
+        return decision == _Decision.accept || decision == _Decision.acceptForSession
             ? {'action': 'accept', 'content': const <String, Object?>{}}
             : {'action': decision.name, 'content': null};
       case 'item/tool/requestUserInput':
@@ -884,23 +948,37 @@ final class CodexSession implements HarnessSession, PerCallApprovals, SteersRuns
   /// item's completion).
   bool _isItem(ActionCall call) => !call.id.contains('#') && call.actionKind != 'CodexNetworkAction';
 
-  /// Allowing sends `accept` (never "for the session": each call is the
-  /// app's to judge). Refusing named calls sends `decline` and the turn goes
+  /// [allowRemembered] with [NativeGrant.session] sends `acceptForSession`: Codex keeps it, the app stores nothing.
+  @override
+  Future<void> allowRemembered(NativeGrant grant, {List<String>? callIds}) => _answerAll(callIds, switch (grant) {
+    NativeGrant.session => _Decision.acceptForSession,
+    // Codex has no "always"; the card doesn't offer it.
+    NativeGrant.always => _Decision.accept,
+  });
+
+  /// Allowing sends `accept` (each call Codex asks about is the user's to answer; "for the session" goes through
+  /// [allowRemembered]). Refusing named calls sends `decline` and the turn goes
   /// on; refusing them all (Deny all, Stop, a reply typed in chat) sends
   /// `cancel`, which ends the turn. Codex's decision has no reason, so a
   /// refusal's reason follows as one steer.
   @override
-  Future<void> respond({required bool accept, String? reason, List<String>? callIds}) async {
+  Future<void> respond({required bool accept, String? reason, List<String>? callIds}) => _answerAll(
+    callIds,
+    accept
+        ? _Decision.accept
+        : callIds == null
+        ? _Decision.cancel
+        : _Decision.decline,
+    reason: reason,
+  );
+
+  Future<void> _answerAll(List<String>? callIds, _Decision decision, {String? reason}) async {
+    final accept = decision == _Decision.accept || decision == _Decision.acceptForSession;
     final targets = [
       for (final p in _pending.values)
         if (callIds == null || callIds.contains(p.call.id)) p,
     ];
     if (targets.isEmpty) return;
-    final decision = accept
-        ? _Decision.accept
-        : callIds == null
-        ? _Decision.cancel
-        : _Decision.decline;
     for (final p in targets) {
       _pending.remove(p.call.id);
       p.answer.complete(decision);

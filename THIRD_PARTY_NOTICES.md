@@ -199,6 +199,76 @@ SOFTWARE.
 - **License:** Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0),
   from https://github.com/agentskills/agentskills.
 
+## d3-shape 3.2.0 and d3-path 3.1.1 (d3/d3-shape, d3/d3-path)
+
+- **What:** the libraries, unmodified, bundled into one minified ES module with `deno bundle`. Chat's
+  `svg_script` tool gives them to the model's programs (curves, arcs, pies, stacks, symbols) for drawing SVG.
+- **Where:** `frontend/assets/svg_script/d3-shape.js`.
+- **License:** ISC
+
+```
+Copyright 2010-2022 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+```
+Copyright 2015-2026 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+## Rough.js 4.6.6 (rough-stuff/rough)
+
+- **What:** the library's ES build, unmodified, bundled with `deno bundle`. `svg_script` programs use its
+  generator for hand-drawn shapes (`toPaths`), with no DOM.
+- **Where:** `frontend/assets/svg_script/rough.js`.
+- **License:** MIT
+
+```
+MIT License
+
+Copyright (c) 2019 Preet Shihn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Deno 2.9.8 (denoland/deno @ v2.9.8)
 
 - **What:** the `deno` release binary, unmodified, from
@@ -506,22 +576,121 @@ POSSIBILITY OF SUCH DAMAGE.
   Codicons and Font Awesome (CC BY 4.0), Material Design Icons (Apache 2.0), Devicons, Octicons, Seti, Font Awesome
   Extension and the Powerline symbols (MIT), Pomicons and Weather Icons (OFL 1.1), Font Logos (unlicensed).
 
+## AXe 1.8.0 (cameroncooke/AXe @ v1.8.0)
+
+- **What:** the `axe` command-line tool and the frameworks it ships with (FBSimulatorControl, FBControlCore,
+  XCTestBootstrap and FBDeviceControl from Meta's idb, MIT), unmodified: the release's universal macOS archive. The
+  `app` tool and the Preview use it to read an iOS Simulator's accessibility tree, tap, type, swipe and take pictures.
+- **Where:** not bundled. Downloaded on first use from the GitHub release into the app's data folder
+  (`tools/axe-1.8.0/`) and checked against our pinned SHA-256 (`frontend/lib/features/code/live/axe_pin.dart`).
+- **License:** MIT, Copyright (c) 2025 Cameron Cooke; idb: MIT, Copyright (c) Meta Platforms, Inc. and affiliates.
+
+## scrcpy server 5.0.1 (Genymobile/scrcpy @ v5.0.1)
+
+- **What:** `scrcpy-server`, the release's server file, unmodified. EveryAI pushes it to an Android device or
+  emulator and runs it there for the Preview's live picture and for touches, keys and text; the client side
+  (`frontend/lib/features/code/live/scrcpy_io.dart`) is our own code speaking its protocol.
+- **Where:** not bundled. Downloaded on first use from the GitHub release into the app's data folder
+  (`tools/scrcpy-5.0.1/`) and checked against the release's SHA-256 (`frontend/lib/features/code/live/scrcpy_pin.dart`).
+- **License:** Apache License 2.0, Copyright (C) 2018 Genymobile, Copyright (C) 2018-2026 Romain Vimont.
+
+## libsodium 1.0.22 and the `sodium` Dart binding 4.1.0
+
+- **What:** libsodium (built and bundled per platform by the `sodium` package's build hooks from its pinned, minisign-checked `libsodium-1.0.22-stable` source) and the `sodium` binding, used unmodified as dependencies.
+- **Where:** a pub dependency of `frontend/` (the vault, `frontend/lib/features/vault/`); `docs/vault/make_vectors.py` calls a system libsodium.
+- **License:** libsodium: ISC. `sodium`: BSD-3-Clause.
+
+```
+
+ISC License
+
+Copyright (c) 2013-2026
+Frank Denis <j at pureftpd dot org>
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+```
+sodium
+
+BSD 3-Clause License
+
+Copyright (c) 2021-2026, Felix Brandtner
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+
+libsodium
+
+
+ISC License
+
+Copyright (c) 2013-2026
+Frank Denis <j at pureftpd dot org>
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+```
+
 ## Skink (patterns ported into everycode)
 
-- **What:** design patterns and small logic shapes ported into the `everycode`
-  crates — the data-driven context-menu and menubar tables (`Entry`/`When`/
-  `Dropdown`, `≡` fold, F10), tab pinned-prefix and closed-tab ring, the binary
-  split-pane tree (per-mille shares, divider drag), filename-first fuzzy
-  picker scoring, the OSC-52 clipboard format, the editor suspend/resume
-  pattern, and the wire-agnostic ACP agent vocabulary with its non-blocking
-  poll seam (`AgentEvent`, NDJSON JSON-RPC framing). Code was rewritten for
-  `everycode`'s thin adapters; each ported module carries its own header
-  attribution. No code was taken from OpenCode or T3 Code (neither source tree
-  was available; their layouts and adapter designs were followed from the
-  `everycode` spec).
+- **What:** design patterns and logic ported into the `everycode` crates — the
+  data-driven context-menu and menubar tables (`Entry`/`When`/`Dropdown`, `≡`
+  fold, F10), tab pinned-prefix and closed-tab ring, the binary split-pane tree
+  (per-mille shares, divider drag), filename-first fuzzy picker scoring, the
+  OSC-52 clipboard format, the editor suspend/resume pattern, `pulldown-cmark`
+  rich Markdown rendering, raster image decoding/downscaling/half-block
+  rendering, and the wire-agnostic ACP agent vocabulary with its non-blocking
+  poll seam (`AgentEvent`, NDJSON JSON-RPC framing). Each ported module carries
+  its own header attribution.
 - **Where:** `everycode/crates/ec-tui/src/` (`context_menu.rs`, `menubar.rs`,
-  `tabs.rs`, `splits.rs`, `picker.rs`, `clip.rs`, `theme.rs`, `editor_exec.rs`)
-  and `everycode/crates/ec-harness/src/` (`lib.rs`, `acp.rs`, `process.rs`,
-  `opencode.rs`).
+  `tabs.rs`, `splits.rs`, `picker.rs`, `clip.rs`, `theme.rs`, `editor_exec.rs`,
+  `markdown.rs`, `picture.rs`) and `everycode/crates/ec-harness/src/`
+  (`lib.rs`, `acp.rs`, `process.rs`, `opencode.rs`).
 - **License:** MIT OR Apache-2.0 (Skink workspace license). Upstream:
   <https://github.com/xuckless/skink>

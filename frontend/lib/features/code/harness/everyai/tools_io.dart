@@ -1,5 +1,10 @@
 // Copyright 2026 xuckless and Syed Ali. Licensed under FSL-1.1-ALv2; see LICENCE.md and NOTICE.
 
+import '../../../../core/process/budget.dart' show ProcessBudgetWatch;
+import '../../live/live_pool.dart' show LivePool;
+import '../../domain/notebook.dart';
+import 'lsp_io.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -16,9 +21,29 @@ import 'exfil.dart';
 import 'llm.dart';
 import 'package_registry_io.dart';
 import 'shell_io.dart';
+import '../../../../core/process/supervisor.dart'
+    show
+        AppOwner,
+        Cancelled,
+        Ended,
+        Finished,
+        KillOutcome,
+        ProcessSupervisor,
+        Refused,
+        RunResult,
+        SessionOwner,
+        StartFailed,
+        TimedOut;
+import '../../shells/shell_registry.dart'
+    show ShellExited, ShellNotClosed, ShellRunning, ShellStopping, killOutcomeText;
+import '../../live/app_tool_spec.dart';
+import '../../shells/terminal_screen.dart';
+import 'app_tools_io.dart';
 import 'screen_tools_io.dart';
 import 'window_capture_io.dart';
 import 'scrub.dart';
+import '../../live/agent_logins.dart';
+import '../../shells/terminal_text.dart';
 import 'untrusted_tools.dart';
 
 // The tool set and its behaviour follow opencode's (MIT; see
@@ -31,6 +56,7 @@ abstract final class ToolNames {
   static const bashOutput = 'bash_output';
   static const killShell = 'kill_shell';
   static const monitor = 'monitor';
+  static const bashInput = 'bash_input';
   static const read = 'read';
   static const write = 'write';
   static const edit = 'edit';
@@ -42,9 +68,23 @@ abstract final class ToolNames {
   static const applyPatch = 'apply_patch';
   static const browser = 'browser';
   static const screenshot = 'screenshot';
+  static const app = appToolName;
   static const runScript = 'run_script';
   static const memory = 'memory';
+  static const diagnostics = 'diagnostics';
+  static const notebookEdit = 'notebook_edit';
 }
+
+/// The tools a small local model gets (the EveryAI harness's light profile).
+const lightTools = [
+  ToolNames.bash,
+  ToolNames.read,
+  ToolNames.write,
+  ToolNames.edit,
+  ToolNames.grep,
+  ToolNames.glob,
+  ToolNames.todo,
+];
 
 /// The action `kind` each tool shows as in the transcript and is judged as by
 /// the permission policy (the agent-server's names, which the UI knows).
@@ -53,6 +93,7 @@ const actionKinds = {
   ToolNames.bashOutput: 'BashOutputAction',
   ToolNames.killShell: 'KillShellAction',
   ToolNames.monitor: 'MonitorAction',
+  ToolNames.bashInput: 'ShellInputAction',
   ToolNames.read: 'ReadFileAction',
   ToolNames.write: 'WriteFileAction',
   ToolNames.edit: 'EditAction',
@@ -64,8 +105,11 @@ const actionKinds = {
   ToolNames.applyPatch: 'ApplyPatchAction',
   ToolNames.browser: 'BrowserAction',
   ToolNames.screenshot: 'ScreenshotAction',
+  ToolNames.app: 'AppAction',
   ToolNames.runScript: 'ScriptAction',
   ToolNames.memory: 'MemoryAction',
+  ToolNames.diagnostics: 'DiagnosticsAction',
+  ToolNames.notebookEdit: 'EditAction',
 };
 
 Map<String, Object?> _fn(String name, String description, Map<String, Object?> properties, List<String> required) => {
@@ -123,7 +167,7 @@ final _applyPatchSpec = _fn(
 );
 
 const _aliases = {
-  'terminal': {ToolNames.bash, ToolNames.bashOutput, ToolNames.killShell, ToolNames.monitor},
+  'terminal': {ToolNames.bash, ToolNames.bashOutput, ToolNames.killShell, ToolNames.monitor, ToolNames.bashInput},
   'file_editor': {
     ToolNames.read,
     ToolNames.write,
@@ -161,10 +205,13 @@ final _specs = [
   ),
   _fn(
     ToolNames.bashOutput,
-    'Read the new output of a background shell since the last read, and whether it is still running.',
+    'Read the new output of a background shell since the last read, and whether it is still running. With '
+    'screen: true, read what its terminal shows now instead: for a full-screen program (a TUI, an editor, an '
+    'interactive menu) that redraws in place; answer it with bash_input.',
     {
       'shell_id': {'type': 'string'},
       'filter': {'type': 'string', 'description': 'Only lines matching this regular expression'},
+      'screen': {'type': 'boolean', 'description': 'The terminal screen as it looks now'},
     },
     ['shell_id'],
   ),
@@ -186,6 +233,24 @@ final _specs = [
       'shell_id': {'type': 'string'},
       'until': {'type': 'string', 'description': 'Regular expression; omit to wait for the shell to exit'},
       'timeout_ms': {'type': 'integer'},
+    },
+    ['shell_id'],
+  ),
+  _fn(
+    ToolNames.bashInput,
+    'Type into a background shell that waits for input (a prompt, a y/n question, a dev server\'s `rs` or `q`). '
+    'Background shells run in a terminal; bash_output and monitor say when one seems to wait at a prompt. Sends '
+    '`text` as typed, then each of `keys` (enter, tab, esc, up, down, left, right, backspace, space, ctrl-c, ctrl-d, '
+    'any ctrl-<letter>), and returns what it printed in the next moment. Never type passwords or secrets: ask the '
+    'user to type those in the shell themselves (they can open it from the Processes tab).',
+    {
+      'shell_id': {'type': 'string'},
+      'text': {'type': 'string', 'description': 'Characters to type (no Enter unless keys has it)'},
+      'keys': {
+        'type': 'array',
+        'items': {'type': 'string'},
+        'description': 'Keys to press after the text, e.g. ["enter"]',
+      },
     },
     ['shell_id'],
   ),
@@ -251,6 +316,42 @@ final _specs = [
     },
     ['pattern'],
   ),
+  // Prompt reason: a notebook is JSON, so edit and write had to rewrite its markup (and broke it, or left stale
+  // outputs); this edits one cell by id and keeps the file valid. read shows notebooks as cells with their ids.
+  _fn(
+    ToolNames.notebookEdit,
+    'Change a Jupyter notebook (.ipynb) one cell at a time, keeping the file valid: replace a cell\'s source, '
+    'insert a new cell after one (or first, with no cell_id), or delete one. Read the notebook first: read shows '
+    'its cells with their ids. A code cell you change loses its old outputs; nothing is run.',
+    {
+      'file_path': {'type': 'string'},
+      'edit_mode': {
+        'type': 'string',
+        'enum': ['replace', 'insert', 'delete'],
+      },
+      'cell_id': {'type': 'string', 'description': 'The cell to change, or the one to insert after'},
+      'cell_type': {
+        'type': 'string',
+        'enum': ['code', 'markdown'],
+        'description': 'For insert (default code), or to change a replaced cell\'s kind',
+      },
+      'new_source': {'type': 'string', 'description': 'The cell\'s whole new source (replace and insert)'},
+    },
+    ['file_path', 'edit_mode'],
+  ),
+  // Prompt reason: language servers find type and syntax errors in seconds, where a build or test run takes far
+  // longer; an edit's result only says when it added errors, so the model needs a way to read them.
+  _fn(
+    ToolNames.diagnostics,
+    "Errors and warnings from the project's language servers (TypeScript/JavaScript, Python, Dart, Go, Rust, "
+    'C/C++) for one file, or for every file you read or changed in this session when path is left out. Faster '
+    'than a build for type and syntax errors; an edit that adds errors says so. A server starts on first use, '
+    'which can take a few seconds.',
+    {
+      'path': {'type': 'string', 'description': 'The file to check; leave out for every file checked so far'},
+    },
+    [],
+  ),
   _fn(
     ToolNames.glob,
     'Find files by name pattern ("**/*.dart", "src/**/test_*.py"), newest first, respecting .gitignore.',
@@ -303,25 +404,55 @@ final _specs = [
     },
     ['query'],
   ),
+  // Prompt reason (press): combinations now work (Shift+Tab, Control+a), and the model only knew of single keys.
+  // Prompt reason (tabs, tab, dialog, upload): pop-ups and new tabs, page dialogs and file pickers used to hang or
+  // be lost; the model needs the actions and to know a pop-up becomes the active tab.
+  // Prompt reason (own profile, sign-in pages): each session now has its own cookies, and a call on a sign-in page
+  // waits for the user; without saying so the model would try to sign in itself or read the wait as a hang.
+  // Prompt reason (logins, fill_login): the user can now save logins for agents; the model needs to know it may sign
+  // in with them by name (it never sees the values) and that codes sent by text or email still need the user.
   _fn(
     ToolNames.browser,
-    'Use a web page the way the user would, in a headless browser of your own (its own profile: never the '
-    'user\'s browser, so never quit or kill theirs). Open what you built (http://localhost:PORT with the dev server '
-    'in the background, or file:///path/index.html), click and type on the real elements, then look.\n'
-    '- action: open {url} · click {selector, or x and y; count 2 = double-click} · type {text, selector?, submit?} '
-    '· press {key: Enter, Tab, Escape, ArrowUp…, or one character} · scroll {dy} · wait {selector? ms?} · '
-    'eval {script: a JS expression; its JSON value comes back} · screenshot {full_page?} · console · '
-    'resize {width, height} · close.\n'
-    '- Every action reports what the page logged since the last one (console errors, uncaught exceptions, '
-    'failed requests); console reads it alone. screenshot returns the picture: look at it before saying a UI works.\n'
-    '- Add screenshot: true to any action to see the page right after it.\n'
-    '- It never types into password, one-time code or payment fields nor submits their forms, and eval must not '
-    'either: the user does that. Downloads land in .everyai/scratch/downloads.',
+    'Use a web page the way the user would, in the browser the user sees live in the Preview tab (this session\'s own '
+    'cookies and sign-ins: never the user\'s everyday browser, so never quit or kill theirs). Open what you built '
+    '(http://localhost:PORT with the dev server in the background, or file:///path/index.html), act on it, then '
+    'look.\n'
+    '- action: open {url} · snapshot · click {ref, or selector, or x and y with frame; count 2 = double-click} · '
+    'type {text, ref? or selector?, submit?} · press {key: Enter, Tab, Escape, ArrowUp…, one character, or a '
+    'combination such as Shift+Tab or Control+a} · '
+    'scroll {dy} · wait {selector? ms?} · screenshot {full_page?} · zoom {x, y, width, height, frame?} · '
+    'back · forward · reload · eval {script: a JS expression; its JSON value comes back} · console · '
+    'resize {width, height} · tabs · tab {index} · dialog {accept, text?} · upload {files, ref? or selector?} · '
+    'logins · fill_login {login, field: username | password | code, ref? or selector?, submit?} · close.\n'
+    '- A pop-up or a link to a new tab opens as a new tab and becomes the active one (a sign-in pop-up that closes '
+    'itself hands back to the page that opened it); tabs lists them. While the page shows a dialog (alert, confirm, '
+    'prompt, leave page?) it waits: answer it with dialog. upload gives an open file picker (or a file input) files '
+    'of the project, on local pages only.\n'
+    '- Signing in: logins lists the logins the user saved for you (name, site, username; the values stay hidden). '
+    'fill_login types one by name into a field (the focused one when no ref or selector): username, password, or '
+    'code (the current authenticator code, when the login has one). When the user asks you to sign in, do it. A '
+    'one-time code sent by text message or email needs the user: ask them for it. On a sign-in page with no saved '
+    'login, the call waits while the user is asked to sign in, then says how it went.\n'
+    '- open and snapshot return the element list: one line per button, link, field and heading, as '
+    '`[ref_3] button "Sign in"`. Click and type by ref: exact, and far cheaper than a picture. Refs hold until the '
+    'next list.\n'
+    '- screenshot returns a picture with a frame id (f_N) and its size. Coordinates are that picture\'s pixels: '
+    'click {x, y, frame: "f_N"}. zoom shows a part of a frame at higher detail (its x, y, width, height in that '
+    'frame; frame defaults to the latest); clicks in the zoom map back. A point follows the page when it scrolled since '
+    'its frame; a click is refused when the page was resized since, or the point scrolled out of view.\n'
+    '- Look before saying a UI works: a screenshot for how it looks, the element list for what it holds. Add '
+    'screenshot: true or snapshot: true to any action to look right after it.\n'
+    '- Every action reports what the page logged since the last one (console errors, uncaught exceptions, failed '
+    'requests); console reads it alone.\n'
+    '- The user may take control of the page in the Preview; your actions then wait until they give it back.\n'
+    '- eval must not read cookies or storage, or type passwords: use fill_login. Some users keep password, code '
+    'and payment fields to fill_login only; type then says so. Downloads land in .everyai/scratch/downloads.',
     {
       'action': {
         'type': 'string',
         'enum': [
           'open',
+          'snapshot',
           'click',
           'type',
           'press',
@@ -329,12 +460,30 @@ final _specs = [
           'wait',
           'eval',
           'screenshot',
+          'zoom',
+          'back',
+          'forward',
+          'reload',
           'console',
           'resize',
+          'tabs',
+          'tab',
+          'dialog',
+          'upload',
+          'logins',
+          'fill_login',
           'close',
         ],
       },
       'url': {'type': 'string'},
+      'login': {'type': 'string', 'description': 'fill_login: the name of a saved login (logins lists them)'},
+      'field': {
+        'type': 'string',
+        'enum': ['username', 'password', 'code'],
+        'description': 'fill_login: which value to type (default password)',
+      },
+      'ref': {'type': 'string', 'description': 'An element of the last element list (ref_3)'},
+      'frame': {'type': 'string', 'description': 'The screenshot (f_N) that x and y are in'},
       'selector': {'type': 'string', 'description': 'A CSS selector'},
       'x': {'type': 'number'},
       'y': {'type': 'number'},
@@ -342,6 +491,13 @@ final _specs = [
       'text': {'type': 'string'},
       'submit': {'type': 'boolean'},
       'key': {'type': 'string'},
+      'index': {'type': 'integer', 'description': 'tab: the tab number tabs shows'},
+      'accept': {'type': 'boolean', 'description': 'dialog: OK (true) or Cancel (false)'},
+      'files': {
+        'type': 'array',
+        'items': {'type': 'string'},
+        'description': 'upload: file paths in the project',
+      },
       'dy': {'type': 'number'},
       'ms': {'type': 'integer'},
       'script': {'type': 'string'},
@@ -349,6 +505,7 @@ final _specs = [
       'width': {'type': 'integer'},
       'height': {'type': 'integer'},
       'screenshot': {'type': 'boolean', 'description': 'Also return a screenshot after the action'},
+      'snapshot': {'type': 'boolean', 'description': 'Also return the element list after the action'},
     },
     ['action'],
   ),
@@ -363,6 +520,7 @@ final _specs = [
     },
     const [],
   ),
+  _fn(ToolNames.app, appToolDescription, appToolProperties, const []),
 ];
 
 /// What a tool did: the action as the transcript shows it, the text the
@@ -432,7 +590,7 @@ Map<String, Object?> actionFor(String tool, Map<String, Object?> args, String ro
   String abs(String key) => resolvePath(root, args[key] as String? ?? '');
   return switch (tool) {
     ToolNames.bash => {'kind': kind, ...args, 'is_input': false},
-    ToolNames.read || ToolNames.write || ToolNames.edit => {
+    ToolNames.read || ToolNames.write || ToolNames.edit || ToolNames.notebookEdit => {
       'kind': kind,
       ...args,
       'path': abs('file_path'),
@@ -535,16 +693,33 @@ final class ToolRunner {
     this.pushTargets,
     this.loadLoginEnv = false,
     this.packages,
+    this.lsp,
+    this._logins,
+    this.loginSession,
   }) : scrubber = scrubber ?? Scrubber.forProject(root, extra: [gateway.apiKey]);
 
   final String root;
+
+  /// What this session may do with the user's saved logins (read per call: the user's switches may change); null
+  /// reads it from the app (see [AgentLogins.accessFor]).
+  final LoginAccess Function()? _logins;
+
+  LoginAccess _loginAccess() =>
+      _logins?.call() ?? AgentLogins.accessFor(loginSession ?? sessionTag, hide: scrubber.rememberSecret);
+
+  /// The Code session whose page and screens this session's tools act on (its `liveId`: a fork's own, not the lead
+  /// it bills to): its logins are asked about and hidden there. Null: [sessionTag].
+  final String? loginSession;
+
+  /// The session's language servers (diagnostics, and the hint after edits); null: none.
+  final LspHub? lsp;
 
   /// Folders outside [root] whose files are the user's own (the session's
   /// skills, see [skillFolders]): read doesn't mark them as outside text.
   final List<String> ownFolders;
 
   /// The session's headless browser; null (tests) means none.
-  final HeadlessBrowser? browser;
+  final BrowserPage? browser;
 
   /// Set for a research job: its sandbox (see [SessionSpec.researchSites]).
   final List<String>? researchSites;
@@ -581,15 +756,12 @@ final class ToolRunner {
     scrubber.addEnv((await ShellEnv.load()).env);
     if (pushTargets == null) {
       final targets = <String>{};
-      try {
-        final r = await Process.run('git', ['remote', '-v'], workingDirectory: root);
-        if (r.exitCode == 0) {
-          for (final line in const LineSplitter().convert(r.stdout as String)) {
-            targets.addAll(line.split(RegExp(r'\s+')).take(2).where((w) => w.isNotEmpty));
-          }
+      // Not a repository, no git, or it hung: only a plain `git push` goes.
+      final r = await _bounded('git', ['remote', '-v'], timeout: const Duration(seconds: 10), cwd: root);
+      if (r case Finished(code: 0, :final stdout)) {
+        for (final line in const LineSplitter().convert(stdout)) {
+          targets.addAll(line.split(RegExp(r'\s+')).take(2).where((w) => w.isNotEmpty));
         }
-      } on Object {
-        // Not a repository, or no git: only a plain `git push` goes.
       }
       pushTargets ??= targets;
     }
@@ -641,15 +813,29 @@ final class ToolRunner {
       case ToolNames.webSearch:
         if (scrubber.leak((args['query'] as String? ?? '').trim()) case final what?) why = 'the query contains $what';
       case ToolNames.browser:
-        // open's URL, and the free text of eval (page JavaScript, which can send requests) and type.
-        final text = '${args['url'] ?? ''} ${args['script'] ?? ''} ${args['text'] ?? ''}'.trim();
+        // open's URL, and the free text of eval (page JavaScript, which can send requests) and type. With the user's
+        // "type into password fields" on, what type and press send is the agent's to choose (a password the user
+        // gave it in chat): only the URL and scripts are checked.
+        final typed = _loginAccess().policy.secretFields ? '' : '${args['text'] ?? ''} ${args['key'] ?? ''}';
+        final text = '${args['url'] ?? ''} ${args['script'] ?? ''} $typed'.trim();
         if (scrubber.leak(text) case final what?) {
           why = 'the browser would get $what';
         } else if (args['action'] != 'open') {
           if (dropSiteIn(text) case final site?) why = '$site is a site that takes uploads';
         }
-      case ToolNames.write || ToolNames.edit || ToolNames.applyPatch:
-        final text = '${args['content'] ?? ''}${args['new_string'] ?? ''}${args['patch'] ?? ''}';
+      case ToolNames.app:
+        // Text typed into the app and eval scripts (code in the app, which can send requests); typed text as for the
+        // browser.
+        final typed = _loginAccess().policy.secretFields ? '' : '${args['text'] ?? ''} ${args['key'] ?? ''}';
+        final text = '${args['script'] ?? ''} $typed'.trim();
+        if (scrubber.leak(text) case final what?) {
+          why = 'the app would get $what';
+        } else if (dropSiteIn(text) case final site?) {
+          why = '$site is a site that takes uploads';
+        }
+      case ToolNames.write || ToolNames.edit || ToolNames.applyPatch || ToolNames.notebookEdit:
+        final text =
+            '${args['content'] ?? ''}${args['new_string'] ?? ''}${args['patch'] ?? ''}${args['new_source'] ?? ''}';
         if (text.contains(Scrubber.hiddenMark)) return _hiddenMarkRefusal;
     }
     return why == null ? null : guardRefusal(why);
@@ -667,15 +853,15 @@ final class ToolRunner {
   String? _researchRefusal(String tool, Map<String, Object?> args) {
     if (!research) return null;
     switch (tool) {
-      case ToolNames.browser || ToolNames.screenshot:
+      case ToolNames.browser || ToolNames.screenshot || ToolNames.app:
         return 'Error: research jobs read the web with web_fetch and web_search only.';
-      case ToolNames.bash || ToolNames.bashOutput || ToolNames.killShell || ToolNames.monitor:
+      case ToolNames.bash || ToolNames.bashOutput || ToolNames.killShell || ToolNames.monitor || ToolNames.bashInput:
         return 'Error: research jobs have no shell, so nothing downloaded can run. Read sources with web_fetch '
             '(raw.githubusercontent.com for files) and write your notes with write.';
       case ToolNames.read || ToolNames.grep || ToolNames.glob:
         final path = resolvePath(root, (args['file_path'] ?? args['path'] ?? '') as String);
         if (secretPath(path)) return 'Error: research jobs may not read secrets or credentials ($path).';
-      case ToolNames.write || ToolNames.edit:
+      case ToolNames.write || ToolNames.edit || ToolNames.notebookEdit:
         final path = resolvePath(root, args['file_path'] as String? ?? '');
         if (!path.startsWith('$researchDir/')) {
           return 'Error: research jobs write only their notes, under $researchDir/.';
@@ -742,6 +928,23 @@ final class ToolRunner {
   }
 
   Future<ToolOutput> run(String tool, Map<String, Object?> raw, {Future<void>? cancel}) async {
+    final out = await _runTool(tool, raw, cancel: cancel);
+    // The runaway guard stopped this session's processes: the agent hears why, once.
+    // Noted under the process tag the session's processes carry (the shell's), not the billing tag.
+    final why = shell.sessionTag.isEmpty ? null : ProcessBudgetWatch.takeNote(shell.sessionTag);
+    // Holding the session's browser idle while others queue: any tool's result says so (the browser tool's own
+    // result already carries it).
+    final nudge = sessionTag.isEmpty || tool == ToolNames.browser ? null : LivePool.nudgeForSession(sessionTag);
+    if (why == null && nudge == null) return out;
+    return ToolOutput(
+      [?why, out.text, ?nudge].join('\n\n'),
+      isError: out.isError,
+      observation: out.observation,
+      images: out.images,
+    );
+  }
+
+  Future<ToolOutput> _runTool(String tool, Map<String, Object?> raw, {Future<void>? cancel}) async {
     await ready();
     final args = mapped(raw);
     if (_researchRefusal(tool, args) ?? _guard(tool, args) case final refusal?) {
@@ -753,17 +956,30 @@ final class ToolRunner {
         ToolNames.bashOutput => _bashOutput(args),
         ToolNames.killShell => await _killShell(args),
         ToolNames.monitor => await _monitor(args, cancel),
-        ToolNames.read => _readFile(args),
-        ToolNames.write => _writeFile(args),
-        ToolNames.edit => _editFile(args),
-        ToolNames.applyPatch => _applyPatch(args),
-        ToolNames.grep => await _grep(args),
-        ToolNames.glob => await _glob(args),
+        ToolNames.bashInput => await _bashInput(args),
+        ToolNames.read => _warmed(args, _readFile(args)),
+        ToolNames.write => await _withHint(tool, args, _writeFile),
+        ToolNames.edit => await _withHint(tool, args, _editFile),
+        ToolNames.applyPatch => await _withHint(tool, args, _applyPatch),
+        ToolNames.diagnostics => await _diagnostics(args),
+        ToolNames.notebookEdit => _notebookEdit(args),
+        ToolNames.grep => await _grep(args, cancel),
+        ToolNames.glob => await _glob(args, cancel),
         ToolNames.todo => const ToolOutput('Todos updated. Keep working through them.'),
         ToolNames.webFetch => await _webFetch(args),
         ToolNames.webSearch => await _webSearch(args),
         ToolNames.browser => await _browse(args),
         ToolNames.screenshot => await _screenshot(args),
+        ToolNames.app => await runAppTool(
+          args,
+          sessions: [shell.sessionTag],
+          root: root,
+          vision: vision,
+          fit: _fit,
+          scrub: scrubber.redact,
+          windowPids: shell.processes,
+          logins: _loginAccess(),
+        ),
         _ => ToolOutput('Error: there is no tool called $tool.', isError: true),
       };
     } on FileSystemException catch (e) {
@@ -773,10 +989,76 @@ final class ToolRunner {
     }
   }
 
+  /// A file read is opened in its language server in the background, so a later edit has findings to compare with.
+  ToolOutput _warmed(Map<String, Object?> args, ToolOutput out) {
+    if (args['file_path'] case final String p when !out.isError) lsp?.warm(resolvePath(root, p));
+    return out;
+  }
+
+  /// Runs an edit tool, then adds one line when it left a file with more errors than before (see
+  /// [editDiagnosticsHint]). Files no server knew before the edit are compared with their old text, when the result
+  /// has it; a server that doesn't answer in a few seconds (one still starting) adds nothing.
+  Future<ToolOutput> _withHint(
+    String tool,
+    Map<String, Object?> args,
+    ToolOutput Function(Map<String, Object?>) edit,
+  ) async {
+    final hub = lsp;
+    final paths = hub == null
+        ? const <String>[]
+        : [
+            for (final p
+                in tool == ToolNames.applyPatch
+                    ? patchTargets(args['patch'] as String? ?? '')
+                    : [args['file_path'] as String? ?? ''])
+              if (p.isNotEmpty && hub.handles(p)) resolvePath(root, p),
+          ].take(3).toList();
+    final before = {for (final p in paths) p: await hub!.knownErrors(p)};
+    final out = edit(args);
+    if (out.isError || paths.isEmpty) return out;
+    const wait = Duration(seconds: 3);
+    final hints = <String>[];
+    for (final p in paths) {
+      var was = before[p];
+      if (was == null) {
+        // No baseline from the server: the old text, when the result has it (a new file had none). Without one, or
+        // when the server didn't answer for it, the file's existing errors would read as added: no hint.
+        final old = out.observation['path'] == p
+            ? out.observation['old_content']
+            : [
+                for (final f in out.observation['files'] as List<Object?>? ?? const [])
+                  if (f is Map && f['path'] == p) f['old_content'],
+              ].firstOrNull;
+        if (old is! String) continue;
+        if (old.isEmpty) {
+          was = 0;
+        } else {
+          final found = await hub!.check(p, text: old, timeout: wait);
+          if (found == null) continue;
+          was = lspErrors(found);
+        }
+      }
+      final now = await hub!.check(p, timeout: wait);
+      if (now == null) continue;
+      if (editDiagnosticsHint(_relative(p), was, lspErrors(now)) case final h?) hints.add(h);
+    }
+    return hints.isEmpty
+        ? out
+        : ToolOutput('${out.text}\n${hints.join('\n')}', observation: out.observation, images: out.images);
+  }
+
+  Future<ToolOutput> _diagnostics(Map<String, Object?> args) async {
+    final hub = lsp;
+    if (hub == null) return const ToolOutput('Error: no language servers in this session.', isError: true);
+    final path = args['path'] as String? ?? '';
+    final a = await diagnosticsAnswer(hub, root, path.trim().isEmpty ? '' : resolvePath(root, path));
+    return ToolOutput(a.text, isError: a.isError);
+  }
+
   Future<ToolOutput> _browse(Map<String, Object?> args) async {
     final b = browser;
     if (b == null) return const ToolOutput('Error: no browser in this session.', isError: true);
-    return runBrowser(b, args, root: root, vision: vision, fit: _fit);
+    return runBrowser(b, args, root: root, vision: vision, fit: _fit, scrub: scrubber.redact, logins: _loginAccess());
   }
 
   Future<ToolOutput> _screenshot(Map<String, Object?> args) async {
@@ -851,7 +1133,12 @@ final class ToolRunner {
     final check = await packages?.check(command, cwd: cwd, root: root);
     if (check?.refusal case final why?) return ToolOutput(why, isError: true);
     if (args['run_in_background'] == true) {
-      final bg = await shell.start(command, description: args['description'] as String? ?? '');
+      final BackgroundShell bg;
+      try {
+        bg = await shell.start(command, description: args['description'] as String? ?? '');
+      } on TooManyBackgroundShells catch (e) {
+        return ToolOutput(e.message, isError: true);
+      }
       return ToolOutput(
         'Started in the background as ${bg.id} (pid ${bg.pid}). Use bash_output to read its output, monitor '
         'to wait for a line or its exit, and kill_shell to stop it.${PackageGuard.block(check?.notes ?? const [])}',
@@ -869,19 +1156,32 @@ final class ToolRunner {
       cancel: cancel,
     );
     final out = _commandOutput(command, r.output.trimRight(), name, cwd: cwd);
-    final note = r.timedOut
+    final stopped = switch (r.stop) {
+      null || Ended() => null,
+      final o => killOutcomeText(o),
+    };
+    final note = stopped != null
+        ? '\n[${r.timedOut ? 'Timed out after ${ms ~/ 1000} s' : 'Stopped by the user'}, but the command is '
+              '$stopped. It may still change files or hold ports.]'
+        : r.timedOut
         ? '\n[Killed after ${ms ~/ 1000} s. Run long commands in the background with run_in_background.]'
         : r.cancelled
         ? '\n[Stopped by the user.]'
         : '';
-    final shown = '${out.isEmpty ? '(no output)' : out}$note${r.exitCode == 0 ? '' : '\n[exit code ${r.exitCode}]'}';
+    final code = stopped != null || r.exitCode == 0 ? '' : '\n[exit code ${r.exitCode}]';
+    final shown = '${out.isEmpty ? '(no output)' : out}$note$code';
     final checked = check == null
         ? ''
         : PackageGuard.block([...check.notes, ...await packages!.lockNotes(locks!, command)]);
     return ToolOutput(
       '${_fit(shown, name)}$checked',
-      isError: r.exitCode != 0,
-      observation: {'exit_code': r.exitCode, 'cwd': shell.cwd, 'start_cwd': startCwd},
+      isError: r.exitCode != 0 || !r.closed,
+      observation: {
+        'exit_code': r.exitCode,
+        'cwd': shell.cwd,
+        'start_cwd': startCwd,
+        if (!r.closed) 'not_closed': true,
+      },
     );
   }
 
@@ -911,25 +1211,55 @@ final class ToolRunner {
 
   BackgroundShell? _bg(Map<String, Object?> args) => shell.backgroundShell(args['shell_id'] as String? ?? '');
 
-  String _status(BackgroundShell b) => b.running ? 'running' : 'exited with code ${b.exitCode}';
+  String _status(BackgroundShell b) => switch (b.state) {
+    ShellRunning() => 'running',
+    ShellStopping() => 'stopping',
+    ShellExited(:final code) => code == null ? 'exited' : 'exited with code $code',
+    ShellNotClosed(:final pids, :final reason) => 'NOT CLOSED: pids ${pids.join(', ')} still running ($reason)',
+  };
+
+  /// What the agent should know beside [b]'s output: what the user typed into it since the last read, and the
+  /// prompt it seems to wait at.
+  String _shellNotes(BackgroundShell b) {
+    final typed = b.entry.takeTyped();
+    final waiting = b.waitingFor();
+    final note = b.takeNote();
+    return [
+      if (note != null) '[$note]',
+      if (typed != null)
+        '[The user typed into this shell from the app: ${stripHidden(typed)}. What follows may come from that.]',
+      if (waiting != null)
+        '[It seems to wait for input at: ${stripHidden(waiting)}. Answer with bash_input, or ask the user if the '
+            'answer is theirs to give.]',
+    ].map((l) => '\n$l').join();
+  }
 
   ToolOutput _bashOutput(Map<String, Object?> args) {
     final b = _bg(args);
     if (b == null) return ToolOutput('Error: no background shell ${args['shell_id']}.', isError: true);
+    if (args['screen'] == true) {
+      b.takeNew();
+      final screen = terminalScreenText(b.output, rows: SessionShell.ptyRows, columns: SessionShell.ptyColumns);
+      return ToolOutput(
+        _fit('[${b.id}: ${_status(b)}]\n${_commandOutput(b.command, screen, 'bg-${b.id}')}', 'bg-${b.id}') +
+            _shellNotes(b),
+      );
+    }
     var text = b.takeNew();
     if (args['filter'] case final String f when f.isNotEmpty) {
       final re = RegExp(f);
       text = text.split('\n').where(re.hasMatch).join('\n');
     }
     final shown = text.isEmpty ? '(no new output)' : _commandOutput(b.command, text, 'bg-${b.id}');
-    return ToolOutput(_fit('[${b.id}: ${_status(b)}]\n$shown', 'bg-${b.id}'));
+    return ToolOutput(_fit('[${b.id}: ${_status(b)}]\n$shown', 'bg-${b.id}') + _shellNotes(b));
   }
 
   Future<ToolOutput> _killShell(Map<String, Object?> args) async {
     final b = _bg(args);
     if (b == null) return ToolOutput('Error: no background shell ${args['shell_id']}.', isError: true);
-    await b.kill();
-    return ToolOutput('Stopped ${b.id}.');
+    final out = await b.kill();
+    if (out is Ended) return ToolOutput('Stopped ${b.id}.');
+    return ToolOutput('Not closed: ${b.id} ${killOutcomeText(out)}.', isError: true);
   }
 
   Future<ToolOutput> _monitor(Map<String, Object?> args, Future<void>? cancel) async {
@@ -954,23 +1284,78 @@ final class ToolRunner {
       return !b.running;
     }
 
+    String? waiting;
     if (!check()) {
       final done = Completer<void>();
       final sub = b.changes.listen((_) {
         if (check() && !done.isCompleted) done.complete();
       });
+      // A program asking a question never prints the line waited for: look every 2 s.
+      final poll = Timer.periodic(const Duration(seconds: 2), (_) {
+        waiting = b.waitingFor();
+        if (waiting != null && !done.isCompleted) done.complete();
+      });
       await Future.any([done.future, Future<void>.delayed(Duration(milliseconds: ms)), ?cancel]);
+      poll.cancel();
       await sub.cancel();
     }
-    final fresh = b.output.substring(from.clamp(0, b.output.length));
+    final fresh = cleanTerminalText(b.output.substring(from.clamp(0, b.output.length)));
     b.readTo = b.output.length;
     final why = matched != null
         ? 'Matched: ${stripHidden(matched!)}'
         : !b.running
         ? '${b.id} exited with code ${b.exitCode}.'
+        : waiting != null
+        ? 'Stopped waiting: ${b.id} seems to wait for input.'
         : 'Still running after ${ms ~/ 1000} s with no match.';
     final shown = fresh.isEmpty ? '(none)' : _commandOutput(b.command, fresh, 'bg-${b.id}');
-    return ToolOutput(_fit('$why\n--- output while waiting ---\n$shown', 'bg-${b.id}'));
+    return ToolOutput(_fit('$why\n--- output while waiting ---\n$shown', 'bg-${b.id}') + _shellNotes(b));
+  }
+
+  Future<ToolOutput> _bashInput(Map<String, Object?> args) async {
+    final b = _bg(args);
+    if (b == null) return ToolOutput('Error: no background shell ${args['shell_id']}.', isError: true);
+    if (!b.running) return ToolOutput('Error: ${b.id} ${_status(b)}; nothing reads input any more.', isError: true);
+    if (!b.interactive) {
+      return ToolOutput(
+        "Error: ${b.id} runs without a terminal on this computer, so it can't take input. Stop it and run the "
+        'command non-interactively (flags like --yes, or input piped in).',
+        isError: true,
+      );
+    }
+    final text = args['text'] as String? ?? '';
+    final keys = [for (final k in (args['keys'] as List?) ?? const []) '$k'];
+    final bytes = StringBuffer(text);
+    for (final k in keys) {
+      final seq = keySequence(k);
+      if (seq == null) return ToolOutput('Error: unknown key "$k".', isError: true);
+      bytes.write(seq);
+    }
+    if (bytes.isEmpty) return const ToolOutput('Error: give text or keys to send.', isError: true);
+    if (text.isNotEmpty && scrubber.redact(text) != text) {
+      return const ToolOutput(
+        'Error: that text holds a secret. Ask the user to type it into the shell themselves (Processes tab).',
+        isError: true,
+      );
+    }
+    b.readTo = b.output.length;
+    b.write(bytes.toString());
+    // What it answered with: up to 3 s, ending early after 400 ms of quiet.
+    final until = DateTime.now().add(const Duration(seconds: 3));
+    var seen = b.output.length;
+    var quietSince = DateTime.now();
+    while (DateTime.now().isBefore(until) && b.running) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (b.output.length != seen) {
+        seen = b.output.length;
+        quietSince = DateTime.now();
+      } else if (seen > b.readTo && DateTime.now().difference(quietSince).inMilliseconds >= 400) {
+        break;
+      }
+    }
+    final fresh = b.takeNew();
+    final shown = fresh.trim().isEmpty ? '(no output yet)' : _commandOutput(b.command, fresh, 'bg-${b.id}');
+    return ToolOutput(_fit('Sent to ${b.id} (${_status(b)}).\n$shown', 'bg-${b.id}') + _shellNotes(b));
   }
 
   ToolOutput _readFile(Map<String, Object?> args) {
@@ -1003,6 +1388,16 @@ final class ToolRunner {
     final text = utf8.decode(bytes, allowMalformed: true);
     // A secret file in the project (.env.local, a key): its values may not leave later, and are hidden from now on.
     if (secretPath(path)) scrubber.remember(Scrubber.dotEnvLines(text));
+    // A notebook reads as its cells (ids, sources, saved outputs), not its JSON; notebook_edit changes it by cell id.
+    if (isNotebookPath(path) && args['offset'] == null && parseNotebook(text) != null) {
+      _read[path] = file.lastModifiedSync();
+      final name = 'read-${DateTime.now().millisecondsSinceEpoch}';
+      final cells = notebookForModel(text);
+      return ToolOutput(
+        outsideProject(root, path, own: ownFolders) ? fitUntrusted(cells, path, name) : _fit(cells, name),
+        observation: {'path': path},
+      );
+    }
     final lines = const LineSplitter().convert(text);
     final offset = ((args['offset'] as num?)?.toInt() ?? 1).clamp(1, lines.length + 1);
     final limit = ((args['limit'] as num?)?.toInt() ?? 2000).clamp(1, 2000);
@@ -1046,6 +1441,45 @@ final class ToolRunner {
     }
     if (end < lines.length) out.writeln('\n[${lines.length - end} more lines; read on with offset ${end + 1}.]');
     return ToolOutput(_fit(out.toString(), name), observation: {'path': path});
+  }
+
+  ToolOutput _notebookEdit(Map<String, Object?> args) {
+    final path = resolvePath(root, args['file_path'] as String? ?? '');
+    final file = File(path);
+    if (!isNotebookPath(path)) return ToolOutput('Error: $path is not a notebook (.ipynb). Use edit.', isError: true);
+    if (!file.existsSync()) return ToolOutput('Error: $path does not exist.', isError: true);
+    if (_staleRead(path) case final problem?) return ToolOutput(problem, isError: true);
+    final before = file.readAsStringSync();
+    final mode = args['edit_mode'] as String? ?? '';
+    final r = editNotebook(
+      before,
+      mode: mode,
+      cellId: args['cell_id'] as String?,
+      cellType: args['cell_type'] as String?,
+      source: args['new_source'] as String?,
+    );
+    if (r.error case final e?) return ToolOutput('Error: $e', isError: true);
+    file.writeAsStringSync(r.text!);
+    // Ids by position move when cells come or go: the next edit needs a fresh read (the stale-read check asks).
+    final shifted = mode != 'replace' && notebookIdsArePositions(before);
+    if (shifted) {
+      _read.remove(path);
+    } else {
+      _read[path] = file.lastModifiedSync();
+    }
+    final what = switch (mode) {
+      'replace' => 'Replaced cell ${r.cellId}',
+      'insert' => 'Inserted cell ${r.cellId}',
+      _ => 'Deleted cell ${args['cell_id']}',
+    };
+    final note = shifted
+        ? ' This notebook has no cell ids, so cells are named by position and the later ones moved: read it again '
+              'before the next edit.'
+        : '';
+    return ToolOutput(
+      '$what in $path.$note',
+      observation: {'path': path, 'old_content': before, 'new_content': r.text},
+    );
   }
 
   String? _staleRead(String path) {
@@ -1214,15 +1648,53 @@ final class ToolRunner {
     );
   }
 
+  /// Runs [exe] for a tool through the supervisor: the session's, stopped (verified) at [timeout] or on [cancel]
+  /// (the user's Stop), its output capped.
+  Future<RunResult> _bounded(
+    String exe,
+    List<String> args, {
+    Duration timeout = const Duration(minutes: 2),
+    Future<void>? cancel,
+    Map<String, String> env = const {},
+    String? cwd,
+  }) => ProcessSupervisor.instance.runBounded(
+    exe,
+    args,
+    timeout: timeout,
+    cancel: cancel,
+    owner: sessionTag.isEmpty ? const AppOwner() : SessionOwner(sessionTag),
+    env: env,
+    cwd: cwd,
+    maxOutputBytes: 32 * 1024 * 1024,
+  );
+
+  /// The tool's error for a run that didn't finish: stopped at its timeout or by the user (and whether that stop
+  /// closed it), or didn't start.
+  static ToolOutput _runFailed(String what, RunResult r) => ToolOutput(switch (r) {
+    TimedOut(:final kill) => 'Error: $what took too long and was stopped${_killNote(kill)}.',
+    Cancelled(:final kill) => 'Error: $what was stopped by the user${_killNote(kill)}.',
+    StartFailed(:final error) => "Error: $what didn't start: $error",
+    Refused(:final reason) => "Error: $what wasn't run: $reason",
+    Finished(:final code, :final stderr) => 'Error: $what exited $code: ${stderr.trim()}',
+  }, isError: true);
+
+  static String _killNote(KillOutcome k) => k is Ended ? '' : ' (${killOutcomeText(k)})';
+
   Future<bool> _hasRg() async {
-    try {
-      return (await Process.run('rg', ['--version'], environment: (await ShellEnv.load()).env)).exitCode == 0;
-    } on ProcessException {
-      return false;
-    }
+    final r = await _bounded(
+      'rg',
+      ['--version'],
+      timeout: const Duration(seconds: 10),
+      env: (await ShellEnv.load()).env,
+    );
+    return switch (r) {
+      Finished(:final code) => code == 0,
+      StartFailed() => false, // not installed
+      TimedOut() || Cancelled() || Refused() => false,
+    };
   }
 
-  Future<ToolOutput> _grep(Map<String, Object?> args) async {
+  Future<ToolOutput> _grep(Map<String, Object?> args, Future<void>? cancel) async {
     final pattern = args['pattern'] as String? ?? '';
     final where = resolvePath(root, args['path'] as String? ?? '');
     final mode = args['output_mode'] as String? ?? 'files_with_matches';
@@ -1232,9 +1704,9 @@ final class ToolRunner {
       return ToolOutput('Error: ${_relative(where)} looks like a secret; grep skips secret files.', isError: true);
     }
     final env = (await ShellEnv.load()).env;
-    final ProcessResult res;
+    final RunResult run;
     if (await _hasRg()) {
-      res = await Process.run(
+      run = await _bounded(
         'rg',
         [
           '--no-heading',
@@ -1252,11 +1724,12 @@ final class ToolRunner {
           pattern,
           where,
         ],
-        environment: env,
-        workingDirectory: root,
+        env: env,
+        cwd: root,
+        cancel: cancel,
       );
     } else {
-      res = await Process.run(
+      run = await _bounded(
         'grep',
         [
           '-rE',
@@ -1274,15 +1747,20 @@ final class ToolRunner {
           pattern,
           where,
         ],
-        environment: env,
-        workingDirectory: root,
+        env: env,
+        cwd: root,
+        cancel: cancel,
       );
     }
-    final out = (res.stdout as String).trim();
-    if (res.exitCode > 1) return ToolOutput('Error: ${(res.stderr as String).trim()}', isError: true);
+    if (run is! Finished) return _runFailed('grep', run);
+    final out = run.stdout.trim();
+    if (run.code > 1) return ToolOutput('Error: ${run.stderr.trim()}', isError: true);
     if (out.isEmpty) return const ToolOutput('No matches.');
     final lines = out.split('\n');
-    final shown = lines.length > 250 ? [...lines.take(250), '[${lines.length - 250} more not shown]'] : lines;
+    final shown = [
+      ...lines.length > 250 ? [...lines.take(250), '[${lines.length - 250} more not shown]'] : lines,
+      if (run.out.truncated) _cutNote,
+    ];
     // Matching lines are file text: hidden characters out, as read does, and lines from files outside the project
     // (see outsideProject) in an untrusted block. Path lists are left alone; scripts parse them.
     final text = shown.map(_relative).join('\n');
@@ -1300,33 +1778,32 @@ final class ToolRunner {
     );
   }
 
+  /// The last line of a grep or glob whose output passed the run's byte cap (the rest was dropped unread).
+  static const _cutNote = '[Output passed 32 MB and was cut: results are incomplete; narrow the path or pattern.]';
+
   /// The file of a content-mode match line (`path:12:text`).
   static final _grepFile = RegExp(r'^([^\n]+?):\d+:');
 
   String _relative(String line) => line.startsWith('$root/') ? line.substring(root.length + 1) : line;
 
-  Future<ToolOutput> _glob(Map<String, Object?> args) async {
+  Future<ToolOutput> _glob(Map<String, Object?> args, Future<void>? cancel) async {
     final pattern = args['pattern'] as String? ?? '';
     final where = resolvePath(root, args['path'] as String? ?? '');
     final env = (await ShellEnv.load()).env;
-    List<String> paths;
+    final RunResult run;
     if (await _hasRg()) {
-      final res = await Process.run(
-        'rg',
-        ['--files', '--glob', pattern, where],
-        environment: env,
-        workingDirectory: root,
-      );
-      paths = const LineSplitter().convert(res.stdout as String);
+      run = await _bounded('rg', ['--files', '--glob', pattern, where], env: env, cwd: root, cancel: cancel);
     } else {
       final name = pattern.split('/').last;
-      final res = await Process.run('find', [where, '-name', name, '-not', '-path', '*/.git/*'], environment: env);
-      paths = const LineSplitter().convert(res.stdout as String);
+      run = await _bounded('find', [where, '-name', name, '-not', '-path', '*/.git/*'], env: env, cancel: cancel);
     }
+    if (run is! Finished) return _runFailed('glob', run);
+    final paths = const LineSplitter().convert(run.stdout);
     if (paths.isEmpty) return const ToolOutput('No files found.');
     final dated = [for (final p in paths) (p, FileStat.statSync(p).modified)]..sort((a, b) => b.$2.compareTo(a.$2));
     final names = [for (final (p, _) in dated.take(200)) _relative(p)];
     if (dated.length > 200) names.add('[${dated.length - 200} more not shown]');
+    if (run.out.truncated) names.add(_cutNote);
     return ToolOutput(names.join('\n'));
   }
 

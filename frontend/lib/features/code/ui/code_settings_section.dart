@@ -7,24 +7,27 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../resume/resume_providers.dart' show resumeUnsupportedProvider;
 import '../../../core/theme/every_theme.dart';
+import '../../../core/platform/platform_kind.dart' show Host;
 import '../../../core/ui/adaptive.dart';
 import '../../../core/ui/anchored_popover.dart';
 import '../../../core/ui/every_icons.dart';
 import '../../../core/ui/segmented.dart';
 import '../../../core/ui/selection.dart';
-import '../../billing/billing_providers.dart' show formatMicros;
+import '../../../core/format/money.dart';
 import '../../models/domain/model_catalog.dart';
 import '../../models/models_providers.dart';
 import '../../settings/settings_registry.dart';
 import '../../settings/ui/settings_modal.dart';
 import '../../settings/ui/settings_sections.dart' show settingsPicker;
 import '../code_providers.dart';
+import '../forks/orphan_forks.dart';
 import '../code_settings_providers.dart';
 import '../domain/agent_mode.dart';
 import '../domain/code_session.dart';
 import '../drivers/detection/install_commands.dart';
 import '../drivers/driver.dart' show DriverInfo, DriverStatus;
 import '../drivers/driver_registry.dart';
+import '../live/real_input.dart';
 import '../drivers/registry_install/ui/add_agent_list.dart' show AddAgentEntry;
 import '../permissions_providers.dart';
 import '../settings/setting_defs.dart';
@@ -36,6 +39,7 @@ import '../../onboarding/git_bash_stub.dart';
 import '../../onboarding/onboarding_harness_providers.dart';
 import 'harness_setup_row.dart';
 import 'research_sites_editor.dart' show researchSiteProblem, siteOf;
+import 'skip_permissions_consent.dart';
 
 /// Settings → Code: the layers a session's settings come from (Global, a
 /// project, a session), each as rows of typed controls. Rows a layer doesn't
@@ -241,6 +245,23 @@ class _CodeSettingsSectionState extends ConsumerState<CodeSettingsSection> {
               ),
             ),
           ),
+        if (scope == SettingsScope.global && Host.isDesktop) ...[
+          const AdaptiveSectionHeader('Driving apps'),
+          SettingsAnchor(
+            section: SettingsSection.code,
+            id: 'real-input',
+            child: AdaptiveListTile(
+              title: const Text('Use the real mouse and keyboard'),
+              subtitle: const Text("For apps that can't be driven in the background"),
+              trailing: AdaptiveSwitch(
+                key: const ValueKey('code-settings.real-input'),
+                value: RealInput.consent == RealInputConsent.allowed,
+                onChanged: (v) => setState(() => RealInput.set(v)),
+              ),
+            ),
+          ),
+        ],
+        if (scope == SettingsScope.global && Host.isDesktop) const _OrphanForks(),
         const SizedBox(height: 16),
         SettingsAnchor(section: SettingsSection.code, id: 'json', child: _jsonView(theme, layer, session, project?.id)),
         if (project != null) _FullPrompt(projectDir: project.path, projectId: project.id),
@@ -268,17 +289,19 @@ class _CodeSettingsSectionState extends ConsumerState<CodeSettingsSection> {
       showAdaptiveToast(context, 'Settings files are not available here.');
       return;
     }
+    // Read before the write: "Just me" may flip, or the section close, while it runs.
+    final project = _local && l.scope == SettingsScope.project
+        ? ref.read(codeProjectsProvider).where((p) => p.id == l.projectId).firstOrNull
+        : null;
     try {
       await files.writeLayer(path, edit);
-      ref.read(settingsFilesRevisionProvider.notifier).bump();
-      if (_local && l.scope == SettingsScope.project) {
-        final project = ref.read(codeProjectsProvider).where((p) => p.id == l.projectId).firstOrNull;
-        if (project != null) await files.excludeFromGit(project.path, const ['/${files.localSettingsPath}']);
-      }
+      // A personal file never lands in git, even if the section closed meanwhile.
+      if (project != null) await files.excludeFromGit(project.path, const ['/${files.localSettingsPath}']);
+      if (mounted) ref.read(settingsFilesRevisionProvider.notifier).bump();
     } on Object catch (e) {
       if (mounted) showAdaptiveToast(context, "Couldn't save: $e");
     }
-    ref.invalidate(settingsLayerProvider(path));
+    if (mounted) ref.invalidate(settingsLayerProvider(path));
   }
 
   void _writePrefs(StoredCodeSettings next) => ref.read(codeSettingsProvider.notifier).replace(next);
@@ -603,6 +626,7 @@ class HarnessesSetting extends ConsumerWidget {
       builtInBlocked: ref.watch(gitBashMissingProvider),
     );
     final handoff = ref.watch(codeLeadProvider.select((l) => l.handoff));
+    final skip = ref.watch(skipPermissionsProvider);
     final resumeUnsupported = ref.watch(resumeUnsupportedProvider);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -626,6 +650,24 @@ class HarnessesSetting extends ConsumerWidget {
                       key: ValueKey('code-settings.harness.${r.id}${r.keySuffix}.hint'),
                       style: theme.type.caption.mono.tint(theme.textMuted),
                     ),
+                  ),
+                // Its skip-permissions mode was agreed to once; Ask again takes that back.
+                if (skip[r.id] == SkipPermissionsConsent.allowed)
+                  Row(
+                    key: ValueKey('code-settings.harness.${r.id}${r.keySuffix}.skip'),
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Full auto and Bypass run ${r.driver.info.label} without asking (agreed once)',
+                          style: theme.type.caption.tint(theme.textMuted),
+                        ),
+                      ),
+                      AdaptiveButton(
+                        label: 'Ask again',
+                        emphasis: ButtonEmphasis.secondary,
+                        onPressed: () => ref.read(skipPermissionsProvider.notifier).reset(r.id),
+                      ),
+                    ],
                   ),
                 // A harness whose earlier sessions can't be listed or loaded isn't offered on New session.
                 if (resumeUnsupported(r.id) case final why?)
@@ -1039,14 +1081,8 @@ class PermissionsEditor extends ConsumerWidget {
 
 /// The "+ Add rule" steps: what it matches, the pattern, allow or deny.
 /// Returns the rule in `PermissionRules` syntax, or null when cancelled.
-Future<({String text, bool allow})?> showRuleBuilder(BuildContext context) => showGeneralDialog(
-  context: context,
-  useRootNavigator: true,
-  barrierDismissible: true,
-  barrierLabel: 'Cancel',
-  barrierColor: const Color(0x33000000),
-  pageBuilder: (_, _, _) => const _RuleBuilder(),
-);
+Future<({String text, bool allow})?> showRuleBuilder(BuildContext context) =>
+    showKitDialog(context, builder: (_) => const _RuleBuilder());
 
 class _RuleBuilder extends StatefulWidget {
   const _RuleBuilder();
@@ -1214,6 +1250,46 @@ class PermissionsSection extends ConsumerWidget {
         ),
         block('Global', globalPath, SettingsScope.global, null, null),
         for (final p in projects) block(p.name, files.projectLayerPath(p.path), SettingsScope.project, p.id, p.path),
+      ],
+    );
+  }
+}
+
+/// Fork worktrees with work of their own that no session holds any more (see [orphanForksProvider]); nothing shows
+/// when there are none.
+class _OrphanForks extends ConsumerWidget {
+  const _OrphanForks();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final orphans = ref.watch(orphanForksProvider).value ?? const [];
+    if (orphans.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const AdaptiveSectionHeader('Left-over forks'),
+        for (final o in orphans)
+          AdaptiveListTile(
+            title: Text(o.path.split('/').last),
+            subtitle: Text(
+              o.repoRoot.isEmpty
+                  ? 'Its repository is gone. ${o.path}'
+                  : "Unsaved work from a fork of ${o.repoRoot.split('/').last} whose session is gone. ${o.path}",
+            ),
+            trailing: AdaptiveButton(
+              label: 'Remove',
+              emphasis: ButtonEmphasis.destructive,
+              onPressed: () async {
+                final ok = await showAdaptiveConfirm(
+                  context,
+                  title: 'Remove this fork?',
+                  message: 'Its worktree at ${o.path} and the changes in it are deleted.',
+                  confirmLabel: 'Remove',
+                );
+                if (ok) await ref.read(orphanForksProvider.notifier).remove(o);
+              },
+            ),
+          ),
       ],
     );
   }

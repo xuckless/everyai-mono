@@ -15,6 +15,7 @@ import '../driver_env.dart';
 import '../driver_process.dart';
 import '../event_journal.dart';
 import '../json_rpc.dart';
+import '../short_run.dart';
 import 'codex_files.dart';
 import 'codex_session.dart';
 
@@ -38,7 +39,13 @@ typedef CodexSpawn = Future<LineChannel> Function({
 /// needs to start it again), `journal/<id>.jsonl` (the transcript) and
 /// `logs/<session>.log` (stderr).
 final class CodexDriver
-    implements HarnessDriver, AttachesBriefed, StartsInNativeMode, AdoptsNativeSession, RunsInEnvironments {
+    implements
+        HarnessDriver,
+        AttachesBriefed,
+        StartsInNativeMode,
+        AdoptsNativeSession,
+        RunsInEnvironments,
+        RemembersApprovals {
   CodexDriver({this.which, this.spawn, this.dataDir, this.execEnv = HostEnv.instance, this.find});
 
   @override
@@ -65,14 +72,27 @@ final class CodexDriver
 
   final _live = <String, CodexSession>{};
 
+  /// Opens under way, by thread id: two at once would start two app servers for one thread.
+  final _attaching = SingleFlight<String, HarnessSession>();
+  final _detecting = SingleFlight<int, DriverStatus>();
+  final _listing = SingleFlight<int, List<DriverModel>>();
+
+  /// The last probe app server's turn: probes run one at a time.
+  Future<void> _probeTurn = Future.value();
+
   @override
   DriverInfo get info => const DriverInfo(id: 'codex', label: 'Codex', installHint: 'npm install -g @openai/codex');
 
   /// Not fork or rewind (Codex has thread forks and rollbacks; not wired
   /// yet), not subagents (its own aren't mapped; ours stand in).
-  /// [codexModeFor]: Read Only for Ask, Default for Auto-edit; no preset runs Plan or Full auto.
+  /// [codexModeFor]: every mode has its nearest Codex preset except Plan, which Codex has no preset for: it runs in
+  /// Read Only (no note goes with it; outside leads get no mode notes).
   @override
-  bool startsNatively(AgentMode mode) => mode == AgentMode.ask || mode == AgentMode.autoEdit;
+  bool startsNatively(AgentMode mode) => mode != AgentMode.plan;
+
+  /// Codex keeps an allow for the rest of its session (`acceptForSession`); it has no "always".
+  @override
+  NativeRemember get remembers => NativeRemember.session;
 
   @override
   Set<DriverCap> get caps => const {
@@ -96,7 +116,9 @@ final class CodexDriver
   /// Installed, and signed in when it has an account or needs none (a
   /// provider of its own in its config), asked without a model call.
   @override
-  Future<DriverStatus> detect() async {
+  Future<DriverStatus> detect() => _detecting.run(0, _detect);
+
+  Future<DriverStatus> _detect() async {
     final found = await _found();
     if (!found.installed || found.path == null || found.problem != null) return found;
     try {
@@ -114,7 +136,9 @@ final class CodexDriver
 
   /// Its own model list (`model/list`), without the hidden ones.
   @override
-  Future<List<DriverModel>> models() async {
+  Future<List<DriverModel>> models() => _listing.run(0, _models);
+
+  Future<List<DriverModel>> _models() async {
     final found = await _found();
     if (!found.installed || found.path == null) return const [];
     return _probe(found.path!, (peer, _) async {
@@ -152,7 +176,7 @@ final class CodexDriver
     if (!found.installed || found.path == null) throw _notInstalled;
     final launch = await _launch(spec.briefing);
     final session = CodexSession(
-      await _spawn(found.path!, args: launch.args, cwd: spec.workingDir, env: launch.env, tag: spec.sessionTag),
+      await _spawn(found.path!, args: launch.args, cwd: spec.workingDir, env: launch.env, tag: spec.procTag),
       cwd: spec.workingDir,
       mode: spec.mode,
       model: spec.model,
@@ -166,14 +190,13 @@ final class CodexDriver
       throw e is HarnessError ? e : HarnessError("Codex didn't start: $e");
     }
     final data = await _data();
-    await _saveMeta(data, session, spec.sessionTag);
+    await _saveMeta(data, session, spec.procTag);
     session.useJournal(openEventJournal('$data/journal', session.id));
     _track(
       session,
       data: data,
-      tag: spec.sessionTag,
-      respawn: () =>
-          _spawn(found.path!, args: launch.args, cwd: spec.workingDir, env: launch.env, tag: spec.sessionTag),
+      tag: spec.procTag,
+      respawn: () => _spawn(found.path!, args: launch.args, cwd: spec.workingDir, env: launch.env, tag: spec.procTag),
     );
     if (spec.initialMessage case final text? when text.isNotEmpty) {
       await session.send(text, run: spec.runInitial, images: spec.initialImages);
@@ -265,6 +288,11 @@ final class CodexDriver
   }) => _attach(conversationId, briefing);
 
   Future<HarnessSession> _attach(String conversationId, DriverBriefing? briefing) async {
+    if (_live[conversationId] case final s?) return s;
+    return _attaching.run(conversationId, () => _attachNow(conversationId, briefing));
+  }
+
+  Future<HarnessSession> _attachNow(String conversationId, DriverBriefing? briefing) async {
     if (_live[conversationId] case final s?) return s;
     final data = await _data();
     final saved = await readText(_metaPath(data, conversationId));
@@ -381,8 +409,14 @@ final class CodexDriver
     );
   }
 
-  /// A short-lived app server for [body] (detect, models).
-  Future<T> _probe<T>(String path, Future<T> Function(JsonRpcPeer peer, Map<String, Object?> account) body) async {
+  /// A short-lived app server for [body] (detect, models), one at a time.
+  Future<T> _probe<T>(String path, Future<T> Function(JsonRpcPeer peer, Map<String, Object?> account) body) {
+    final run = _probeTurn.then((_) => _probeNow(path, body));
+    _probeTurn = run.then<void>((_) {}, onError: (Object _) {});
+    return run;
+  }
+
+  Future<T> _probeNow<T>(String path, Future<T> Function(JsonRpcPeer peer, Map<String, Object?> account) body) async {
     final channel = await _spawn(
       path,
       args: const [],
@@ -394,7 +428,7 @@ final class CodexDriver
     try {
       return await body(peer, await codexHandshake(peer));
     } finally {
-      await peer.close();
+      logStop('Codex probe', await peer.close());
     }
   }
 
