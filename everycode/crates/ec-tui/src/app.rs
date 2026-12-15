@@ -27,6 +27,200 @@ use ratatui::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use unicode_width::UnicodeWidthChar;
+
+/// Normalize a path for project matching: strip trailing separators
+/// (keeping a lone root "/").
+fn normalize_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        if s.starts_with('/') {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        }
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn path_prefix_or_eq(prefix: &Path, path: &Path) -> bool {
+    // Path::starts_with is component-wise: /work/app is not a prefix of
+    // /work/apple.
+    normalize_path(path).starts_with(normalize_path(prefix))
+}
+
+/// Pure project-match rule (fs-free, roots supplied by the caller).
+/// Matches on equality, equal git roots, or a component-wise prefix
+/// relation between the paths or their git roots.
+fn same_project_paths(
+    repo: &Path,
+    dir: &Path,
+    repo_root: Option<&Path>,
+    dir_root: Option<&Path>,
+) -> bool {
+    let repo_n = normalize_path(repo);
+    let dir_n = normalize_path(dir);
+    if repo_n.as_os_str().is_empty() || dir_n.as_os_str().is_empty() {
+        return false;
+    }
+    if repo_n == dir_n {
+        return true;
+    }
+    if let (Some(rr), Some(dr)) = (repo_root, dir_root) {
+        let rr_n = normalize_path(rr);
+        let dr_n = normalize_path(dr);
+        if rr_n == dr_n {
+            return true;
+        }
+        if path_prefix_or_eq(&rr_n, &dr_n) || path_prefix_or_eq(&dr_n, &rr_n) {
+            return true;
+        }
+    }
+    if let Some(dr) = dir_root
+        && path_prefix_or_eq(dr, &repo_n)
+    {
+        return true;
+    }
+    if let Some(rr) = repo_root
+        && path_prefix_or_eq(rr, &dir_n)
+    {
+        return true;
+    }
+    path_prefix_or_eq(&repo_n, &dir_n) || path_prefix_or_eq(&dir_n, &repo_n)
+}
+
+/// Whether a session recorded against `repo` belongs to the project at
+/// `cwd`. `None`/empty repos never match (home Recent is per-project;
+/// /recall stays global).
+fn same_project(repo: Option<&str>, cwd: &Path) -> bool {
+    let Some(repo) = repo.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let repo_path = Path::new(repo);
+    let repo_root = ec_context::git_root(repo_path);
+    let dir_root = ec_context::git_root(cwd);
+    same_project_paths(repo_path, cwd, repo_root.as_deref(), dir_root.as_deref())
+}
+
+const TAB_TITLE_MAX_COLS: usize = 24;
+const TAB_TITLE_MAX_CHARS: usize = 64;
+
+/// Display width in terminal columns; control chars count 0 (skipped).
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                0
+            } else {
+                UnicodeWidthChar::width(c).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+/// Truncate to at most `max` display columns, ending in '…' when cut.
+/// Control chars are dropped.
+fn trunc_disp(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    if disp_width(&cleaned) <= max {
+        return cleaned;
+    }
+    let budget = max - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in cleaned.chars() {
+        let w = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// One tab's rendered pieces and its total display width.
+struct TabParts {
+    lead: bool,
+    pin: String,
+    title: String,
+    closable: bool,
+    trail: bool,
+}
+
+impl TabParts {
+    fn width(&self) -> usize {
+        (self.lead as usize)
+            + disp_width(&self.pin)
+            + disp_width(&self.title)
+            + if self.closable { 2 } else { 0 }
+            + (self.trail as usize)
+    }
+}
+
+/// Build tab parts fitting `max_total` columns: title capped at
+/// TAB_TITLE_MAX_COLS, then progressively drop the close button, pin,
+/// and padding so the result always fits (when max_total > 0).
+fn tab_parts(title: &str, pinned: bool, closable: bool, max_total: usize) -> TabParts {
+    if max_total == 0 {
+        return TabParts {
+            lead: false,
+            pin: String::new(),
+            title: String::new(),
+            closable: false,
+            trail: false,
+        };
+    }
+    let pin_full = if pinned {
+        "◆ ".to_string()
+    } else {
+        String::new()
+    };
+    let configs: [(bool, String, bool, bool); 5] = [
+        (true, pin_full.clone(), closable, true),
+        (true, pin_full.clone(), false, true),
+        (true, String::new(), false, true),
+        (true, String::new(), false, false),
+        (false, String::new(), false, false),
+    ];
+    for (lead, pin, close, trail) in configs {
+        let non_title =
+            (lead as usize) + disp_width(&pin) + if close { 2 } else { 0 } + (trail as usize);
+        if non_title > max_total {
+            continue;
+        }
+        let full_title = trunc_disp(title, TAB_TITLE_MAX_COLS);
+        let title_disp = if non_title + disp_width(&full_title) <= max_total {
+            full_title
+        } else {
+            trunc_disp(title, max_total - non_title)
+        };
+        return TabParts {
+            lead,
+            pin,
+            title: title_disp,
+            closable: close,
+            trail,
+        };
+    }
+    TabParts {
+        lead: false,
+        pin: String::new(),
+        title: trunc_disp(title, max_total),
+        closable: false,
+        trail: false,
+    }
+}
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -140,6 +334,7 @@ struct Areas {
     plus: Option<Rect>,
     status: Rect,
     tab_rects: Vec<(usize, Rect)>,
+    tab_close_rects: Vec<(usize, Rect)>,
     menu_title_rects: Vec<(u16, u16, usize)>,
     composer_rect: Option<Rect>,
     transcript_rect: Option<Rect>,
@@ -159,6 +354,9 @@ pub struct App {
     pub undo: Vec<(String, usize)>,
     pub yank: String,
     pub notice: Option<String>,
+    /// Tab index a tab-bar context menu was opened on (right-click
+    /// targeting); None means tab dispatch acts on the active tab.
+    pub context_tab: Option<usize>,
     pub quit: bool,
     pub recent: Vec<SessionSummary>,
     /// Hit rects of the home recent-session rows, set during draw.
@@ -186,7 +384,10 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "everyai-mono".to_string());
         let branch = git_branch(&cfg.cwd);
-        let recent = ec_context::read_sessions_recent(&home_dir(), 60);
+        let recent: Vec<SessionSummary> = ec_context::read_sessions_recent(&home_dir(), 200)
+            .into_iter()
+            .filter(|s| same_project(s.repo.as_deref(), &cfg.cwd))
+            .collect();
         Self {
             cfg,
             theme: Theme::detect(),
@@ -199,6 +400,7 @@ impl App {
             undo: Vec::new(),
             yank: String::new(),
             notice: None,
+            context_tab: None,
             quit: false,
             recent,
             home_rows: Vec::new(),
@@ -602,6 +804,13 @@ impl App {
     /// Dispatch a menu/context run string. Returns an editor request when the
     /// action must suspend the TUI (handled by the run loop).
     pub fn dispatch(&mut self, run: &str) -> Option<EditorRequest> {
+        // Tab-targeted runs act on the right-clicked tab when a context
+        // menu set one; taking it clears it for the next interaction.
+        let target_tab = self
+            .context_tab
+            .take()
+            .filter(|&i| i < self.tabs.tabs.len())
+            .unwrap_or(self.tabs.active);
         if let Some(rest) = run.strip_prefix("Handoff:") {
             match HarnessId::parse(rest) {
                 Some(h) => self.do_handoff(h),
@@ -626,24 +835,20 @@ impl App {
                 self.composer.clear();
                 self.cursor = 0;
             }
-            "CloseTab" => {
-                if !self.tabs.close_tab(self.tabs.active) {
-                    self.notice("pinned or last tab stays open");
-                }
-            }
-            "CloseOthers" => self.tabs.close_others(self.tabs.active),
+            "CloseTab" => self.close_tab_at(target_tab),
+            "CloseOthers" => self.tabs.close_others(target_tab),
             "ReopenClosedTab" => {
                 if self.tabs.reopen_closed().is_none() {
                     self.notice("no closed tab to reopen");
                 }
             }
-            "TogglePin" => self.tabs.toggle_pin(self.tabs.active),
+            "TogglePin" => self.tabs.toggle_pin(target_tab),
             "RenameTab" => {
-                let name = self.composer.trim().to_string();
+                let name = cap_chars(self.composer.trim(), TAB_TITLE_MAX_CHARS);
                 if name.is_empty() {
                     self.notice("type a title in the composer, then Rename tab");
-                } else {
-                    self.tabs.active_tab_mut().title = name;
+                } else if target_tab < self.tabs.tabs.len() {
+                    self.tabs.tabs[target_tab].title = name;
                     self.composer.clear();
                     self.cursor = 0;
                 }
@@ -758,6 +963,12 @@ impl App {
             other => self.notice(format!("not wired yet: {other}")),
         }
         None
+    }
+
+    fn close_tab_at(&mut self, idx: usize) {
+        if !self.tabs.close_tab(idx) {
+            self.notice("pinned or last tab stays open");
+        }
     }
 
     fn respond_pending(&mut self, decision: Approval) {
@@ -890,11 +1101,14 @@ impl App {
         cfg.seed_prompt = None;
         let adapter = adapter_for(s.harness, cfg.binary.as_deref());
         let live = LiveSession::new(adapter, cfg, None);
-        let title = if s.title.is_empty() {
-            s.session_id.clone()
-        } else {
-            s.title.clone()
-        };
+        let title = cap_chars(
+            if s.title.is_empty() {
+                &s.session_id
+            } else {
+                &s.title
+            },
+            TAB_TITLE_MAX_CHARS,
+        );
         self.tabs.push(Tab {
             title,
             pinned: false,
@@ -979,7 +1193,10 @@ impl App {
             Overlay::Menu(mut menu) => {
                 return match menu.key(key) {
                     DropKey::Run(run) => self.dispatch(run),
-                    DropKey::Close => None,
+                    DropKey::Close => {
+                        self.context_tab = None;
+                        None
+                    }
                     _ => {
                         self.overlay = Overlay::Menu(menu);
                         None
@@ -1008,6 +1225,8 @@ impl App {
                         if stack.len() > 1 {
                             stack.pop();
                             self.overlay = Overlay::Context { spot, at, stack };
+                        } else {
+                            self.context_tab = None;
                         }
                         None
                     }
@@ -1036,6 +1255,8 @@ impl App {
                 }
                 if !matches!(key.code, KeyCode::Esc) {
                     self.overlay = Overlay::Picker(picker, kind);
+                } else {
+                    self.context_tab = None;
                 }
                 return None;
             }
@@ -1045,6 +1266,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::F(10) {
             let bar = Bar::for_width(self.areas.menubar.width.max(80));
+            self.context_tab = None;
             self.overlay = Overlay::Menu(Box::new(Menu::new(bar, 0)));
             return None;
         }
@@ -1194,35 +1416,41 @@ impl App {
         }
     }
 
-    fn spot_at(&self, x: u16, y: u16) -> Spot {
+    fn spot_at(&self, x: u16, y: u16) -> (Spot, Option<usize>) {
         let a = &self.areas;
-        if a.tabbar.contains(Position::new(x, y)) {
-            return Spot::Tab;
+        let pos = Position::new(x, y);
+        if a.tabbar.contains(pos) {
+            let idx = a
+                .tab_rects
+                .iter()
+                .find(|(_, r)| r.contains(pos))
+                .map(|(i, _)| *i);
+            return (Spot::Tab, idx);
         }
-        if a.status.contains(Position::new(x, y)) || a.menubar.contains(Position::new(x, y)) {
-            return Spot::StatusBar;
+        if a.status.contains(pos) || a.menubar.contains(pos) {
+            return (Spot::StatusBar, None);
         }
-        if self
-            .areas
-            .composer_rect
-            .is_some_and(|r| r.contains(Position::new(x, y)))
-        {
-            return Spot::Composer;
+        if self.areas.composer_rect.is_some_and(|r| r.contains(pos)) {
+            return (Spot::Composer, None);
         }
         let focused = self.panes.focused();
         if let Some(r) = self.pane_rects.iter().find(|r| r.id == focused)
-            && r.outer.contains(Position::new(x, y))
+            && r.outer.contains(pos)
         {
-            return match self.focused_content() {
-                PaneContent::Code { .. } => Spot::CodeBlock,
-                PaneContent::Diff => Spot::DiffHunk,
-                PaneContent::Chat => Spot::Message,
-            };
+            return (
+                match self.focused_content() {
+                    PaneContent::Code { .. } => Spot::CodeBlock,
+                    PaneContent::Diff => Spot::DiffHunk,
+                    PaneContent::Chat => Spot::Message,
+                },
+                None,
+            );
         }
-        Spot::Message
+        (Spot::Message, None)
     }
 
-    fn open_context(&mut self, spot: Spot, at: Position) {
+    fn open_context(&mut self, spot: Spot, at: Position, tab: Option<usize>) {
+        self.context_tab = tab;
         let facts = self.facts();
         let entries: Vec<&'static crate::menubar::Entry> = menu_for(spot, &facts);
         let dd = Dropdown::new(entries.into_iter());
@@ -1239,8 +1467,8 @@ impl App {
             Overlay::Menu(mut menu) => {
                 match ev.kind {
                     MouseEventKind::Down(MouseButton::Right) => {
-                        let spot = self.spot_at(ev.column, ev.row);
-                        self.open_context(spot, pos);
+                        let (spot, tab) = self.spot_at(ev.column, ev.row);
+                        self.open_context(spot, pos, tab);
                         return None;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -1271,8 +1499,8 @@ impl App {
                 mut stack,
             } => {
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Right)) {
-                    let spot = self.spot_at(ev.column, ev.row);
-                    self.open_context(spot, pos);
+                    let (spot, tab) = self.spot_at(ev.column, ev.row);
+                    self.open_context(spot, pos, tab);
                     return None;
                 }
                 if matches!(ev.kind, MouseEventKind::Moved) {
@@ -1288,6 +1516,7 @@ impl App {
                         }
                         _ => {
                             if !stack.last().expect("context stack").rect().contains(pos) {
+                                self.context_tab = None;
                                 return None;
                             }
                         }
@@ -1298,7 +1527,10 @@ impl App {
             }
             Overlay::Picker(mut picker, kind) => {
                 match ev.kind {
-                    MouseEventKind::Down(MouseButton::Right) => return None,
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        self.context_tab = None;
+                        return None;
+                    }
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let Some(ranked_idx) = picker.item_at(pos) {
                             picker.select(ranked_idx);
@@ -1325,8 +1557,21 @@ impl App {
                         .find(|(x0, x1, _)| (*x0..*x1).contains(&ev.column))
                     {
                         let bar = Bar::for_width(self.areas.menubar.width);
+                        self.context_tab = None;
                         self.overlay = Overlay::Menu(Box::new(Menu::new(bar, idx)));
                     }
+                    return None;
+                }
+                // Close buttons first: a × click closes its own tab
+                // instead of activating it.
+                if let Some(idx) = self
+                    .areas
+                    .tab_close_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(i, _)| *i)
+                {
+                    self.close_tab_at(idx);
                     return None;
                 }
                 if self.areas.plus.is_some_and(|r| r.contains(pos)) {
@@ -1375,8 +1620,20 @@ impl App {
                 None
             }
             MouseEventKind::Down(MouseButton::Right) => {
-                let spot = self.spot_at(ev.column, ev.row);
-                self.open_context(spot, pos);
+                let (spot, tab) = self.spot_at(ev.column, ev.row);
+                self.open_context(spot, pos, tab);
+                None
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if let Some(idx) = self
+                    .areas
+                    .tab_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(i, _)| *i)
+                {
+                    self.close_tab_at(idx);
+                }
                 None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1587,41 +1844,136 @@ impl App {
 
     fn draw_tabbar(&mut self, frame: &mut Frame, area: Rect) {
         self.areas.tab_rects.clear();
+        self.areas.tab_close_rects.clear();
+        self.areas.plus = None;
         let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut x = area.x;
-        for (i, tab) in self.tabs.tabs.iter().enumerate() {
-            let pin = if tab.pinned { "◆ " } else { "" };
-            let label = format!(" {pin}{} ", tab.title);
-            let w = label.chars().count() as u16;
-            if x + w > area.right() {
+        if area.width == 0 || self.tabs.tabs.is_empty() {
+            frame.render_widget(Paragraph::new(Line::from(spans)), area);
+            return;
+        }
+        let avail = area.width as usize;
+        let multi = self.tabs.tabs.len() > 1;
+        let active = self.tabs.active.min(self.tabs.tabs.len() - 1);
+        let full_widths: Vec<usize> = self
+            .tabs
+            .tabs
+            .iter()
+            .map(|t| tab_parts(&t.title, t.pinned, !t.pinned && multi, usize::MAX / 2).width())
+            .collect();
+        // Visible window: fit from the left; if the active tab is not in
+        // that window, shift so the active tab is the last visible one.
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        let mut active_in_left = false;
+        for (i, &fw) in full_widths[..=active].iter().enumerate() {
+            match acc.checked_add(fw) {
+                Some(v) if v <= avail => {
+                    acc = v;
+                    if i == active {
+                        active_in_left = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !active_in_left {
+            let mut acc = 0usize;
+            start = active;
+            for (i, &fw) in full_widths[..=active].iter().enumerate().rev() {
+                match acc.checked_add(fw) {
+                    Some(v) if v <= avail => {
+                        acc = v;
+                        start = i;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let mut x_used = 0usize;
+        for (i, (tab, &fw)) in self
+            .tabs
+            .tabs
+            .iter()
+            .zip(full_widths.iter())
+            .enumerate()
+            .skip(start)
+        {
+            let remaining = avail.saturating_sub(x_used);
+            if remaining == 0 {
                 break;
             }
-            self.areas.tab_rects.push((
-                i,
-                Rect {
-                    x,
-                    y: area.y,
-                    width: w,
-                    height: 1,
-                },
-            ));
-            let style = if i == self.tabs.active {
+            // Only the first visible tab may be truncated to fit; later
+            // tabs that do not fully fit are outside the window.
+            if fw > remaining && i != start {
+                break;
+            }
+            let closable = !tab.pinned && multi;
+            let parts = tab_parts(&tab.title, tab.pinned, closable, remaining);
+            let w = parts.width();
+            if w == 0 {
+                break;
+            }
+            let tab_x = area
+                .x
+                .saturating_add(u16::try_from(x_used).unwrap_or(u16::MAX));
+            let tab_w = u16::try_from(w).unwrap_or(u16::MAX);
+            let is_active = i == active;
+            let style = if is_active {
                 Style::new()
                     .fg(self.theme.c(self.theme.fg))
                     .bg(self.theme.c(self.theme.bg_sel))
             } else {
                 self.theme.dim()
             };
-            spans.push(Span::styled(label, style));
-            x += w;
+            let close_style = if is_active { style } else { self.theme.dim() };
+            let mut main = String::new();
+            if parts.lead {
+                main.push(' ');
+            }
+            main.push_str(&parts.pin);
+            main.push_str(&parts.title);
+            spans.push(Span::styled(main, style));
+            if parts.closable {
+                spans.push(Span::styled(" ×", close_style));
+                let close_off =
+                    (parts.lead as usize) + disp_width(&parts.pin) + disp_width(&parts.title);
+                let cx = tab_x.saturating_add(u16::try_from(close_off).unwrap_or(u16::MAX));
+                self.areas.tab_close_rects.push((
+                    i,
+                    Rect {
+                        x: cx,
+                        y: area.y,
+                        width: 2,
+                        height: 1,
+                    },
+                ));
+            }
+            if parts.trail {
+                spans.push(Span::styled(" ", style));
+            }
+            self.areas.tab_rects.push((
+                i,
+                Rect {
+                    x: tab_x,
+                    y: area.y,
+                    width: tab_w,
+                    height: 1,
+                },
+            ));
+            x_used = x_used.saturating_add(w);
         }
-        self.areas.plus = Some(Rect {
-            x,
-            y: area.y,
-            width: 3,
-            height: 1,
-        });
-        spans.push(Span::styled(" + ", self.theme.purple()));
+        if x_used.saturating_add(3) <= avail {
+            let px = area
+                .x
+                .saturating_add(u16::try_from(x_used).unwrap_or(u16::MAX));
+            self.areas.plus = Some(Rect {
+                x: px,
+                y: area.y,
+                width: 3,
+                height: 1,
+            });
+            spans.push(Span::styled(" + ", self.theme.purple()));
+        }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -2038,5 +2390,310 @@ mod tests {
         assert_eq!(app.home_selected, 0, "wraps over deduped len 2");
         app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.home_selected, 1);
+    }
+
+    // ---- tab bar -----------------------------------------------------------
+
+    fn app_with_titles(titles: &[&str]) -> App {
+        let mut app = App::new(test_cfg(), 0);
+        app.tabs.tabs[0].title = titles[0].into();
+        for t in &titles[1..] {
+            let mut tab = Tab::home();
+            tab.title = (*t).into();
+            app.tabs.push(tab);
+        }
+        app
+    }
+
+    fn draw_app(app: &mut App, w: u16, h: u16) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+    }
+
+    fn tab_titles(app: &App) -> Vec<String> {
+        app.tabs.tabs.iter().map(|t| t.title.clone()).collect()
+    }
+
+    #[test]
+    fn tabbar_overflow_shows_active_last_and_no_offscreen_rects() {
+        // 40 cols -> margin 1, tab area 39 wide. Each 10-char closable tab
+        // is 14 wide; from the left only 2 fit, so the window must shift
+        // to make the active (4th) tab the last visible one.
+        let mut app = app_with_titles(&["aaaaaaaaaa", "aaaaaaaaaa", "aaaaaaaaaa", "aaaaaaaaaa"]);
+        assert_eq!(app.tabs.active, 3);
+        draw_app(&mut app, 40, 10);
+        let visible: Vec<usize> = app.areas.tab_rects.iter().map(|(i, _)| *i).collect();
+        assert_eq!(visible, vec![2, 3], "active tab visible last");
+        for (_, r) in &app.areas.tab_rects {
+            assert!(r.x + r.width <= 40, "rect {r:?} off-screen");
+        }
+        for (_, r) in &app.areas.tab_close_rects {
+            assert!(r.x + r.width <= 40, "close rect {r:?} off-screen");
+        }
+        // Close rects only for the visible closable tabs.
+        let closes: Vec<usize> = app.areas.tab_close_rects.iter().map(|(i, _)| *i).collect();
+        assert_eq!(closes, vec![2, 3]);
+        // 28 used + 3 for '+' fits in 39.
+        let plus = app.areas.plus.expect("plus fits");
+        assert!(plus.x + plus.width <= 40);
+
+        // Wider tabs (15-char titles -> 19 wide): two fill 38 of 39, so
+        // '+' no longer fits and must be absent.
+        let mut app = app_with_titles(&["bbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbb"]);
+        draw_app(&mut app, 40, 10);
+        let visible: Vec<usize> = app.areas.tab_rects.iter().map(|(i, _)| *i).collect();
+        assert_eq!(visible, vec![1, 2]);
+        assert_eq!(app.areas.plus, None, "plus off-screen -> None");
+    }
+
+    #[test]
+    fn tabbar_first_tab_truncated_when_nothing_fits() {
+        // Even the active (only shifted-in) tab exceeds the width:
+        // truncate its label to fit instead of dropping everything.
+        let mut app = app_with_titles(&["aaaaaaaaaa", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]);
+        app.tabs.active = 1;
+        draw_app(&mut app, 12, 10);
+        assert_eq!(app.areas.tab_rects.len(), 1);
+        assert_eq!(app.areas.tab_rects[0].0, 1);
+        assert!(app.areas.tab_rects[0].1.x + app.areas.tab_rects[0].1.width <= 12);
+        assert!(app.areas.plus.is_none() || app.areas.plus.is_some_and(|r| r.x + r.width <= 12));
+    }
+
+    #[test]
+    fn close_button_click_closes_that_tab() {
+        let mut app = app_with_titles(&["alpha", "beta", "gamma"]);
+        draw_app(&mut app, 80, 10);
+        let (idx, rect) = app
+            .areas
+            .tab_close_rects
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .copied()
+            .expect("tab 0 has a close rect");
+        assert_eq!(idx, 0);
+        // Click the × cell itself (second column of the " ×" rect).
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 1,
+            rect.y,
+        ));
+        assert_eq!(tab_titles(&app), vec!["beta", "gamma"]);
+        assert_eq!(
+            app.tabs.active_tab().title,
+            "gamma",
+            "active shifts-left tab stays"
+        );
+    }
+
+    #[test]
+    fn middle_click_closes_tab_but_not_pinned() {
+        let mut app = app_with_titles(&["pin", "mid", "last"]);
+        app.tabs.tabs[0].pinned = true;
+        draw_app(&mut app, 80, 10);
+        // Pinned: no × rect, and middle-click only raises a notice.
+        assert!(
+            !app.areas.tab_close_rects.iter().any(|(i, _)| *i == 0),
+            "pinned tab has no close button"
+        );
+        let pin_rect = app.areas.tab_rects.iter().find(|(i, _)| *i == 0).unwrap().1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            pin_rect.x + 2,
+            pin_rect.y,
+        ));
+        assert_eq!(app.tabs.tabs.len(), 3, "pinned tab stays");
+        assert_eq!(app.notice.as_deref(), Some("pinned or last tab stays open"));
+        // Unpinned tab: middle-click anywhere on the label closes it.
+        let mid_rect = app.areas.tab_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            mid_rect.x + 1,
+            mid_rect.y,
+        ));
+        assert_eq!(tab_titles(&app), vec!["pin", "last"]);
+    }
+
+    #[test]
+    fn single_tab_has_no_close_button() {
+        let mut app = app_with_titles(&["only"]);
+        draw_app(&mut app, 80, 10);
+        assert!(app.areas.tab_close_rects.is_empty());
+        assert_eq!(app.areas.tab_rects.len(), 1);
+    }
+
+    #[test]
+    fn wide_char_title_rects_use_display_width() {
+        // "日本語日本語" is 6 chars but 12 display columns; a chars-count
+        // width (10) would put tab 3's rect 6 columns too far left.
+        let mut app = app_with_titles(&["aa", "日本語日本語", "cc"]);
+        draw_app(&mut app, 80, 10);
+        let rects: Vec<(usize, Rect)> = app.areas.tab_rects.clone();
+        assert_eq!(rects[0].1.width, 6, "aa + padding + close");
+        assert_eq!(rects[1].1.width, 16, "12 wide title + padding + close");
+        assert_eq!(rects[1].1.x + rects[1].1.width, rects[2].1.x);
+        // Click the right half of the wide tab's title (past its midpoint,
+        // left of the × at offset 13): activates it, not tab 3. With a
+        // chars-count width this x would land in tab 3's logical rect.
+        let r = rects[1].1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            r.x + 10,
+            r.y,
+        ));
+        assert_eq!(app.tabs.active, 1);
+        let r2 = rects[2].1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            r2.x + 2,
+            r2.y,
+        ));
+        assert_eq!(app.tabs.active, 2);
+    }
+
+    #[test]
+    fn long_title_truncated_to_24_cols() {
+        let mut app = app_with_titles(&["x".repeat(100).as_str(), "y"]);
+        draw_app(&mut app, 80, 10);
+        // 1 lead + 24 title + 2 close + 1 trail.
+        assert_eq!(app.areas.tab_rects[0].1.width, 28);
+    }
+
+    #[test]
+    fn right_click_dispatch_acts_on_clicked_tab_not_active() {
+        let mut app = app_with_titles(&["alpha", "beta", "gamma"]);
+        app.tabs.active = 0;
+        draw_app(&mut app, 80, 10);
+        let r = app.areas.tab_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            r.x + 2,
+            r.y,
+        ));
+        assert_eq!(app.context_tab, Some(1));
+        assert!(matches!(
+            app.overlay,
+            Overlay::Context {
+                spot: Spot::Tab,
+                ..
+            }
+        ));
+        let _ = app.dispatch("CloseTab");
+        assert_eq!(tab_titles(&app), vec!["alpha", "gamma"], "B closed, not A");
+        assert_eq!(app.tabs.active, 0);
+        assert_eq!(app.context_tab, None, "dispatch clears the target");
+    }
+
+    #[test]
+    fn right_click_rename_targets_clicked_tab_and_caps_title() {
+        let mut app = app_with_titles(&["alpha", "beta", "gamma"]);
+        app.tabs.active = 0;
+        draw_app(&mut app, 80, 10);
+        let r = app.areas.tab_rects.iter().find(|(i, _)| *i == 2).unwrap().1;
+        app.on_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Right),
+            r.x + 2,
+            r.y,
+        ));
+        assert_eq!(app.context_tab, Some(2));
+        app.composer = "n".repeat(80);
+        let _ = app.dispatch("RenameTab");
+        assert_eq!(app.tabs.tabs[0].title, "alpha", "active tab untouched");
+        assert_eq!(
+            app.tabs.tabs[2].title.chars().count(),
+            64,
+            "capped at 64 chars"
+        );
+        assert!(app.composer.is_empty());
+        assert_eq!(app.context_tab, None);
+    }
+
+    type ProjectCase = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        bool,
+    );
+
+    #[test]
+    fn same_project_paths_table() {
+        let p = Path::new;
+        let cases: Vec<ProjectCase> = vec![
+            // exact
+            ("/work/app", "/work/app", None, None, true),
+            // trailing slash
+            ("/work/app/", "/work/app", None, None, true),
+            ("/work/app", "/work/app/", None, None, true),
+            // session in a subdir of the same repo (equal git roots)
+            (
+                "/work/app/src",
+                "/work/app",
+                Some("/work/app"),
+                Some("/work/app"),
+                true,
+            ),
+            // cwd in a subdir of the session's repo
+            (
+                "/work/app",
+                "/work/app/src/deep",
+                Some("/work/app"),
+                Some("/work/app"),
+                true,
+            ),
+            // no git roots: direct subdir relations count
+            ("/work/app", "/work/app/src", None, None, true),
+            ("/work/app/src", "/work/app", None, None, true),
+            // session repo under the cwd's git root
+            (
+                "/work/app/packages/x",
+                "/work/app",
+                None,
+                Some("/work/app"),
+                true,
+            ),
+            // cwd under the session repo's git root
+            (
+                "/work/app",
+                "/work/app/src/deep",
+                Some("/work/app"),
+                None,
+                true,
+            ),
+            // different repos
+            (
+                "/work/other",
+                "/work/app",
+                Some("/work/other"),
+                Some("/work/app"),
+                false,
+            ),
+            // string prefix that is NOT a path-component prefix
+            ("/work/apple", "/work/app", None, None, false),
+            ("/work/app", "/work/apple", None, None, false),
+            (
+                "/work/apple",
+                "/work/app",
+                Some("/work/apple"),
+                Some("/work/app"),
+                false,
+            ),
+            // unrelated paths
+            ("/elsewhere/x", "/work/app", None, None, false),
+        ];
+        for (repo, dir, rr, dr, want) in cases {
+            assert_eq!(
+                same_project_paths(p(repo), p(dir), rr.map(p), dr.map(p)),
+                want,
+                "repo={repo} dir={dir} rr={rr:?} dr={dr:?}"
+            );
+        }
+        // None / empty repo never matches.
+        assert!(!same_project(None, p("/work/app")));
+        assert!(!same_project(Some(""), p("/work/app")));
+        // Exact match through the fs-wiring wrapper.
+        let cwd = std::env::current_dir().unwrap();
+        assert!(same_project(Some(&cwd.to_string_lossy()), &cwd));
     }
 }
