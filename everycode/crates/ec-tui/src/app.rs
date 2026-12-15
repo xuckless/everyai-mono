@@ -1866,6 +1866,24 @@ impl App {
                 };
             }
             Overlay::Picker(mut picker, kind) => {
+                // Space after an exact command name hands off to the
+                // composer with the command + space, so arguments can be
+                // typed ("/harness codex") instead of being swallowed by
+                // the picker filter.
+                if kind == PickerKind::Command
+                    && matches!(key.code, KeyCode::Char(' '))
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    let q = picker.input.trim();
+                    let exact = !q.is_empty()
+                        && !q.chars().any(|c| c.is_whitespace())
+                        && picker.items.iter().any(|it| it.value == format!("/{q}"));
+                    if exact {
+                        self.trigger_restore = None;
+                        self.composer.set_text(&format!("/{q} "));
+                        return None;
+                    }
+                }
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => {
@@ -4676,5 +4694,26 @@ mod tests {
             }
             _ => panic!("picker stays open on hover"),
         }
+    }
+
+    #[test]
+    fn command_space_hands_off_to_composer_for_args() {
+        let mut app = App::new(test_cfg(), 0);
+        for c in "/harness".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            app.overlay,
+            Overlay::Picker(_, PickerKind::Command)
+        ));
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None), "picker hands off");
+        assert_eq!(app.composer.text(), "/harness ");
+        // Typing the argument and Enter now reaches handle_slash intact.
+        for c in "codex".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.cfg.harness, HarnessId::Codex);
     }
 }

@@ -211,17 +211,33 @@ pub fn map_mode(want: &str, advertised: &[String]) -> Option<String> {
     };
     match want {
         "plan" => first_contains("plan"),
-        "auto-edit" => first_contains("accept"),
-        "ask" => first_contains("default").or_else(|| {
-            advertised
-                .iter()
-                .zip(&lower)
-                .find(|(_, l)| !l.contains("plan"))
-                .map(|(a, _)| a.clone())
-        }),
-        "full-auto" => first_contains("bypass").or_else(|| advertised.last().cloned()),
+        "auto-edit" => first_contains("accept").or_else(|| first_contains("build")),
+        "ask" => first_contains("default")
+            .or_else(|| first_contains("build"))
+            .or_else(|| {
+                advertised
+                    .iter()
+                    .zip(&lower)
+                    .find(|(_, l)| !l.contains("plan"))
+                    .map(|(a, _)| a.clone())
+            }),
+        "full-auto" => first_contains("bypass")
+            .or_else(|| first_contains("build"))
+            .or_else(|| advertised.last().cloned()),
         _ => None,
     }
+}
+
+/// The mode id to actually send, if any. Agents that advertise no modes
+/// (opencode's session/new omits them) reject unknown ids (`mode not
+/// found: ask`), so: empty list → only the near-universal "plan" is
+/// sent; non-empty list with no rule match → send nothing (the agent
+/// keeps its default) instead of an id guaranteed to error.
+fn mapped_mode_id(mode: Mode, advertised: &[String]) -> Option<String> {
+    if advertised.is_empty() {
+        return (mode == Mode::Plan).then(|| "plan".to_owned());
+    }
+    map_mode(mode.as_str(), advertised)
 }
 
 /// Pick the config-option value for an effort: exact, else "high" if offered,
@@ -502,9 +518,9 @@ impl AcpAdapter {
                 "set_model",
             );
         }
-        if let Some(md) = self.pending_mode.take() {
-            let mode_id =
-                map_mode(md.as_str(), &self.modes).unwrap_or_else(|| md.as_str().to_owned());
+        if let Some(md) = self.pending_mode.take()
+            && let Some(mode_id) = mapped_mode_id(md, &self.modes)
+        {
             let _ = self.call(
                 "session/set_mode",
                 json!({"sessionId":sid,"modeId":mode_id}),
@@ -717,14 +733,23 @@ impl HarnessAdapter for AcpAdapter {
                 .as_ref()
                 .map(|s| s.0.clone())
                 .unwrap_or_default();
-            // No advertised list (or no rule match) → send our own id, as before.
-            let mode_id =
-                map_mode(mode.as_str(), &self.modes).unwrap_or_else(|| mode.as_str().to_owned());
-            self.call(
-                "session/set_mode",
-                json!({"sessionId":sid,"modeId":mode_id}),
-                "set_mode",
-            )?;
+            match mapped_mode_id(mode, &self.modes) {
+                Some(mode_id) => {
+                    self.call(
+                        "session/set_mode",
+                        json!({"sessionId":sid,"modeId":mode_id}),
+                        "set_mode",
+                    )?;
+                }
+                None => {
+                    self.notices.push(HarnessEvent::Notice {
+                        message: format!(
+                            "mode {} not advertised by this agent — keeping its default",
+                            mode.as_str()
+                        ),
+                    });
+                }
+            }
         } else {
             self.pending_mode = Some(mode);
         }
@@ -1163,6 +1188,20 @@ for line in sys.stdin:
         // No rule match → None (caller sends the original id).
         let only_plan = vec!["plan".to_string()];
         assert_eq!(map_mode("auto-edit", &only_plan), None);
+        // OpenCode-style advertised set: build/plan fallbacks.
+        let oc: Vec<String> = ["build", "plan"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(map_mode("ask", &oc).as_deref(), Some("build"));
+        assert_eq!(map_mode("auto-edit", &oc).as_deref(), Some("build"));
+        assert_eq!(map_mode("full-auto", &oc).as_deref(), Some("build"));
+        // mapped_mode_id: empty advertisement → only "plan" is sent
+        // (opencode session/new omits modes; sending "ask" errors there).
+        assert_eq!(mapped_mode_id(Mode::Plan, &[]).as_deref(), Some("plan"));
+        assert_eq!(mapped_mode_id(Mode::Ask, &[]), None);
+        assert_eq!(
+            mapped_mode_id(Mode::AutoEdit, &oc).as_deref(),
+            Some("build")
+        );
+        assert_eq!(mapped_mode_id(Mode::AutoEdit, &only_plan), None);
         assert_eq!(map_mode("ask", &only_plan), None);
         assert_eq!(map_mode("ask", &[]), None);
     }
