@@ -23,13 +23,66 @@ pub struct SessionSummary {
 /// Read every recognizable session under `home` (`~/.claude/projects`,
 /// `~/.codex/sessions`, `~/.local/share/opencode/storage/session`,
 /// `~/.gemini/antigravity-cli/brain`). Missing trees yield no sessions.
+/// JSONL transcripts are read edge-bounded (head for the title, tail for
+/// recent turns) — real homes hold gigabytes of transcripts, and a full
+/// parse takes minutes.
 pub fn read_sessions(home: &Path) -> Vec<SessionSummary> {
+    transcript_files(home)
+        .iter()
+        .filter_map(|(h, p)| parse_file(*h, home, p))
+        .collect()
+}
+
+/// The `limit` most recently modified sessions, newest first — for lists
+/// that only show recents (TUI home), where parsing every transcript
+/// would stall startup.
+pub fn read_sessions_recent(home: &Path, limit: usize) -> Vec<SessionSummary> {
+    let mut files = transcript_files(home);
+    files.sort_by_key(|a| std::cmp::Reverse(modified(&a.1)));
+    files.truncate(limit);
+    files
+        .iter()
+        .filter_map(|(h, p)| parse_file(*h, home, p))
+        .collect()
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+fn transcript_files(home: &Path) -> Vec<(HarnessId, PathBuf)> {
     let mut out = Vec::new();
-    out.extend(read_claude(home));
-    out.extend(read_codex(home));
-    out.extend(read_opencode(home));
-    out.extend(read_antigravity(home));
+    for p in walk_files(&home.join(".claude").join("projects"), "jsonl") {
+        out.push((HarnessId::Claude, p));
+    }
+    for p in walk_files(&home.join(".codex").join("sessions"), "jsonl") {
+        out.push((HarnessId::Codex, p));
+    }
+    let oc = home.join(".local/share/opencode/storage/session");
+    for p in walk_files(&oc, "json") {
+        out.push((HarnessId::OpenCode, p));
+    }
+    for p in walk_files(&home.join(".gemini/antigravity-cli/brain"), "jsonl") {
+        if p.file_name()
+            .map(|n| n == "transcript.jsonl")
+            .unwrap_or(false)
+        {
+            out.push((HarnessId::Antigravity, p));
+        }
+    }
     out
+}
+
+fn parse_file(harness: HarnessId, home: &Path, path: &Path) -> Option<SessionSummary> {
+    match harness {
+        HarnessId::Claude => parse_claude(path),
+        HarnessId::Codex => parse_codex(path),
+        HarnessId::OpenCode => parse_opencode(path),
+        HarnessId::Antigravity => parse_antigravity(home, path),
+        HarnessId::Acp => None,
+    }
 }
 
 /// Case-insensitive substring search over title + turns + repo.
@@ -225,14 +278,40 @@ fn generic_turn(v: &Value) -> Option<(bool, String)> {
     Some((is_user_role(&role), text))
 }
 
+/// Bytes read from each end of a transcript. Title/session facts live at
+/// the head, the last 8 turns at the tail; partial lines at the cut
+/// points simply fail to parse and are skipped.
+const EDGE_CAP: u64 = 64 * 1024;
+
+fn read_edges(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= EDGE_CAP * 2 {
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        return Some(s);
+    }
+    let mut head = vec![0u8; EDGE_CAP as usize];
+    f.read_exact(&mut head).ok()?;
+    f.seek(SeekFrom::Start(len - EDGE_CAP)).ok()?;
+    let mut tail = vec![0u8; EDGE_CAP as usize];
+    f.read_exact(&mut tail).ok()?;
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
 fn read_jsonl(path: &Path) -> Vec<Value> {
-    match fs::read_to_string(path) {
-        Ok(text) => text
+    match read_edges(path) {
+        Some(text) => text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect(),
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     }
 }
 
@@ -260,105 +339,91 @@ fn walk_files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------
 // Claude: ~/.claude/projects/<slug>/*.jsonl
 
-fn read_claude(home: &Path) -> Vec<SessionSummary> {
-    let base = home.join(".claude").join("projects");
-    let mut out = Vec::new();
-    for path in walk_files(&base, "jsonl") {
-        let mut acc = Acc::default();
-        for line in read_jsonl(&path) {
-            Acc::set_once(
-                &mut acc.session_id,
-                str_field(&line, &["sessionId", "session_id"]),
-            );
-            Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
-            Acc::set_once(&mut acc.repo, str_field(&line, &["cwd"]));
-            if line.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            if let Some((is_user, text)) = generic_turn(&line) {
-                // Only real conversation lines carry turns.
-                if line.get("message").is_some()
-                    || matches!(
-                        line.get("type").and_then(Value::as_str),
-                        Some("user" | "assistant")
-                    )
-                {
-                    acc.push(is_user, &text);
-                }
-            }
+fn parse_claude(path: &Path) -> Option<SessionSummary> {
+    let mut acc = Acc::default();
+    for line in read_jsonl(path) {
+        Acc::set_once(
+            &mut acc.session_id,
+            str_field(&line, &["sessionId", "session_id"]),
+        );
+        Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
+        Acc::set_once(&mut acc.repo, str_field(&line, &["cwd"]));
+        if line.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
         }
-        if let Some(s) = acc.finish(HarnessId::Claude, path) {
-            out.push(s);
+        if let Some((is_user, text)) = generic_turn(&line) {
+            // Only real conversation lines carry turns.
+            if line.get("message").is_some()
+                || matches!(
+                    line.get("type").and_then(Value::as_str),
+                    Some("user" | "assistant")
+                )
+            {
+                acc.push(is_user, &text);
+            }
         }
     }
-    out
+    acc.finish(HarnessId::Claude, path.to_path_buf())
 }
 
 // ---------------------------------------------------------------------------
 // Codex: ~/.codex/sessions/**/*.jsonl
 
-fn read_codex(home: &Path) -> Vec<SessionSummary> {
-    let base = home.join(".codex").join("sessions");
-    let mut out = Vec::new();
-    for path in walk_files(&base, "jsonl") {
-        let mut acc = Acc::default();
-        // response_item and event_msg mirror the same turns; collect
-        // separately and prefer response_item to avoid duplicates.
-        let mut from_items: Vec<(bool, String)> = Vec::new();
-        let mut from_events: Vec<(bool, String)> = Vec::new();
-        for line in read_jsonl(&path) {
-            Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
-            let Some(payload) = line.get("payload") else {
-                continue;
-            };
-            match line.get("type").and_then(Value::as_str) {
-                Some("session_meta") => {
-                    Acc::set_once(
-                        &mut acc.session_id,
-                        str_field(payload, &["id", "session_id"]),
-                    );
-                    Acc::set_once(&mut acc.repo, str_field(payload, &["cwd"]));
-                }
-                Some("response_item")
-                    if payload.get("type").and_then(Value::as_str) == Some("message") =>
-                {
-                    let role = str_field(payload, &["role"]).unwrap_or_default();
-                    if let Some(content) = payload.get("content") {
-                        let text = content_texts(content).join("\n");
-                        if !clean(&text).is_empty() {
-                            from_items.push((is_user_role(&role), text));
-                        }
-                    }
-                }
-                Some("event_msg") => {
-                    let kind = str_field(payload, &["type"]).unwrap_or_default();
-                    let is_user = match kind.as_str() {
-                        "user_message" => Some(true),
-                        "agent_message" => Some(false),
-                        _ => None,
-                    };
-                    if let Some(is_user) = is_user
-                        && let Some(text) = str_field(payload, &["message", "text"])
-                    {
-                        from_events.push((is_user, text));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let chosen = if from_items.is_empty() {
-            from_events
-        } else {
-            from_items
+fn parse_codex(path: &Path) -> Option<SessionSummary> {
+    let mut acc = Acc::default();
+    // response_item and event_msg mirror the same turns; collect
+    // separately and prefer response_item to avoid duplicates.
+    let mut from_items: Vec<(bool, String)> = Vec::new();
+    let mut from_events: Vec<(bool, String)> = Vec::new();
+    for line in read_jsonl(path) {
+        Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
+        let Some(payload) = line.get("payload") else {
+            continue;
         };
-        for (is_user, text) in chosen {
-            acc.push(is_user, &text);
-        }
-        if let Some(s) = acc.finish(HarnessId::Codex, path) {
-            out.push(s);
+        match line.get("type").and_then(Value::as_str) {
+            Some("session_meta") => {
+                Acc::set_once(
+                    &mut acc.session_id,
+                    str_field(payload, &["id", "session_id"]),
+                );
+                Acc::set_once(&mut acc.repo, str_field(payload, &["cwd"]));
+            }
+            Some("response_item")
+                if payload.get("type").and_then(Value::as_str) == Some("message") =>
+            {
+                let role = str_field(payload, &["role"]).unwrap_or_default();
+                if let Some(content) = payload.get("content") {
+                    let text = content_texts(content).join("\n");
+                    if !clean(&text).is_empty() {
+                        from_items.push((is_user_role(&role), text));
+                    }
+                }
+            }
+            Some("event_msg") => {
+                let kind = str_field(payload, &["type"]).unwrap_or_default();
+                let is_user = match kind.as_str() {
+                    "user_message" => Some(true),
+                    "agent_message" => Some(false),
+                    _ => None,
+                };
+                if let Some(is_user) = is_user
+                    && let Some(text) = str_field(payload, &["message", "text"])
+                {
+                    from_events.push((is_user, text));
+                }
+            }
+            _ => {}
         }
     }
-    out
+    let chosen = if from_items.is_empty() {
+        from_events
+    } else {
+        from_items
+    };
+    for (is_user, text) in chosen {
+        acc.push(is_user, &text);
+    }
+    acc.finish(HarnessId::Codex, path.to_path_buf())
 }
 
 // ---------------------------------------------------------------------------
@@ -366,26 +431,14 @@ fn read_codex(home: &Path) -> Vec<SessionSummary> {
 // (an `opencode.db` may also sit alongside; unreadable without sqlite,
 // so JSON storage is what we scan — absence is tolerated.)
 
-fn read_opencode(home: &Path) -> Vec<SessionSummary> {
-    let base = home
-        .join(".local")
-        .join("share")
-        .join("opencode")
-        .join("storage")
-        .join("session");
-    let mut out = Vec::new();
-    for path in walk_files(&base, "json") {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(s) = opencode_session(&value, &path) {
-            out.push(s);
-        }
+fn parse_opencode(path: &Path) -> Option<SessionSummary> {
+    // Single JSON document: whole-file parse, but skip pathological sizes.
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 8 * 1024 * 1024 {
+        return None;
     }
-    out
+    let text = fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    opencode_session(&value, path)
 }
 
 fn opencode_session(v: &Value, path: &Path) -> Option<SessionSummary> {
@@ -437,44 +490,31 @@ fn opencode_session(v: &Value, path: &Path) -> Option<SessionSummary> {
 // ---------------------------------------------------------------------------
 // Antigravity: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
 
-fn read_antigravity(home: &Path) -> Vec<SessionSummary> {
+fn parse_antigravity(home: &Path, path: &Path) -> Option<SessionSummary> {
     let brain = home.join(".gemini").join("antigravity-cli").join("brain");
-    let mut out = Vec::new();
-    for path in walk_files(&brain, "jsonl") {
-        if path
-            .file_name()
-            .map(|n| n != "transcript.jsonl")
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        let mut acc = Acc::default();
-        // brain/<session-id>/… — the component after `brain`.
-        if let Some(id) = brain_session_id(&brain, &path) {
-            acc.session_id = Some(id);
-        }
-        for line in read_jsonl(&path) {
-            Acc::set_once(
-                &mut acc.timestamp,
-                str_field(&line, &["timestamp", "time", "created_at"]),
-            );
-            Acc::set_once(
-                &mut acc.repo,
-                str_field(&line, &["cwd", "repo", "workspace"]),
-            );
-            Acc::set_once(
-                &mut acc.session_id,
-                str_field(&line, &["sessionId", "session_id", "id"]),
-            );
-            if let Some((is_user, text)) = generic_turn(&line) {
-                acc.push(is_user, &text);
-            }
-        }
-        if let Some(s) = acc.finish(HarnessId::Antigravity, path) {
-            out.push(s);
+    let mut acc = Acc::default();
+    // brain/<session-id>/… — the component after `brain`.
+    if let Some(id) = brain_session_id(&brain, path) {
+        acc.session_id = Some(id);
+    }
+    for line in read_jsonl(path) {
+        Acc::set_once(
+            &mut acc.timestamp,
+            str_field(&line, &["timestamp", "time", "created_at"]),
+        );
+        Acc::set_once(
+            &mut acc.repo,
+            str_field(&line, &["cwd", "repo", "workspace"]),
+        );
+        Acc::set_once(
+            &mut acc.session_id,
+            str_field(&line, &["sessionId", "session_id", "id"]),
+        );
+        if let Some((is_user, text)) = generic_turn(&line) {
+            acc.push(is_user, &text);
         }
     }
-    out
+    acc.finish(HarnessId::Antigravity, path.to_path_buf())
 }
 
 fn brain_session_id(brain: &Path, path: &Path) -> Option<String> {
@@ -563,6 +603,31 @@ mod tests {
         assert_eq!(oc.session_id, "oc-9");
         assert_eq!(oc.repo.as_deref(), Some("/work/web"));
         assert_eq!(oc.title, "Bump dependencies");
+    }
+
+    #[test]
+    fn recent_limit_and_edge_reads() {
+        let home = fixture_home("recall-recent");
+        let two = read_sessions_recent(&home, 2);
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert_eq!(read_sessions_recent(&home, 0).len(), 0);
+
+        // A transcript far larger than the edge cap: title comes from the
+        // head, the last turn from the tail, the middle is never read.
+        let home = crate::test_support::temp_dir("recall-edges").join("home");
+        let filler = "{\"type\":\"assistant\",\"sessionId\":\"big\",\"message\":{\"role\":\"assistant\",\"content\":\"filler filler filler\"}}\n"
+            .repeat(4000);
+        let text = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"big\",\"message\":{{\"role\":\"user\",\"content\":\"Head title question\"}}}}\n{filler}{{\"type\":\"user\",\"sessionId\":\"big\",\"message\":{{\"role\":\"user\",\"content\":\"Tail question?\"}}}}\n"
+        );
+        write(&home.join(".claude/projects/-r/big.jsonl"), &text);
+        let sessions = read_sessions(&home);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Head title question");
+        assert_eq!(
+            sessions[0].recent_turns.last().map(String::as_str),
+            Some("Tail question?")
+        );
     }
 
     #[test]

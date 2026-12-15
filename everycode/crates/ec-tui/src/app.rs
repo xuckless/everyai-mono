@@ -182,7 +182,7 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "everyai-mono".to_string());
         let branch = git_branch(&cfg.cwd);
-        let recent = ec_context::read_sessions(&home_dir());
+        let recent = ec_context::read_sessions_recent(&home_dir(), 60);
         Self {
             cfg,
             theme: Theme::detect(),
@@ -364,7 +364,7 @@ impl App {
     }
 
     fn open_recall_picker(&mut self, query: &str) {
-        let all = ec_context::read_sessions(&home_dir());
+        let all = ec_context::read_sessions_recent(&home_dir(), 200);
         self.recall_cache = ec_context::search_sessions(&all, query, None);
         let items = self
             .recall_cache
