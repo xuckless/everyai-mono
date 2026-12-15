@@ -30,6 +30,9 @@ pub struct ClaudeAdapter {
     native_id: Option<String>,
     /// Last `SessionStarted` id already emitted (dedupe across lines).
     emitted_started: Option<String>,
+    /// Message ids whose text/thinking already streamed as deltas; their
+    /// later `assistant` line repeats the same blocks and is suppressed.
+    streamed_msgs: std::collections::HashSet<String>,
     /// Set effort/model/mode changed after a spawn started running.
     notices: Vec<HarnessEvent>,
     stopped_by_error: bool,
@@ -44,6 +47,7 @@ impl ClaudeAdapter {
             proc: None,
             native_id: None,
             emitted_started: None,
+            streamed_msgs: std::collections::HashSet::new(),
             notices: Vec::new(),
             stopped_by_error: false,
             started: false,
@@ -108,6 +112,41 @@ impl ClaudeAdapter {
                     .and_then(|c| c.resume.as_ref().map(|s| s.0.clone()))
             })
             .unwrap_or_else(|| "pending-claude".to_owned())
+    }
+
+    /// With `--include-partial-messages` every streamed block arrives
+    /// twice: once as `content_block_delta`s, once in the closing
+    /// `assistant` message (same `api_message_id` / `message.id`).
+    /// Record ids that streamed; drop the repeated text/thinking blocks
+    /// (tool_use still passes).
+    fn dedupe_streamed(&mut self, line: &str, events: &mut Vec<HarnessEvent>) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "stream_event" => {
+                let streamed = matches!(
+                    v.pointer("/event/delta/type").and_then(Value::as_str),
+                    Some("text_delta" | "thinking_delta")
+                );
+                if streamed && let Some(id) = v.get("api_message_id").and_then(Value::as_str) {
+                    self.streamed_msgs.insert(id.to_owned());
+                }
+            }
+            "assistant" => {
+                if let Some(id) = v.pointer("/message/id").and_then(Value::as_str)
+                    && self.streamed_msgs.contains(id)
+                {
+                    events.retain(|e| {
+                        !matches!(
+                            e,
+                            HarnessEvent::Text { .. } | HarnessEvent::Reasoning { .. }
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -357,7 +396,9 @@ impl HarnessAdapter for ClaudeAdapter {
             if let Some(id) = session_id_of(&line) {
                 self.native_id = Some(id);
             }
-            for ev in parse_line(&line) {
+            let mut events = parse_line(&line);
+            self.dedupe_streamed(&line, &mut events);
+            for ev in events {
                 if let HarnessEvent::SessionStarted { id } = &ev {
                     if self.emitted_started.as_deref() == Some(id.0.as_str()) {
                         continue;
@@ -427,6 +468,42 @@ mod tests {
             r#"{"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"hmm"}}}"#,
         );
         assert_eq!(th, vec![HarnessEvent::Reasoning { text: "hmm".into() }]);
+    }
+
+    #[test]
+    fn streamed_assistant_blocks_are_deduped() {
+        // Real capture shape (claude 2026-12): delta lines carry
+        // api_message_id; the closing assistant line repeats the text.
+        let mut a = ClaudeAdapter::new(None);
+        let delta = r#"{"type":"stream_event","api_message_id":"msg_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"pong"}}}"#;
+        let mut ev = parse_line(delta);
+        a.dedupe_streamed(delta, &mut ev);
+        assert_eq!(
+            ev,
+            vec![HarnessEvent::Text {
+                text: "pong".into()
+            }]
+        );
+
+        let assistant = r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"pong"},{"type":"tool_use","id":"t1","name":"Read"}]}}"#;
+        let mut ev = parse_line(assistant);
+        a.dedupe_streamed(assistant, &mut ev);
+        assert_eq!(
+            ev,
+            vec![HarnessEvent::ToolCall {
+                id: "t1".into(),
+                title: "Read".into(),
+                kind: "tool".into(),
+                status: "running".into(),
+            }],
+            "streamed text dropped from the repeat, tool_use kept"
+        );
+
+        // A message that never streamed (no partials) passes untouched.
+        let plain = r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"hi"}]}}"#;
+        let mut ev = parse_line(plain);
+        a.dedupe_streamed(plain, &mut ev);
+        assert_eq!(ev, vec![HarnessEvent::Text { text: "hi".into() }]);
     }
 
     #[test]

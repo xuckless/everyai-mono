@@ -99,7 +99,9 @@ pub fn parse_line(line: &str) -> Vec<HarnessEvent> {
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
                 let kind = s(item, "type");
-                if !kind.is_empty() && kind != "agentMessage" && kind != "reasoning" {
+                // Message items stream as deltas; only real tools surface here.
+                const MESSAGE_KINDS: &[&str] = &["agentMessage", "reasoning", "userMessage"];
+                if !kind.is_empty() && !MESSAGE_KINDS.contains(&kind.as_str()) {
                     let title = {
                         let cmd = item
                             .get("command")
@@ -234,6 +236,9 @@ pub struct CodexAdapter {
     notices: Vec<HarnessEvent>,
     /// Raw JSON-RPC id (stringified form is the map key) per approval.
     pending_approvals: HashMap<String, Value>,
+    /// Thread id whose `SessionStarted` was already emitted (the
+    /// `thread/started` notification and the `thread/start` result race).
+    emitted_started: Option<String>,
 }
 
 impl CodexAdapter {
@@ -255,6 +260,17 @@ impl CodexAdapter {
             queued_prompt: None,
             notices: Vec::new(),
             pending_approvals: HashMap::new(),
+            emitted_started: None,
+        }
+    }
+
+    /// Emit `SessionStarted` once per thread id.
+    fn push_started(&mut self, id: &str, out: &mut Vec<HarnessEvent>) {
+        if self.emitted_started.as_deref() != Some(id) {
+            self.emitted_started = Some(id.to_owned());
+            out.push(HarnessEvent::SessionStarted {
+                id: SessionId(id.to_owned()),
+            });
         }
     }
 
@@ -317,7 +333,7 @@ impl CodexAdapter {
             Some(tid) => {
                 self.thread_id = Some(tid.clone());
                 self.state = CodexState::Ready;
-                out.push(HarnessEvent::SessionStarted { id: SessionId(tid) });
+                self.push_started(&tid, out);
                 self.flush_prompt(out);
             }
             None => {
@@ -532,14 +548,17 @@ impl HarnessAdapter for CodexAdapter {
                 self.thread_id = Some(id.to_owned());
                 if self.state == CodexState::ThreadStarting {
                     self.state = CodexState::Ready;
-                    out.push(HarnessEvent::SessionStarted {
-                        id: SessionId(id.to_owned()),
-                    });
+                    self.push_started(id, &mut out);
                     self.flush_prompt(&mut out);
                     continue;
                 }
             }
-            out.extend(parse_line(line));
+            for ev in parse_line(line) {
+                match ev {
+                    HarnessEvent::SessionStarted { id } => self.push_started(&id.0, &mut out),
+                    other => out.push(other),
+                }
+            }
         }
         out
     }
@@ -652,6 +671,35 @@ mod tests {
     fn approval_policy_mapping() {
         assert_eq!(approval_policy(Mode::Ask), "on-request");
         assert_eq!(approval_policy(Mode::FullAuto), "never");
+    }
+
+    #[test]
+    fn message_items_are_not_tools_and_started_emits_once() {
+        for kind in ["userMessage", "agentMessage", "reasoning"] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"id":"i1","type":"{kind}"}}}}}}"#
+            );
+            assert!(
+                parse_line(&line).is_empty(),
+                "{kind} must not surface as a tool"
+            );
+        }
+        let mut a = CodexAdapter::new(Some("codex"));
+        let mut out = Vec::new();
+        a.push_started("t1", &mut out);
+        a.push_started("t1", &mut out);
+        a.push_started("t2", &mut out);
+        assert_eq!(
+            out,
+            vec![
+                HarnessEvent::SessionStarted {
+                    id: SessionId("t1".into())
+                },
+                HarnessEvent::SessionStarted {
+                    id: SessionId("t2".into())
+                },
+            ]
+        );
     }
 
     #[test]

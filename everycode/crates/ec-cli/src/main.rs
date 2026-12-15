@@ -531,10 +531,10 @@ fn cmd_headless(
         for event in adapter.poll_events() {
             match event {
                 HarnessEvent::Text { text } | HarnessEvent::Reasoning { text } => {
-                    println!("{text}")
+                    println!("{}", short(&text))
                 }
                 HarnessEvent::ToolCall { title, status, .. } => println!("tool {title} [{status}]"),
-                HarnessEvent::ToolResult { output, .. } => println!("{output}"),
+                HarnessEvent::ToolResult { output, .. } => println!("{}", short(&output)),
                 HarnessEvent::Usage(u) => println!(
                     "usage in={} out={} cached={} cost={}",
                     u.prompt_tokens,
@@ -550,7 +550,7 @@ fn cmd_headless(
                     done = true;
                 }
                 HarnessEvent::Error { message } => return Err(message),
-                HarnessEvent::Notice { message } => println!("{message}"),
+                HarnessEvent::Notice { message } => println!("{}", short(&message)),
                 HarnessEvent::SessionStarted { id } => {
                     println!("started {id}");
                     session_id = id;
@@ -566,6 +566,15 @@ fn cmd_headless(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// One-line cap for headless event printing (command lists, tool output).
+fn short(s: &str) -> String {
+    let mut out: String = s.chars().take(200).collect();
+    if s.chars().count() > 200 {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
