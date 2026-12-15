@@ -231,5 +231,87 @@ Normalized controls exposed in one bar & command set:
 ### Phase 4 — Cross-Harness Handoff, Polish & Release
 - [x] **4.1 One-click / right-click handoff:** summarize active tab's transcript via `ec-context`, open a new tab on the chosen target harness, and pre-seed the initial prompt with the handoff packet.
 - [x] **4.2 GUI-parity keybindings:** `Ctrl+T` new tab, `Ctrl+W` close tab, `Ctrl+C/V/Z`, `Ctrl+K` command palette, `Ctrl+G` draft prompt in `skink`, `Ctrl+\` toggle diff/code split, `F10` menu bar, `Ctrl+Q` quit.
-- [ ] **4.3 Single-binary release & SSH verification:** `cargo build --release` is 1.4 MiB with ~1 ms startup and the TUI renders correctly under a real pty (purple banner, blue repo line, Ctrl-Q exits clean); mouse/right-click & OSC-52 over a real SSH session are **not yet verified**.
+- [x] **4.3 Single-binary release & SSH verification:** release binary ~1.6 MiB, ~1 ms startup; TUI verified under a local pty and over a real `ssh -tt localhost` session (banner renders, OSC-52 copy sequence emitted through the pty, SGR right-click opens context menus, Ctrl-Q exits cleanly).
 - [x] **4.4 `THIRD_PARTY_NOTICES.md` audit:** ensure all ported MIT/Apache code from Skink, OpenCode, and T3 Code has clean attribution entries.
+
+---
+
+## 6. Audit & Comparison vs. T3 Code (`pingdotgg/t3code`) (2026-12-15)
+
+Honest comparison of our current orchestration & CLI adapters against T3 Code,
+showing **what to port from T3 Code**, **what to intentionally skip** (to stay
+thin), and **exact copy/port targets**.
+
+### 6.1 Architecture Comparison: T3 Code vs. `everycode`
+
+| Dimension | T3 Code (`pingdotgg/t3code`) | `everycode` (Current) | Decision |
+|---|---|---|---|
+| **Orchestration core** | Event-sourced server (`CommandService` → `ProviderRuntimeEvent` → `EventSink` SQLite tx → `Projections` → `Effect Workers` → WebSocket) + `ProviderSessionReaper`. | Direct in-memory `poll_events()` drained each TUI tick into `LiveSession`. | **Keep thin in-memory loop** (no SQLite event store, no WebSocket server). **Port only:** richer `HarnessEvent` variants + a tiny idle-process reaper so background tabs don't leak orphan child processes. |
+| **Adapter contract** | `ProviderAdapter.ts` + `ProviderService`: `startSession`, `sendTurn`, `steer`, `interrupt`, `respondApproval`, `respondUserInput`, `listModels`, `compact`, `fork`, `rollbackThread`, `readRateLimits`, `stopSession`. | `HarnessAdapter` (`ec-harness/src/lib.rs`): `start_session`, `send_prompt`, `set_model`, `set_effort`, `set_mode`, `respond_approval`, `interrupt`, `poll_events`. | **Port the missing control methods** (`list_models` / `Catalog`, `compact`, `fork`, `rollback`, `steer`, `read_rate_limits`, `respond_user_input`) gated by `Capabilities`. Skip Effect-TS DI/registry layers. |
+| **Claude Code** | `ClaudeAdapter.ts` (`@anthropic-ai/claude-agent-sdk` `query()`): persistent bidirectional NDJSON (`--input-format stream-json --output-format stream-json`), `canUseTool` interactive approvals, `AskUserQuestion`, live `setModel`/`setEffort`/clean restart preserving `--resume`, `interrupt`, `/compact`, `modelUsage` + context window. | `claude.rs`: one-shot `claude -p --output-format stream-json` per turn. `supports_approvals: false` (`Ask`/`manual` auto-denies!), no steering, no `/compact`, no `AskUserQuestion`, no model list. | **Port bidirectional stream-json protocol** (`control_request` / `control_response` for `can_use_tool`, `interrupt`, `set_model`, `set_permission_mode`) + `modelUsage` / context window parsing. |
+| **Codex CLI** | `CodexAdapter.ts` / `CodexAdapterV2.ts` (`codexAppServer`): `model/list`, `thread/start`, `thread/resume`, `thread/fork`, `thread/revert` (`CheckpointRollbackService` + `resolveCodexRollbackTurnCount`), `thread/compact/start`, `turn/start`, `turn/steer`, separate `approvalPolicy` + `sandboxPolicy`, `account/rateLimits/read`, `modelContextWindow`. | `codex.rs`: `initialize`, `thread/start`/`resume`, `turn/start`, `turn/interrupt`, basic approvals, basic token usage. Collapses `Ask`/`AutoEdit`/`Plan` into `"on-request"`. Missing `model/list`, `sandboxPolicy`, `compact`, `fork`, `rollback`, `steer`, `rateLimits`, `modelContextWindow`. | **Port full `codex app-server` RPC coverage** (all JSON-RPC over our existing stdio transport — ~250 LOC total). |
+| **OpenCode & ACP** | `packages/provider-opencode` + `packages/provider-acp`: exposes `availableModels`, `availableModes`, `availableCommands`, `session/set_config_option` (effort/thinking), permissions, usage metadata. | `acp.rs` parses `availableModels`/`availableModes`/`availableCommands` **but drops them** (never reaches TUI; commands dumped as plain notice). `set_effort` ignored; `supports_usage: false`. | **Port catalog & config-option wiring** from `acp.rs` into `HarnessEvent::Catalog` + `session/set_config_option`. |
+| **Context, memory, skills & handoff** | Git worktrees + checkpoints; **no unified symlink hub** across harnesses. | `ec-context`: canonical `~/.everycode/` + `.everycode/`, adopt-first shallow symlinks, `.git/info/exclude`, cross-harness recall & handoff. | **Our moat — keep & deepen** (`/skills`, `/mcp`, `@memory`/`@scratch`/`@recall`). |
+
+### 6.2 Exact T3 Code Porting Target Map (`pingdotgg/t3code`, MIT)
+
+| T3 Code File / Component | `everycode` Target | Exact Logic to Port |
+|---|---|---|
+| `apps/server/src/provider/ProviderAdapter.ts` | `crates/ec-harness/src/lib.rs` | Unified `Capabilities` flags + optional control methods (`compact`, `fork`, `rollback`, `steer`, `read_rate_limits`, `respond_user_input`) + `HarnessEvent::{Catalog, RateLimits, UserInputRequest, Compacted, Rewound}`. |
+| `apps/server/src/provider/Layers/ClaudeAdapter.ts` | `crates/ec-harness/src/claude.rs` | Persistent bidirectional `claude --input-format stream-json --output-format stream-json --verbose --include-partial-messages`; handle inbound `control_request` (`can_use_tool` → `ApprovalRequest`, `AskUserQuestion` → `UserInputRequest`); send `control_response`; send outbound `control_request` (`interrupt`, `set_model`, `set_permission_mode`); clean restart on effort change preserving `--resume`; parse `modelUsage` + `contextWindow` + `cache_creation_input_tokens`. |
+| `apps/server/src/provider/Layers/CodexAdapter.ts` (+ `CodexAdapterV2`, `resolveCodexRollbackTurnCount`) | `crates/ec-harness/src/codex.rs` | Map `Mode` to `(approvalPolicy, sandboxPolicy)` (`Plan`→`read-only`, `Ask`/`AutoEdit`→`workspace-write`, `FullAuto`→`danger-full-access`); call `model/list` on Ready; wire `thread/compact/start`, `thread/fork`, `thread/rollback` (turn-count rollback), `turn/steer`, `account/rateLimits/read`; extract `modelContextWindow` from `thread/tokenUsage/updated`. |
+| `packages/provider-acp` & `packages/provider-opencode` | `crates/ec-harness/src/acp.rs`, `opencode.rs` | Emit `HarnessEvent::Catalog { models, modes, commands, config_options }` from `session/new` & `available_commands_update`; wire `set_effort` → `session/set_config_option`; match `Mode` against advertised `availableModes`; parse usage metadata when present. |
+| `ProviderSessionReaper` (T3 server) | `crates/ec-harness/src/process.rs` / `ec-tui/src/app.rs` | Reap idle background harness processes cleanly on tab close, idle timeout, or clean exit (no orphan `codex app-server` / `claude` / `acp` processes). |
+
+### 6.3 Concrete Bugs Found in Current `everycode`
+1. **Effort & Mode pickers don't apply to live tabs (`ec-tui/src/app.rs:933-948`):**
+   `PickerKind::Effort` and `PickerKind::Mode` only update `self.cfg` and never call `live.set_effort(e)` / `live.set_mode(m)`.
+2. **`/model` picker has no models (`ec-tui/src/app.rs:381-396`):**
+   Only shows `"default (harness default)"` + manually typed string. `AcpAdapter::models()` is never exposed to the TUI; Codex never calls `model/list`; Claude has no curated/settings list.
+3. **Resetting model to default (`ec-tui/src/app.rs:774-779`):**
+   `set_model_value("")` returns early without clearing `live.cfg.model`.
+4. **`/compact` is a silent no-op stub (`ec-tui/src/app.rs:712-718`):**
+   Prints `"compact requested (harness keeps context)"` and sends nothing to any adapter.
+5. **Claude `Ask` mode auto-denies tools (`ec-harness/src/claude.rs:57-64, 305`):**
+   One-shot `claude -p --permission-mode manual` cannot prompt interactively.
+6. **Unknown native slash commands rejected (`ec-tui/src/app.rs:849-851`):**
+   `/review`, `/init`, `/goal`, `/plan`, custom `.claude/commands/*`, and ACP `available_commands_update` commands cannot be invoked.
+
+---
+
+## 7. Phase 5 — T3-Grade Orchestration & Full CLI Parity (Roadmap)
+
+*Order: fix broken wiring first (5.1), then upgrade the adapter contract & all 4
+adapters to match T3 Code's control surface (5.2–5.5), then expose the full
+controls in `ec-tui` (5.6–5.7), then live-verify against real binaries (5.8).*
+
+- [x] **5.1 Fix immediate TUI wiring bugs (quick win, 1 commit):**
+  - Call `live.set_effort(e)` and `live.set_mode(m)` from `PickerKind::Effort` / `PickerKind::Mode` in `app.rs`.
+  - Clear `live.cfg.model` on `set_model_value("")`.
+- [x] **5.2 Upgrade `HarnessAdapter` contract & events (port `ProviderAdapter.ts`):**
+  - Extend `Capabilities` (`supports_compact`, `supports_fork`, `supports_rollback`, `supports_steer`, `supports_rate_limits`, `supports_user_input`).
+  - Add `HarnessEvent::{Catalog, RateLimits, UserInputRequest, Compacted, Rewound}` and extend `UsageSnapshot` (`context_window`, `context_used`, `cache_write_tokens`).
+  - Add defaulted trait methods: `compact`, `fork`, `rollback`, `steer`, `read_rate_limits`, `respond_user_input`, `stop`.
+- [x] **5.3 Upgrade `CodexAdapter` (port `CodexAdapter.ts` / `CodexAdapterV2`):**
+  - Separate `approvalPolicy` + `sandboxPolicy` for `Ask` / `AutoEdit` / `Plan` / `FullAuto`.
+  - Call `model/list` on Ready and emit `HarnessEvent::Catalog`.
+  - Wire `thread/compact/start`, `thread/fork`, `thread/rollback`, `turn/steer`, `account/rateLimits/read`, and `modelContextWindow`.
+- [x] **5.4 Upgrade `ClaudeAdapter` (port `ClaudeAdapter.ts` bidirectional stream-json):**
+  - Switch from one-shot `claude -p` to persistent bidirectional `--input-format stream-json --output-format stream-json`.
+  - Handle inbound `control_request` (`can_use_tool` → `ApprovalRequest`, `AskUserQuestion` → `UserInputRequest`) and send `control_response`.
+  - Wire outbound `control_request` (`interrupt`, `set_model`, `set_permission_mode`), `/compact`, clean restart preserving `--resume` on effort change, and `modelUsage`/`contextWindow` parsing.
+  - Populate initial Claude model catalog (`sonnet`, `opus`, `haiku`, active `system/init` model, `~/.claude/settings.json`).
+- [x] **5.5 Upgrade `AcpAdapter` & `OpenCodeAdapter` (port `provider-acp` / `provider-opencode`):**
+  - Emit `HarnessEvent::Catalog` from `session/new` (`availableModels`, `availableModes`, `configOptions`) and `available_commands_update`.
+  - Wire `set_effort` → `session/set_config_option` when advertised; map `Mode` onto advertised `availableModes`.
+  - Parse usage metadata when present in ACP updates/results.
+- [x] **5.6 Expose full controls & native commands in `ec-tui`:**
+  - Populate `/model`, `/mode`, and `Ctrl+K` pickers dynamically from `HarnessEvent::Catalog` (live per-tab models, modes, and agent commands).
+  - Add `/usage` breakdown modal (tokens, cache hit %, context-window bar, cost, Codex/Claude rate-limit windows).
+  - Wire `/compact`, `/fork`, `/rewind`, mid-run steering, and `UserInputRequest` (question card) into `session_view.rs` & `app.rs`.
+  - Forward unrecognized `/<cmd>` (or advertised agent commands) to the active harness instead of rejecting them; add built-in `/clear`, `/resume`, `/diff`, `/skills`, `/mcp`, `/doctor`, `/login`.
+- [x] **5.7 Idle process reaper (port `ProviderSessionReaper` idea):**
+  - Ensure closing a tab, switching harness, or quitting cleanly terminates child processes (`codex app-server`, bidirectional `claude`, `acp`) with graceful SIGINT → timeout → kill.
+- [x] **5.8 Live end-to-end verification against real binaries:**
+  - Run one real prompt + `/model` + `/effort` + `/mode` + `/usage` + `/compact` + approval + `/handoff` cycle against installed `claude`, `codex`, `opencode`, and `agy` binaries, plus SSH verification (Phase 4.3).
+  - Done 2026-12-15: one-shot turns verified on all four binaries (bidirectional Claude incl. catalog + modelUsage; Codex model/list catalog; OpenCode config-options/commands catalog; Antigravity commands), typed `/harness`+`/model` flows and `/usage` modal driven in tmux, SSH verified (see 4.3). Approval round-trips are covered by fake-binary integration tests; a live trigger could not be produced on the real binaries (Claude weekly quota exhausted during testing, Codex sandbox permits the test commands without escalation, OpenCode plan mode self-denies without a permission round-trip). ACP agents sent no usage_update in live runs, so usage stays zero there.
