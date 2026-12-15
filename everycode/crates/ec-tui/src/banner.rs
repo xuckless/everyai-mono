@@ -8,16 +8,18 @@ use ratatui::{
 };
 
 /// One letter per row-slice; each inner row is padded to the letter width.
+/// Heavy 5x6 strokes (two cells thick, one-cell counters) so glyphs read as
+/// solid blocks rather than thin outlines with black stripes inside.
 const WIDE: &[&[&str]] = &[
-    &["████", "█   ", "███ ", "█   ", "█   ", "████"], // E
-    &["█  █", "█  █", "█  █", "█  █", " █ █", "  █ "], // V
-    &["████", "█   ", "███ ", "█   ", "█   ", "████"], // E
-    &["████", "█  █", "█  █", "████", "█ █ ", "█  █"], // R
-    &["█  █", "█  █", " █ █", " ██ ", "  █ ", "  █ "], // Y
-    &[" ███", "█   ", "█   ", "█   ", "█   ", " ███"], // C
-    &[" ██ ", "█  █", "█  █", "█  █", "█  █", " ██ "], // O
-    &["███ ", "█  █", "█  █", "█  █", "█  █", "███ "], // D
-    &["████", "█   ", "███ ", "█   ", "█   ", "████"], // E
+    &["█████", "██   ", "███  ", "██   ", "██   ", "█████"], // E
+    &["██ ██", "██ ██", "██ ██", " ███ ", "  ██ ", "  ██ "], // V
+    &["█████", "██   ", "███  ", "██   ", "██   ", "█████"], // E
+    &["████ ", "██ ██", "██ ██", "████ ", "██ █ ", "██  █"], // R
+    &["██ ██", "██ ██", " ███ ", "  ██ ", "  ██ ", "  ██ "], // Y
+    &[" ████", "██   ", "██   ", "██   ", "██   ", " ████"], // C
+    &[" ███ ", "██ ██", "██ ██", "██ ██", "██ ██", " ███ "], // O
+    &["███  ", "██ ██", "██ ██", "██ ██", "██ ██", "███  "], // D
+    &["█████", "██   ", "███  ", "██   ", "██   ", "█████"], // E
 ];
 
 const COMPACT: &[&[&str]] = &[
@@ -116,11 +118,32 @@ mod tests {
             .join("\n");
         assert!(text.contains('█'), "{text}");
         assert!(text.contains("in everyai-mono · main"), "{text}");
+        // 6 art rows + repo line; every filled cell is a solid block (no
+        // other glyphs/stripes inside the letters, spaces only separate).
+        assert_eq!(lines.len(), 7, "{text}");
+        for line in &lines[..6] {
+            let row: String = line
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+                .trim_end()
+                .to_string();
+            assert!(
+                row.chars().all(|c| c == '█' || c == ' '),
+                "non-block char in wide art row: {row:?}"
+            );
+        }
         let has_purple = lines
             .iter()
             .flat_map(|l| &l.spans)
             .any(|s| s.style.fg == Some(Color::Rgb(167, 139, 250)));
         assert!(has_purple);
+        let has_deep = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .any(|s| s.style.fg == Some(Color::Rgb(124, 58, 237)));
+        assert!(has_deep, "gradient does not reach deep purple");
         let blue_repo = lines
             .last()
             .unwrap()
