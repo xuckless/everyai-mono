@@ -1,0 +1,1618 @@
+//! App state and event handling. One explicit overlay value; tabs/panes are
+//! owned collections; every unwired action degrades to a Notice, never a panic.
+
+use crate::TuiConfig;
+use crate::code_view;
+use crate::context_menu::{Facts, Spot, menu_for};
+use crate::diff_view;
+use crate::home::{HomeView, render as render_home};
+use crate::menubar::{Bar, DropKey, Dropdown, Menu};
+use crate::picker::{Picker, PickerItem};
+use crate::session_view::{Item, LiveSession, render as render_session};
+use crate::splits::{Axis, Drag, PaneId, Panes};
+use crate::tabs::{Tab, TabKind, Tabs};
+use crate::theme::Theme;
+use ec_context::{HarnessId, SessionSummary, Store};
+use ec_harness::{Approval, Effort, Mode, SessionConfig, SessionId, adapter_for};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Position, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Run the non-destructive startup sync; returns links acted on.
+pub fn sync_links(cwd: &Path) -> Result<usize, String> {
+    let store = Store::resolve(&home_dir(), cwd);
+    store.ensure().map_err(|e| e.to_string())?;
+    let plans = ec_context::plan_links(&store);
+    let report = ec_context::apply_links(&store, &plans, false).map_err(|e| e.to_string())?;
+    Ok(report.created + report.adopted + report.fixed_broken)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slash {
+    Harness(Option<String>),
+    Model(Option<String>),
+    Effort(Option<String>),
+    Mode(Option<String>),
+    Usage,
+    Compact,
+    Recall(Option<String>),
+    Handoff(Option<String>),
+    Sync,
+    Edit,
+    Quit,
+    Unknown(String),
+}
+
+pub fn parse_slash(text: &str) -> Option<Slash> {
+    let rest = text.trim().strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(match cmd.to_ascii_lowercase().as_str() {
+        "harness" => Slash::Harness(arg),
+        "model" => Slash::Model(arg),
+        "effort" => Slash::Effort(arg),
+        "mode" => Slash::Mode(arg),
+        "usage" => Slash::Usage,
+        "compact" => Slash::Compact,
+        "recall" => Slash::Recall(arg),
+        "handoff" => Slash::Handoff(arg),
+        "sync" => Slash::Sync,
+        "edit" => Slash::Edit,
+        "quit" => Slash::Quit,
+        other => Slash::Unknown(other.to_string()),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Command,
+    Harness,
+    Model,
+    Effort,
+    Mode,
+    Recall,
+    Handoff,
+    File,
+}
+
+pub enum Overlay {
+    None,
+    Menu(Box<Menu>),
+    Context {
+        spot: Spot,
+        at: Position,
+        stack: Vec<Dropdown>,
+    },
+    Picker(Box<Picker>, PickerKind),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaneContent {
+    Chat,
+    Code { path: PathBuf },
+    Diff,
+}
+
+pub enum EditorRequest {
+    Edit(PathBuf, Option<u32>),
+    Draft(PathBuf),
+}
+
+const COMMAND_ITEMS: &[(&str, &str)] = &[
+    ("/harness — switch harness", "/harness"),
+    ("/model — switch model", "/model"),
+    ("/effort — low|medium|high|max", "/effort"),
+    ("/mode — ask|auto-edit|plan|full-auto", "/mode"),
+    ("/usage — show session usage", "/usage"),
+    ("/compact — ask the harness to compact", "/compact"),
+    ("/recall — search past sessions", "/recall"),
+    ("/handoff — hand off to another harness", "/handoff"),
+    ("/sync — resync context links", "/sync"),
+    ("/edit — draft in the editor", "/edit"),
+    ("/quit — quit everycode", "/quit"),
+];
+
+#[derive(Default)]
+struct Areas {
+    menubar: Rect,
+    tabbar: Rect,
+    plus: Option<Rect>,
+    status: Rect,
+    tab_rects: Vec<(usize, Rect)>,
+    menu_title_rects: Vec<(u16, u16, usize)>,
+    composer_rect: Option<Rect>,
+    transcript_rect: Option<Rect>,
+    body: Rect,
+}
+
+pub struct App {
+    pub cfg: TuiConfig,
+    pub theme: Theme,
+    pub tabs: Tabs,
+    pub panes: Panes,
+    pub pane_contents: HashMap<PaneId, PaneContent>,
+    pub overlay: Overlay,
+    pub composer: String,
+    pub cursor: usize,
+    pub yank: String,
+    pub notice: Option<String>,
+    pub quit: bool,
+    pub recent: Vec<SessionSummary>,
+    pub recall_cache: Vec<SessionSummary>,
+    pub home_selected: usize,
+    pub repo: String,
+    pub branch: String,
+    pub links_synced: usize,
+    pub last_code_path: Option<PathBuf>,
+    areas: Areas,
+    pane_rects: Vec<crate::splits::PaneRect>,
+    dividers: Vec<crate::splits::Divider>,
+    drag_node: Rect,
+    draft_path: Option<PathBuf>,
+}
+
+impl App {
+    pub fn new(cfg: TuiConfig, links_synced: usize) -> Self {
+        let repo_root = ec_context::git_root(&cfg.cwd);
+        let repo = repo_root
+            .as_ref()
+            .and_then(|r| r.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "everyai-mono".to_string());
+        let branch = git_branch(&cfg.cwd);
+        let recent = ec_context::read_sessions(&home_dir());
+        Self {
+            cfg,
+            theme: Theme::detect(),
+            tabs: Tabs::new(),
+            panes: Panes::new(),
+            pane_contents: HashMap::new(),
+            overlay: Overlay::None,
+            composer: String::new(),
+            cursor: 0,
+            yank: String::new(),
+            notice: None,
+            quit: false,
+            recent,
+            recall_cache: Vec::new(),
+            home_selected: 0,
+            repo,
+            branch,
+            links_synced,
+            last_code_path: None,
+            areas: Areas::default(),
+            pane_rects: Vec::new(),
+            dividers: Vec::new(),
+            drag_node: Rect::default(),
+            draft_path: None,
+        }
+    }
+
+    pub fn notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some(msg.into());
+    }
+
+    fn chips(&self) -> String {
+        format!(
+            "{} · {} · {} · {}",
+            self.cfg.harness.as_str(),
+            self.cfg.model.as_deref().unwrap_or("default"),
+            self.cfg.effort.as_str(),
+            self.cfg.mode.as_str()
+        )
+    }
+
+    fn base_config(&self, kind: HarnessId) -> SessionConfig {
+        SessionConfig {
+            kind,
+            cwd: self.cfg.cwd.clone(),
+            model: self.cfg.model.clone(),
+            effort: self.cfg.effort,
+            mode: self.cfg.mode,
+            resume: None,
+            seed_prompt: self.cfg.seed_prompt.clone(),
+            binary: self.cfg.binary.clone(),
+        }
+    }
+
+    fn focused_content(&self) -> PaneContent {
+        self.pane_contents
+            .get(&self.panes.focused())
+            .cloned()
+            .unwrap_or(PaneContent::Chat)
+    }
+
+    fn facts(&self) -> Facts {
+        Facts {
+            selection: false,
+            pending_approval: self
+                .tabs
+                .active_tab()
+                .live()
+                .is_some_and(|s| s.pending_approval().is_some()),
+            has_file: matches!(self.focused_content(), PaneContent::Code { .. }),
+            has_session: self.tabs.active_tab().live().is_some(),
+        }
+    }
+
+    // ---- composer editing -------------------------------------------------
+
+    fn byte_at_cursor(&self) -> usize {
+        self.composer
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.composer.len())
+    }
+
+    fn insert_char(&mut self, c: char) {
+        let at = self.byte_at_cursor();
+        self.composer.insert(at, c);
+        self.cursor += 1;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        for c in s.chars().filter(|c| !c.is_control() || *c == '\n') {
+            if c == '\n' {
+                self.insert_char(' ');
+            } else {
+                self.insert_char(c);
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor -= 1;
+        let at = self.byte_at_cursor();
+        self.composer.remove(at);
+    }
+
+    fn delete_at_cursor(&mut self) {
+        if self.cursor >= self.composer.chars().count() {
+            return;
+        }
+        let at = self.byte_at_cursor();
+        self.composer.remove(at);
+    }
+
+    pub fn on_paste(&mut self, text: String) {
+        if let Overlay::Picker(p, _) = &mut self.overlay {
+            p.type_str(&text.replace('\n', " "));
+            return;
+        }
+        self.insert_str(&text);
+    }
+
+    // ---- picker openers ---------------------------------------------------
+
+    fn open_picker(&mut self, picker: Picker, kind: PickerKind) {
+        self.overlay = Overlay::Picker(Box::new(picker), kind);
+    }
+
+    fn open_command_picker(&mut self) {
+        let items = COMMAND_ITEMS
+            .iter()
+            .map(|(l, v)| PickerItem::new(*l, *v))
+            .collect();
+        self.open_picker(Picker::new("commands", items), PickerKind::Command);
+    }
+
+    fn open_harness_picker(&mut self, kind: PickerKind) {
+        let items = HarnessId::ALL
+            .iter()
+            .map(|h| PickerItem::new(h.as_str(), h.as_str()))
+            .collect();
+        self.open_picker(Picker::new("harness", items), kind);
+    }
+
+    fn open_model_picker(&mut self) {
+        let mut items = vec![PickerItem::new("default (harness default)", "")];
+        if let Some(m) = &self.cfg.model {
+            items.push(PickerItem::new(m.clone(), m.clone()));
+        }
+        if let Some(s) = self
+            .tabs
+            .active_tab()
+            .live()
+            .and_then(|s| s.cfg.model.clone())
+            && Some(&s) != self.cfg.model.as_ref()
+        {
+            items.push(PickerItem::new(s.clone(), s));
+        }
+        self.open_picker(Picker::new("model", items), PickerKind::Model);
+    }
+
+    fn open_effort_picker(&mut self) {
+        let items = ["low", "medium", "high", "max"]
+            .iter()
+            .map(|e| PickerItem::new(*e, *e))
+            .collect();
+        self.open_picker(Picker::new("effort", items), PickerKind::Effort);
+    }
+
+    fn open_mode_picker(&mut self) {
+        let items = ["ask", "auto-edit", "plan", "full-auto"]
+            .iter()
+            .map(|m| PickerItem::new(*m, *m))
+            .collect();
+        self.open_picker(Picker::new("mode", items), PickerKind::Mode);
+    }
+
+    fn open_recall_picker(&mut self, query: &str) {
+        let all = ec_context::read_sessions(&home_dir());
+        self.recall_cache = ec_context::search_sessions(&all, query, None);
+        let items = self
+            .recall_cache
+            .iter()
+            .map(|s| {
+                PickerItem::with_detail(
+                    if s.title.is_empty() {
+                        s.session_id.clone()
+                    } else {
+                        s.title.clone()
+                    },
+                    format!(
+                        "{} · {}",
+                        s.harness.as_str(),
+                        s.repo.as_deref().unwrap_or("")
+                    ),
+                    s.session_id.clone(),
+                )
+            })
+            .collect();
+        self.open_picker(Picker::new("recall sessions", items), PickerKind::Recall);
+    }
+
+    fn open_file_picker(&mut self) {
+        let files = walk_shallow(&self.cfg.cwd, 200);
+        let items = files
+            .iter()
+            .map(|p| {
+                let rel = p
+                    .strip_prefix(&self.cfg.cwd)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned();
+                PickerItem::new(rel, p.to_string_lossy().into_owned())
+            })
+            .collect();
+        self.open_picker(Picker::new("@ file", items), PickerKind::File);
+    }
+
+    // ---- actions ----------------------------------------------------------
+
+    fn do_handoff(&mut self, target: HarnessId) {
+        let packet = if let Some(live) = self.tabs.active_tab().live() {
+            let first_user = live.items.iter().find_map(|it| match it {
+                Item::User(t) => Some(t.clone()),
+                _ => None,
+            });
+            let recent: Vec<String> = live.items.iter().map(|it| it.text()).collect();
+            let summary = SessionSummary {
+                harness: live.cfg.kind,
+                session_id: live
+                    .session_id()
+                    .map(|id| id.0)
+                    .unwrap_or_else(|| "live".into()),
+                repo: Some(self.repo.clone()),
+                timestamp: None,
+                title: first_user.unwrap_or_default(),
+                recent_turns: recent,
+                path: self.cfg.cwd.clone(),
+            };
+            ec_context::handoff_packet(&summary)
+        } else if let Some(s) = self.recent.get(self.home_selected) {
+            ec_context::handoff_packet(s)
+        } else {
+            self.notice("no session to hand off");
+            return;
+        };
+        let mut cfg = self.base_config(target);
+        let adapter = adapter_for(target, cfg.binary.as_deref());
+        cfg.seed_prompt = None;
+        let live = LiveSession::new(adapter, cfg, Some(packet));
+        let idx = self.tabs.push(Tab {
+            title: format!("→ {}", target.as_str()),
+            pinned: false,
+            kind: TabKind::Live(Box::new(live)),
+        });
+        self.pane_contents
+            .insert(self.panes.focused(), PaneContent::Chat);
+        let _ = idx;
+        self.notice(format!("handoff tab on {}", target.as_str()));
+    }
+
+    fn run_sync_action(&mut self) {
+        match sync_links(&self.cfg.cwd) {
+            Ok(n) => {
+                self.links_synced = n;
+                self.notice(format!("context synced ({n} links)"));
+            }
+            Err(e) => self.notice(format!("sync failed: {e}")),
+        }
+    }
+
+    fn save_excerpt(&mut self, dir_name: &str) {
+        let Some(text) = self
+            .tabs
+            .active_tab()
+            .live()
+            .and_then(|s| s.last_agent_text())
+        else {
+            self.notice("nothing to save yet");
+            return;
+        };
+        let root = ec_context::git_root(&self.cfg.cwd).unwrap_or_else(|| self.cfg.cwd.clone());
+        let dir = root.join(".everycode").join(dir_name);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notice(format!("save failed: {e}"));
+            return;
+        }
+        let path = dir.join("note.md");
+        let entry = format!("{text}\n\n---\n");
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = f.write_all(entry.as_bytes());
+                self.notice(format!("saved to {}", path.display()));
+            }
+            Err(e) => self.notice(format!("save failed: {e}")),
+        }
+    }
+
+    fn toggle_split(&mut self) {
+        // Close the diff pane if one exists; otherwise split one in.
+        let diff_pane = self
+            .pane_contents
+            .iter()
+            .find(|(_, c)| **c == PaneContent::Diff)
+            .map(|(id, _)| *id);
+        if let Some(id) = diff_pane {
+            self.panes.close(id);
+            self.pane_contents.remove(&id);
+            return;
+        }
+        let id = self.panes.split_current();
+        self.pane_contents.insert(id, PaneContent::Diff);
+    }
+
+    fn open_code_split(&mut self) {
+        let path = self
+            .last_code_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                walk_shallow(&self.cfg.cwd, 50)
+                    .into_iter()
+                    .find(|p| p.is_file())
+            });
+        let Some(path) = path else {
+            self.notice("no file to show");
+            return;
+        };
+        self.last_code_path = Some(path.clone());
+        let id = self.panes.split_current();
+        self.pane_contents.insert(id, PaneContent::Code { path });
+    }
+
+    fn copy_text(&mut self, text: String, what: &str) {
+        self.yank = text.clone();
+        match crate::clip::set(&text) {
+            Ok(()) => self.notice(format!("copied {what} ({} chars)", text.chars().count())),
+            Err(e) => self.notice(format!("copy failed: {e}")),
+        }
+    }
+
+    fn draft_request(&mut self) -> Option<EditorRequest> {
+        let path = std::env::temp_dir().join(format!("everycode-draft-{}.md", std::process::id()));
+        if std::fs::write(&path, &self.composer).is_err() {
+            self.notice("could not write draft file");
+            return None;
+        }
+        self.draft_path = Some(path.clone());
+        Some(EditorRequest::Draft(path))
+    }
+
+    pub fn reload_draft(&mut self, path: &Path) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.composer = text.trim_end_matches('\n').to_string();
+            self.cursor = self.composer.chars().count();
+        }
+        let _ = std::fs::remove_file(path);
+        self.draft_path = None;
+    }
+
+    /// Dispatch a menu/context run string. Returns an editor request when the
+    /// action must suspend the TUI (handled by the run loop).
+    pub fn dispatch(&mut self, run: &str) -> Option<EditorRequest> {
+        if let Some(rest) = run.strip_prefix("Handoff:") {
+            match HarnessId::parse(rest) {
+                Some(h) => self.do_handoff(h),
+                None => self.notice(format!("unknown harness: {rest}")),
+            }
+            return None;
+        }
+        if let Some(rest) = run.strip_prefix("Harness:") {
+            match HarnessId::parse(rest) {
+                Some(h) => {
+                    self.cfg.harness = h;
+                    self.notice(format!("harness: {}", h.as_str()));
+                }
+                None => self.notice(format!("unknown harness: {rest}")),
+            }
+            return None;
+        }
+        match run {
+            "Quit" => self.quit = true,
+            "NewTab" => {
+                self.tabs.push(Tab::home());
+                self.composer.clear();
+                self.cursor = 0;
+            }
+            "CloseTab" => {
+                if !self.tabs.close_tab(self.tabs.active) {
+                    self.notice("pinned or last tab stays open");
+                }
+            }
+            "CloseOthers" => self.tabs.close_others(self.tabs.active),
+            "ReopenClosedTab" => {
+                if self.tabs.reopen_closed().is_none() {
+                    self.notice("no closed tab to reopen");
+                }
+            }
+            "TogglePin" => self.tabs.toggle_pin(self.tabs.active),
+            "RenameTab" => {
+                let name = self.composer.trim().to_string();
+                if name.is_empty() {
+                    self.notice("type a title in the composer, then Rename tab");
+                } else {
+                    self.tabs.active_tab_mut().title = name;
+                    self.composer.clear();
+                    self.cursor = 0;
+                }
+            }
+            "NextTab" => self.tabs.active = (self.tabs.active + 1) % self.tabs.tabs.len(),
+            "PrevTab" => {
+                let n = self.tabs.tabs.len();
+                self.tabs.active = (self.tabs.active + n - 1) % n;
+            }
+            "Copy" => {
+                let text = self
+                    .tabs
+                    .active_tab()
+                    .live()
+                    .and_then(|s| s.last_agent_text())
+                    .unwrap_or_else(|| self.composer.clone());
+                self.copy_text(text, "last message");
+            }
+            "CopyMarkdown" => {
+                let text = self
+                    .tabs
+                    .active_tab()
+                    .live()
+                    .and_then(|s| {
+                        s.items.iter().rev().find_map(|it| match it {
+                            Item::Agent(_) => Some(it.markdown()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| self.composer.clone());
+                self.copy_text(text, "markdown");
+            }
+            "Paste" => {
+                if self.yank.is_empty() {
+                    self.notice("nothing yanked (bracketed paste works too)");
+                } else {
+                    let y = self.yank.clone();
+                    self.insert_str(&y);
+                }
+            }
+            "ClearComposer" => {
+                self.composer.clear();
+                self.cursor = 0;
+            }
+            "DraftInEditor" | "DraftInSkink" => return self.draft_request(),
+            "OpenInSkink" => {
+                let path = self.last_code_path.clone().unwrap_or_else(|| self.cfg.cwd.clone());
+                return Some(EditorRequest::Edit(path, None));
+            }
+            "ToggleSplit" => self.toggle_split(),
+            "OpenCodeSplit" => self.open_code_split(),
+            "CommandPalette" => self.open_command_picker(),
+            "SwitchHarnessMenu" => self.open_harness_picker(PickerKind::Harness),
+            "SwitchModel" => self.open_model_picker(),
+            "SwitchEffort" => self.open_effort_picker(),
+            "SwitchMode" => self.open_mode_picker(),
+            "ShowUsage" => {
+                let msg = self
+                    .tabs
+                    .active_tab()
+                    .live()
+                    .map(|s| s.status_line())
+                    .unwrap_or_else(|| "no live session on this tab".into());
+                self.notice(msg);
+            }
+            "Compact" => {
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    live.items.push(Item::Notice("compact requested (harness keeps context)".into()));
+                } else {
+                    self.notice("no live session to compact");
+                }
+            }
+            "Interrupt" => {
+                if let Some(live) = self.tabs.active_tab_mut().live_mut()
+                    && let Err(e) = live.interrupt() {
+                        self.notice(e);
+                    }
+            }
+            "SyncNow" | "RunSync" | "ResyncLink" => self.run_sync_action(),
+            "Recall" => self.open_recall_picker(""),
+            "SaveMemory" => self.save_excerpt("memory"),
+            "SaveScratch" => self.save_excerpt("scratch"),
+            "RevealTarget" => {
+                let store = Store::resolve(&home_dir(), &self.cfg.cwd);
+                let target = store
+                    .repo
+                    .as_ref()
+                    .map(|r| r.join("instructions.md"))
+                    .unwrap_or_else(|| store.global.join("instructions.md"));
+                match target.canonicalize() {
+                    Ok(p) => self.notice(p.display().to_string()),
+                    Err(_) => self.notice(target.display().to_string()),
+                }
+            }
+            "AttachFile" => self.open_file_picker(),
+            "ExpandTool" => {
+                if self.tabs.active_tab_mut().live_mut().is_none_or(|s| !s.toggle_last_tool()) {
+                    self.notice("no tool row here");
+                }
+            }
+            "Approve" => self.respond_pending(Approval::Once),
+            "Deny" => self.respond_pending(Approval::Reject),
+            "AskAboutHunk" => {
+                self.composer = "About this diff hunk: ".into();
+                self.cursor = self.composer.chars().count();
+                self.notice("ask about the hunk, then Enter");
+            }
+            "HelpKeys" => {
+                self.notice("Ctrl+T new · Ctrl+W close · Ctrl+Q quit · Ctrl+K palette · Ctrl+G draft · Ctrl+\\ split · F10 menus · Ctrl+C copy · / commands · @ files")
+            }
+            "HelpAbout" => self.notice(format!("everycode — one workspace, every harness ({})", self.chips())),
+            other => self.notice(format!("not wired yet: {other}")),
+        }
+        None
+    }
+
+    fn respond_pending(&mut self, decision: Approval) {
+        match self.tabs.active_tab_mut().live_mut() {
+            Some(live) => {
+                if let Err(e) = live.respond_pending(decision) {
+                    self.notice(e);
+                }
+            }
+            None => self.notice("no live session here"),
+        }
+    }
+
+    fn set_model_value(&mut self, value: &str) {
+        if value.is_empty() {
+            self.cfg.model = None;
+            self.notice("model: harness default");
+            return;
+        }
+        self.cfg.model = Some(value.to_string());
+        if let Some(live) = self.tabs.active_tab_mut().live_mut()
+            && let Err(e) = live.set_model(value)
+        {
+            self.notice(e);
+            return;
+        }
+        self.notice(format!("model: {value}"));
+    }
+
+    pub fn handle_slash(&mut self, text: &str) -> Option<EditorRequest> {
+        match parse_slash(text)? {
+            Slash::Harness(None) => self.open_harness_picker(PickerKind::Harness),
+            Slash::Harness(Some(arg)) => match HarnessId::parse(&arg) {
+                Some(h) => {
+                    self.cfg.harness = h;
+                    self.notice(format!("harness: {}", h.as_str()));
+                }
+                None => self.notice(format!(
+                    "unknown harness: {arg} (claude|codex|opencode|antigravity|acp)"
+                )),
+            },
+            Slash::Model(None) => self.open_model_picker(),
+            Slash::Model(Some(m)) => self.set_model_value(&m),
+            Slash::Effort(None) => self.open_effort_picker(),
+            Slash::Effort(Some(arg)) => match Effort::parse(&arg) {
+                Some(e) => {
+                    self.cfg.effort = e;
+                    if let Some(live) = self.tabs.active_tab_mut().live_mut()
+                        && let Err(err) = live.set_effort(e)
+                    {
+                        self.notice(err);
+                        return None;
+                    }
+                    self.notice(format!("effort: {}", e.as_str()));
+                }
+                None => self.notice(format!("unknown effort: {arg} (low|medium|high|max)")),
+            },
+            Slash::Mode(None) => self.open_mode_picker(),
+            Slash::Mode(Some(arg)) => match Mode::parse(&arg) {
+                Some(m) => {
+                    self.cfg.mode = m;
+                    if let Some(live) = self.tabs.active_tab_mut().live_mut()
+                        && let Err(err) = live.set_mode(m)
+                    {
+                        self.notice(err);
+                        return None;
+                    }
+                    self.notice(format!("mode: {}", m.as_str()));
+                }
+                None => self.notice(format!(
+                    "unknown mode: {arg} (ask|auto-edit|plan|full-auto)"
+                )),
+            },
+            Slash::Usage => {
+                let _ = self.dispatch("ShowUsage");
+            }
+            Slash::Compact => {
+                let _ = self.dispatch("Compact");
+            }
+            Slash::Recall(q) => self.open_recall_picker(q.as_deref().unwrap_or("")),
+            Slash::Handoff(None) => self.open_harness_picker(PickerKind::Handoff),
+            Slash::Handoff(Some(arg)) => match HarnessId::parse(&arg) {
+                Some(h) => self.do_handoff(h),
+                None => self.notice(format!("unknown harness: {arg}")),
+            },
+            Slash::Sync => self.run_sync_action(),
+            Slash::Edit => return self.draft_request(),
+            Slash::Quit => self.quit = true,
+            Slash::Unknown(cmd) => {
+                self.notice(format!("unknown command: /{cmd} (Ctrl+K lists them)"))
+            }
+        }
+        None
+    }
+
+    fn submit_composer(&mut self) -> Option<EditorRequest> {
+        let text = std::mem::take(&mut self.composer);
+        self.cursor = 0;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        if text.starts_with('/') {
+            return self.handle_slash(&text);
+        }
+        if self.tabs.active_tab().is_home() {
+            self.bind_home_submit(&text);
+        } else if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+            live.submit(&text);
+        }
+        None
+    }
+
+    fn bind_home_submit(&mut self, text: &str) {
+        let mut cfg = self.base_config(self.cfg.harness);
+        cfg.seed_prompt = self.cfg.seed_prompt.clone();
+        let adapter = adapter_for(cfg.kind, cfg.binary.as_deref());
+        let mut live = LiveSession::new(adapter, cfg, None);
+        live.submit(text);
+        let title: String = text.chars().take(32).collect();
+        let tab = self.tabs.active_tab_mut();
+        tab.title = title;
+        tab.kind = TabKind::Live(Box::new(live));
+    }
+
+    fn picker_submit(&mut self) -> Option<EditorRequest> {
+        let Overlay::Picker(picker, kind) = &mut self.overlay else {
+            return None;
+        };
+        let Some(item) = picker.selected_item().cloned() else {
+            self.overlay = Overlay::None;
+            return None;
+        };
+        let kind = *kind;
+        self.overlay = Overlay::None;
+        match kind {
+            PickerKind::Command => self.handle_slash(&item.value),
+            PickerKind::Harness => match HarnessId::parse(&item.value) {
+                Some(h) => {
+                    self.cfg.harness = h;
+                    self.notice(format!("harness: {}", h.as_str()));
+                    None
+                }
+                None => {
+                    self.notice(format!("unknown harness: {}", item.value));
+                    None
+                }
+            },
+            PickerKind::Model => {
+                self.set_model_value(&item.value);
+                None
+            }
+            PickerKind::Effort => match Effort::parse(&item.value) {
+                Some(e) => {
+                    self.cfg.effort = e;
+                    self.notice(format!("effort: {}", e.as_str()));
+                    None
+                }
+                None => None,
+            },
+            PickerKind::Mode => match Mode::parse(&item.value) {
+                Some(m) => {
+                    self.cfg.mode = m;
+                    self.notice(format!("mode: {}", m.as_str()));
+                    None
+                }
+                None => None,
+            },
+            PickerKind::Recall => {
+                let found = self
+                    .recall_cache
+                    .iter()
+                    .find(|s| s.session_id == item.value)
+                    .cloned();
+                if let Some(s) = found {
+                    let mut cfg = self.base_config(s.harness);
+                    cfg.resume = Some(SessionId(s.session_id.clone()));
+                    cfg.seed_prompt = None;
+                    let adapter = adapter_for(s.harness, cfg.binary.as_deref());
+                    let live = LiveSession::new(adapter, cfg, None);
+                    let title = if s.title.is_empty() {
+                        s.session_id.clone()
+                    } else {
+                        s.title.clone()
+                    };
+                    self.tabs.push(Tab {
+                        title,
+                        pinned: false,
+                        kind: TabKind::Live(Box::new(live)),
+                    });
+                    self.notice("resumed session (starts on first prompt)");
+                }
+                None
+            }
+            PickerKind::Handoff => match HarnessId::parse(&item.value) {
+                Some(h) => {
+                    self.do_handoff(h);
+                    None
+                }
+                None => None,
+            },
+            PickerKind::File => {
+                self.insert_str(&format!("@{} ", item.value));
+                None
+            }
+        }
+    }
+
+    // ---- key/mouse handling ----------------------------------------------
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<EditorRequest> {
+        // Overlay first (take it out so dispatch can mutate the app).
+        match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::Menu(mut menu) => {
+                return match menu.key(key) {
+                    DropKey::Run(run) => self.dispatch(run),
+                    DropKey::Close => None,
+                    _ => {
+                        self.overlay = Overlay::Menu(menu);
+                        None
+                    }
+                };
+            }
+            Overlay::Context {
+                spot,
+                at,
+                mut stack,
+            } => {
+                let result = stack.last_mut().expect("context stack").key(key);
+                return match result {
+                    DropKey::Run(run) => self.dispatch(run),
+                    DropKey::Open(i) => {
+                        let entry = stack.last().expect("context stack").entries[i];
+                        if entry.sub.is_empty() {
+                            self.dispatch(entry.run)
+                        } else {
+                            stack.push(Dropdown::new(entry.sub.iter()));
+                            self.overlay = Overlay::Context { spot, at, stack };
+                            None
+                        }
+                    }
+                    DropKey::Close => {
+                        if stack.len() > 1 {
+                            stack.pop();
+                            self.overlay = Overlay::Context { spot, at, stack };
+                        }
+                        None
+                    }
+                    _ => {
+                        self.overlay = Overlay::Context { spot, at, stack };
+                        None
+                    }
+                };
+            }
+            Overlay::Picker(mut picker, kind) => {
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        self.overlay = Overlay::Picker(picker, kind);
+                        return self.picker_submit();
+                    }
+                    KeyCode::Up => picker.move_sel(-1),
+                    KeyCode::Down => picker.move_sel(1),
+                    KeyCode::PageUp => picker.move_sel(-5),
+                    KeyCode::PageDown => picker.move_sel(5),
+                    KeyCode::Backspace => picker.backspace(),
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker.type_str(&c.to_string())
+                    }
+                    _ => {}
+                }
+                if !matches!(key.code, KeyCode::Esc) {
+                    self.overlay = Overlay::Picker(picker, kind);
+                }
+                return None;
+            }
+            Overlay::None => {}
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::F(10) {
+            let bar = Bar::for_width(self.areas.menubar.width.max(80));
+            self.overlay = Overlay::Menu(Box::new(Menu::new(bar, 0)));
+            return None;
+        }
+        if ctrl {
+            return match key.code {
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    self.tabs.push(Tab::home());
+                    self.composer.clear();
+                    self.cursor = 0;
+                    None
+                }
+                KeyCode::Char('w') | KeyCode::Char('W') => {
+                    if !self.tabs.close_tab(self.tabs.active) {
+                        self.notice("pinned or last tab stays open");
+                    }
+                    None
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.quit = true;
+                    None
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    self.open_command_picker();
+                    None
+                }
+                KeyCode::Char('g') | KeyCode::Char('G') => self.draft_request(),
+                KeyCode::Char('\\') => {
+                    self.toggle_split();
+                    None
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    let text = self.composer.clone();
+                    if text.is_empty() {
+                        self.notice("composer empty — nothing to copy");
+                    } else {
+                        self.copy_text(text, "composer");
+                    }
+                    None
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    let y = self.yank.clone();
+                    if y.is_empty() {
+                        self.notice("nothing yanked");
+                    } else {
+                        self.insert_str(&y);
+                    }
+                    None
+                }
+                _ => None,
+            };
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(live) = self.tabs.active_tab_mut().live_mut() {
+                    let _ = live.interrupt();
+                }
+                None
+            }
+            KeyCode::Enter => self.submit_composer(),
+            KeyCode::Backspace => {
+                self.backspace();
+                None
+            }
+            KeyCode::Delete => {
+                self.delete_at_cursor();
+                None
+            }
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+                None
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(self.composer.chars().count());
+                None
+            }
+            KeyCode::Home => {
+                self.cursor = 0;
+                None
+            }
+            KeyCode::End => {
+                self.cursor = self.composer.chars().count();
+                None
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if self.tabs.active_tab().is_home() && !self.recent.is_empty() {
+                    let n = self.recent.len() as isize;
+                    let d = if key.code == KeyCode::Up { -1 } else { 1 };
+                    self.home_selected = (self.home_selected as isize + d).rem_euclid(n) as usize;
+                }
+                None
+            }
+            KeyCode::Char('/') if self.composer.is_empty() => {
+                self.open_command_picker();
+                None
+            }
+            KeyCode::Char('@') => {
+                self.open_file_picker();
+                None
+            }
+            KeyCode::Char(c) => {
+                self.insert_char(c);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn spot_at(&self, x: u16, y: u16) -> Spot {
+        let a = &self.areas;
+        if a.tabbar.contains(Position::new(x, y)) {
+            return Spot::Tab;
+        }
+        if a.status.contains(Position::new(x, y)) || a.menubar.contains(Position::new(x, y)) {
+            return Spot::StatusBar;
+        }
+        if self
+            .areas
+            .composer_rect
+            .is_some_and(|r| r.contains(Position::new(x, y)))
+        {
+            return Spot::Composer;
+        }
+        let focused = self.panes.focused();
+        if let Some(r) = self.pane_rects.iter().find(|r| r.id == focused)
+            && r.outer.contains(Position::new(x, y))
+        {
+            return match self.focused_content() {
+                PaneContent::Code { .. } => Spot::CodeBlock,
+                PaneContent::Diff => Spot::DiffHunk,
+                PaneContent::Chat => Spot::Message,
+            };
+        }
+        Spot::Message
+    }
+
+    fn open_context(&mut self, spot: Spot, at: Position) {
+        let facts = self.facts();
+        let entries: Vec<&'static crate::menubar::Entry> = menu_for(spot, &facts);
+        let dd = Dropdown::new(entries.into_iter());
+        self.overlay = Overlay::Context {
+            spot,
+            at,
+            stack: vec![dd],
+        };
+    }
+
+    pub fn on_mouse(&mut self, ev: MouseEvent) -> Option<EditorRequest> {
+        let pos = Position::new(ev.column, ev.row);
+        match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::Menu(mut menu) => {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    let mut hit = None;
+                    for li in 0..menu.levels().len() {
+                        if let Some(i) = menu.levels()[li].entry_at(pos) {
+                            hit = Some((li, i));
+                            break;
+                        }
+                    }
+                    if let Some((li, i)) = hit
+                        && let Some(run) = menu.activate(li, i)
+                    {
+                        return self.dispatch(run);
+                    }
+                    self.overlay = Overlay::Menu(menu);
+                }
+                return None;
+            }
+            Overlay::Context {
+                spot,
+                at,
+                mut stack,
+            } => {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    let result = stack.last_mut().expect("context stack").click(ev);
+                    match result {
+                        Some(DropKey::Run(run)) => return self.dispatch(run),
+                        Some(DropKey::Open(i)) => {
+                            let entry = stack.last().expect("context stack").entries[i];
+                            stack.push(Dropdown::new(entry.sub.iter()));
+                        }
+                        _ => {
+                            if !stack.last().expect("context stack").rect().contains(pos) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                self.overlay = Overlay::Context { spot, at, stack };
+                return None;
+            }
+            Overlay::Picker(picker, kind) => {
+                if matches!(
+                    ev.kind,
+                    MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                ) {
+                    return None;
+                }
+                self.overlay = Overlay::Picker(picker, kind);
+                return None;
+            }
+            Overlay::None => {}
+        }
+
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Menu bar titles.
+                if self.areas.menubar.contains(pos) {
+                    if let Some(&(_, _, idx)) = self
+                        .areas
+                        .menu_title_rects
+                        .iter()
+                        .find(|(x0, x1, _)| (*x0..*x1).contains(&ev.column))
+                    {
+                        let bar = Bar::for_width(self.areas.menubar.width);
+                        self.overlay = Overlay::Menu(Box::new(Menu::new(bar, idx)));
+                    }
+                    return None;
+                }
+                if self.areas.plus.is_some_and(|r| r.contains(pos)) {
+                    self.tabs.push(Tab::home());
+                    self.composer.clear();
+                    self.cursor = 0;
+                    return None;
+                }
+                for (i, r) in &self.areas.tab_rects {
+                    if r.contains(pos) {
+                        self.tabs.active = *i;
+                        return None;
+                    }
+                }
+                for d in &self.dividers.clone() {
+                    if d.grip.contains(pos) {
+                        self.drag_node = d.node;
+                        self.panes.drag = Drag::Resizing {
+                            path: d.path.clone(),
+                        };
+                        return None;
+                    }
+                }
+                if let Some(r) = self.pane_rects.iter().find(|r| r.outer.contains(pos)) {
+                    self.panes.focus(r.id);
+                }
+                None
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let spot = self.spot_at(ev.column, ev.row);
+                self.open_context(spot, pos);
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Drag::Resizing { path } = self.panes.drag.clone() {
+                    let node = self.drag_node;
+                    self.panes.drag_to(&path, node, ev.column, ev.row);
+                }
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.panes.drag = Drag::Idle;
+                None
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                if self.panes.is_split() {
+                    self.panes
+                        .cycle(if matches!(ev.kind, MouseEventKind::ScrollDown) {
+                            1
+                        } else {
+                            -1
+                        });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn drain_events(&mut self) {
+        for tab in &mut self.tabs.tabs {
+            if let Some(live) = tab.live_mut() {
+                let events = live.adapter.poll_events();
+                live.apply_events(events);
+            }
+        }
+    }
+
+    // ---- rendering --------------------------------------------------------
+
+    pub fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        self.areas.menubar = rows[0];
+        self.areas.tabbar = rows[1];
+        self.areas.body = rows[2];
+        self.areas.status = rows[3];
+        self.areas.composer_rect = None;
+        self.areas.transcript_rect = None;
+
+        self.draw_menubar(frame, rows[0]);
+        self.draw_tabbar(frame, rows[1]);
+
+        let (rects, dividers) = self.panes.layout(rows[2]);
+        self.pane_rects = rects.clone();
+        self.dividers = dividers.clone();
+        let focused = self.panes.focused();
+        for r in &rects {
+            let is_focused = r.id == focused;
+            let content = if is_focused {
+                self.focused_content()
+            } else {
+                self.pane_contents
+                    .get(&r.id)
+                    .cloned()
+                    .unwrap_or(PaneContent::Chat)
+            };
+            match content {
+                PaneContent::Diff => diff_view::render(frame, r.outer, &self.cfg.cwd, &self.theme),
+                PaneContent::Code { path } => code_view::render(frame, r.outer, &path, &self.theme),
+                PaneContent::Chat => {
+                    if is_focused && self.tabs.active_tab().is_home() {
+                        let repo_s = self.repo.clone();
+                        let branch_s = self.branch.clone();
+                        let chips_s = self.chips();
+                        let recent_s = self.recent.clone();
+                        let composer_s = self.composer.clone();
+                        let view = HomeView {
+                            repo: &repo_s,
+                            branch: &branch_s,
+                            links_synced: self.links_synced,
+                            chips: &chips_s,
+                            recent: &recent_s,
+                            selected: self.home_selected,
+                            composer: &composer_s,
+                        };
+                        // composer rect: banner lines + badge + spacer rows.
+                        let banner_h = crate::banner::banner_lines(
+                            r.outer.width,
+                            &self.repo,
+                            &self.branch,
+                            &self.theme,
+                        )
+                        .len() as u16;
+                        self.areas.composer_rect = Some(Rect {
+                            y: r.outer.y + banner_h + 2,
+                            height: 3,
+                            ..r.outer
+                        });
+                        render_home(frame, r.outer, &self.theme, &view);
+                    } else if let Some(live) = self.tabs.active_tab().live() {
+                        if is_focused {
+                            self.areas.transcript_rect = Some(Rect {
+                                height: r.outer.height.saturating_sub(4),
+                                ..r.outer
+                            });
+                            self.areas.composer_rect = Some(Rect {
+                                y: r.outer.y + r.outer.height.saturating_sub(4),
+                                height: 3,
+                                ..r.outer
+                            });
+                        }
+                        let composer_s = self.composer.clone();
+                        render_session(frame, r.outer, &self.theme, live, &composer_s, is_focused);
+                    } else {
+                        frame.render_widget(
+                            Paragraph::new(Span::styled("no session", self.theme.dim())),
+                            r.outer,
+                        );
+                    }
+                }
+            }
+        }
+        for d in &dividers {
+            let ch = match d.axis {
+                Axis::Columns => "│",
+                Axis::Rows => "─",
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(ch.to_string(), self.theme.dim())),
+                d.grip,
+            );
+        }
+
+        let status = self.notice.clone().unwrap_or_else(|| {
+            "Ctrl+T new · Ctrl+K commands · F10 menus · Ctrl+\\ split · Ctrl+Q quit".into()
+        });
+        let status_style = if self.notice.is_some() {
+            self.theme.purple()
+        } else {
+            self.theme.dim()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(status, status_style))),
+            rows[3],
+        );
+
+        self.draw_overlay(frame, area);
+    }
+
+    fn draw_menubar(&mut self, frame: &mut Frame, area: Rect) {
+        let bar = Bar::for_width(area.width);
+        let titles = bar.titles(area.x);
+        self.areas.menu_title_rects = titles.clone();
+        let open_menu = match &self.overlay {
+            Overlay::Menu(m) => Some(m.menu),
+            _ => None,
+        };
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        spans.push(Span::raw(" "));
+        for (i, (name, _)) in bar.menus().iter().enumerate() {
+            let style = if open_menu == Some(i) {
+                Style::new()
+                    .fg(self.theme.c(self.theme.purple))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                self.theme.fg()
+            };
+            spans.push(Span::styled(format!("  {name}  "), style));
+        }
+        let _ = titles;
+        frame.render_widget(
+            Paragraph::new(Line::from(spans))
+                .style(Style::new().bg(self.theme.c(self.theme.bg_popup))),
+            area,
+        );
+    }
+
+    fn draw_tabbar(&mut self, frame: &mut Frame, area: Rect) {
+        self.areas.tab_rects.clear();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut x = area.x;
+        for (i, tab) in self.tabs.tabs.iter().enumerate() {
+            let pin = if tab.pinned { "◆ " } else { "" };
+            let label = format!(" {pin}{} ", tab.title);
+            let w = label.chars().count() as u16 + 1;
+            if x + w > area.right() {
+                break;
+            }
+            self.areas.tab_rects.push((
+                i,
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w,
+                    height: 1,
+                },
+            ));
+            let style = if i == self.tabs.active {
+                Style::new()
+                    .fg(self.theme.c(self.theme.fg))
+                    .bg(self.theme.c(self.theme.bg_sel))
+            } else {
+                self.theme.dim()
+            };
+            spans.push(Span::styled(label, style));
+            x += w;
+        }
+        self.areas.plus = Some(Rect {
+            x,
+            y: area.y,
+            width: 3,
+            height: 1,
+        });
+        spans.push(Span::styled(" + ", self.theme.purple()));
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn draw_overlay(&mut self, frame: &mut Frame, area: Rect) {
+        match &mut self.overlay {
+            Overlay::None => {}
+            Overlay::Menu(menu) => {
+                let x = self
+                    .areas
+                    .menu_title_rects
+                    .get(menu.menu)
+                    .map(|(x0, _, _)| *x0)
+                    .unwrap_or(area.x + 1);
+                menu.render(frame, &self.theme.clone(), x);
+            }
+            Overlay::Context { at, stack, .. } => {
+                let theme = self.theme;
+                let mut pos = *at;
+                for dd in stack.iter_mut() {
+                    dd.render(frame, &theme, pos, 0);
+                    pos.x = pos.x.saturating_add(8);
+                    pos.y = pos.y.saturating_add(1);
+                }
+            }
+            Overlay::Picker(picker, _) => {
+                let theme = self.theme;
+                picker.render(frame, area, &theme);
+            }
+        }
+    }
+}
+
+fn git_branch(cwd: &Path) -> String {
+    Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn walk_shallow(root: &Path, limit: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, limit: usize) {
+        if out.len() >= limit || depth > 3 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        entries.sort();
+        for p in entries {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if matches!(
+                name.as_str(),
+                "target" | ".git" | "node_modules" | "dist" | "build"
+            ) {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, depth + 1, out, limit);
+            } else {
+                out.push(p);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out, limit);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_table() {
+        for (input, want) in [
+            (
+                "/model claude-sonnet",
+                Some(Slash::Model(Some("claude-sonnet".into()))),
+            ),
+            ("/model", Some(Slash::Model(None))),
+            ("/effort high", Some(Slash::Effort(Some("high".into())))),
+            ("/mode plan", Some(Slash::Mode(Some("plan".into())))),
+            ("/harness codex", Some(Slash::Harness(Some("codex".into())))),
+            ("/usage", Some(Slash::Usage)),
+            ("/compact", Some(Slash::Compact)),
+            ("/recall wasm", Some(Slash::Recall(Some("wasm".into())))),
+            (
+                "/handoff opencode",
+                Some(Slash::Handoff(Some("opencode".into()))),
+            ),
+            ("/sync", Some(Slash::Sync)),
+            ("/edit", Some(Slash::Edit)),
+            ("/quit", Some(Slash::Quit)),
+            ("/bogus x", Some(Slash::Unknown("bogus".into()))),
+            ("hello", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_slash(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn menus_have_real_runs() {
+        // Every menubar leaf names a dispatchable run (non-empty).
+        fn walk(entries: &[crate::menubar::Entry]) {
+            for en in entries {
+                if en.sub.is_empty() && !en.label.is_empty() {
+                    assert!(!en.run.is_empty(), "{}", en.label);
+                }
+                walk(en.sub);
+            }
+        }
+        for (_, entries) in crate::menubar::MENUS {
+            walk(entries);
+        }
+    }
+
+    #[test]
+    fn home_submit_binds_session_title() {
+        let cfg = TuiConfig {
+            cwd: std::env::current_dir().unwrap(),
+            harness: HarnessId::Acp,
+            binary: None,
+            model: None,
+            effort: Effort::Medium,
+            mode: Mode::Ask,
+            seed_prompt: None,
+        };
+        let mut app = App::new(cfg, 0);
+        app.composer = "hello there".into();
+        app.cursor = 11;
+        let _ = app.submit_composer();
+        let tab = app.tabs.active_tab();
+        assert!(!tab.is_home());
+        assert_eq!(tab.title, "hello there");
+        // Adapter for generic ACP without binary is unsupported: error item, no panic.
+        assert!(
+            tab.live()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Error(_)))
+        );
+    }
+}
