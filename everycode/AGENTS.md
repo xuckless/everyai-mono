@@ -30,6 +30,7 @@ any ACP agent. Rust and Ratatui, one binary. The rules of the repository's [AGEN
 |---|---|---|
 | `ec-context` | Harness files on disk: detection, the shared store and its links, past sessions, handoff briefs, preferences | `lib.rs` |
 | `ec-harness` | The contract every harness is driven through, and the adapters | `lib.rs`: its five rules are what the interface relies on |
+| `ec-proc` | Every process everycode starts, and its end | `lib.rs`: start programs only with `command` or `Part` (clippy enforces it) |
 | `ec-tui` | The interface | `lib.rs`, then `app.rs` |
 | `ec-cli` | The `everycode` command | `args.rs` |
 

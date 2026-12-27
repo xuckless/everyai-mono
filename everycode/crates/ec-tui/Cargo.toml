@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ec-proc = { workspace = true }
 ec-context = { workspace = true }
 ec-harness = { workspace = true }
 ratatui = { workspace = true }

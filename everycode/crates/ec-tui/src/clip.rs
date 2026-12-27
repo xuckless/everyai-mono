@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,7 @@ pub fn set(text: &str) -> io::Result<()> {
         // The tools stay around to serve the selection; don't wait for them.
         std::thread::spawn(move || {
             for argv in COPY {
-                let child = Command::new(argv[0])
+                let child = ec_proc::command(argv[0])
                     .args(&argv[1..])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
@@ -99,7 +99,7 @@ pub fn set(text: &str) -> io::Result<()> {
 fn read(tools: &[&[&str]], limit: Duration) -> Option<Vec<u8>> {
     let until = Instant::now() + limit;
     tools.iter().find_map(|argv| {
-        let mut child = Command::new(argv[0])
+        let mut child = ec_proc::command(argv[0])
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

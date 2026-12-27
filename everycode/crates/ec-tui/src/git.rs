@@ -22,7 +22,7 @@ pub struct Landing {
 }
 
 fn command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = ec_proc::command("git");
     cmd.arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=false"])

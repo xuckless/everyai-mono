@@ -1,10 +1,11 @@
 //! A harness child process: line-based stdio that never blocks the caller,
 //! and an end that takes everything the child started with it.
 
+use ec_proc::Part;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -72,6 +73,7 @@ fn read_lines(from: impl Read, mut each: impl FnMut(String) -> bool) {
 
 pub struct Process {
     child: Child,
+    part: Part,
     name: String,
     stdin: Option<Sender<String>>,
     lines: Receiver<String>,
@@ -105,7 +107,7 @@ impl Process {
         if !cwd.is_dir() {
             return Err(format!("The folder {} doesn't exist.", cwd.display()));
         }
-        let mut cmd = Command::new(program);
+        let (part, mut cmd) = Part::command(program);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -114,7 +116,6 @@ impl Process {
         for var in drop_env {
             cmd.env_remove(var);
         }
-        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             ErrorKind::NotFound => format!("{program} isn't installed or not on PATH."),
@@ -147,6 +148,7 @@ impl Process {
         });
         Ok(Self {
             child,
+            part,
             name,
             stdin: Some(stdin),
             lines,
@@ -213,26 +215,7 @@ impl Process {
         }
         self.over = true;
         self.stdin = None;
-        #[cfg(unix)]
-        {
-            let family = Family::of(self.pid());
-            if grace > Duration::ZERO {
-                family.signal("-TERM");
-                let deadline = Instant::now() + grace;
-                while Instant::now() < deadline {
-                    let gone = !matches!(self.child.try_wait(), Ok(None));
-                    if gone && family.survivors().is_empty() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-            family.signal("-KILL");
-        }
-        #[cfg(not(unix))]
-        let _ = grace;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.part.end(&mut self.child, grace);
     }
 
     /// [`terminate`](Self::terminate) without making the caller wait.
@@ -256,88 +239,6 @@ fn describe(status: ExitStatus) -> String {
         Some(0) | None => "stopped on its own".into(),
         Some(code) => format!("stopped with exit code {code}"),
     }
-}
-
-/// A process group plus the descendants that left it for groups of their own
-/// (Claude Code runs its shells that way).
-#[cfg(unix)]
-struct Family {
-    leader: u32,
-    /// (pid, pgid) of every descendant when the end began.
-    strays: Vec<(u32, u32)>,
-}
-
-#[cfg(unix)]
-impl Family {
-    fn of(leader: u32) -> Self {
-        let table = process_table();
-        let mut known = vec![leader];
-        let mut strays = Vec::new();
-        let mut next = 0;
-        while let Some(&parent) = known.get(next) {
-            next += 1;
-            for &[pid, ppid, pgid] in table.iter().filter(|row| row[1] == parent) {
-                debug_assert_eq!(ppid, parent);
-                known.push(pid);
-                if pgid != leader {
-                    strays.push((pid, pgid));
-                }
-            }
-        }
-        Self { leader, strays }
-    }
-
-    /// Everything of the family still running (zombies are not).
-    fn survivors(&self) -> Vec<u32> {
-        process_table()
-            .into_iter()
-            .filter(|&[pid, _, pgid]| pgid == self.leader || self.strays.contains(&(pid, pgid)))
-            .map(|[pid, ..]| pid)
-            .collect()
-    }
-
-    fn signal(&self, signal: &str) {
-        let mut targets = vec![format!("-{}", self.leader)];
-        // Asking is for the harness to pass on; only killing goes to each stray.
-        if signal == "-KILL" && !self.strays.is_empty() {
-            targets.extend(self.survivors().iter().map(u32::to_string));
-        }
-        let _ = quiet("/bin/kill")
-            .args([signal, "--"])
-            .args(&targets)
-            .status()
-            .or_else(|_| quiet("kill").args([signal, "--"]).args(&targets).status());
-    }
-}
-
-#[cfg(unix)]
-fn quiet(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
-/// [pid, ppid, pgid] of every process that isn't a zombie.
-#[cfg(unix)]
-fn process_table() -> Vec<[u32; 3]> {
-    let Ok(out) = quiet("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
-        .stdout(Stdio::piped())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split_whitespace();
-            let mut id = || cols.next()?.parse().ok();
-            let row = [id()?, id()?, id()?];
-            (!cols.next()?.starts_with('Z')).then_some(row)
-        })
-        .collect()
 }
 
 #[cfg(all(test, unix))]
@@ -423,32 +324,5 @@ mod tests {
             p.write_line(&line);
         }
         assert!(start.elapsed() < Duration::from_millis(500));
-    }
-
-    /// The child, a grandchild in its group, one in a session of its own, and
-    /// all of them deaf to TERM.
-    #[test]
-    fn ending_takes_the_whole_tree() {
-        const TREE: &str = "trap '' TERM; sleep 71 & setsid sleep 72 & echo ready; wait; wait";
-        type End = fn(Process);
-        let ends: [(&str, End); 2] = [
-            ("terminate", |mut p| p.terminate(Duration::from_millis(200))),
-            ("drop", |p| drop(p)),
-        ];
-        for (name, end) in ends {
-            let mut p = sh(TREE);
-            while p.poll().lines.is_empty() {
-                thread::sleep(Duration::from_millis(5));
-            }
-            thread::sleep(Duration::from_millis(50));
-            let family = Family::of(p.pid());
-            assert_eq!(family.survivors().len(), 3, "{name}: before");
-            end(p);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !family.survivors().is_empty() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(family.survivors(), Vec::<u32>::new(), "{name}: after");
-        }
     }
 }

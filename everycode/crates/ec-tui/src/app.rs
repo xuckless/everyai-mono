@@ -2124,7 +2124,7 @@ mod tests {
         std::fs::write(cwd.join("a.txt"), "one\n").unwrap();
         if repo {
             for args in [&["init", "-q"][..], &["add", "."], &["commit", "-qm", "x"]] {
-                let ok = std::process::Command::new("git")
+                let ok = ec_proc::command("git")
                     .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                     .args(args)
                     .env("GIT_CONFIG_GLOBAL", "/dev/null")

@@ -145,6 +145,7 @@ version = "0.1.0"
 dependencies = [
  "ec-context",
  "ec-harness",
+ "ec-proc",
  "ec-tui",
  "serde_json",
  "signal-hook",
@@ -155,6 +156,7 @@ dependencies = [
 name = "ec-context"
 version = "0.1.0"
 dependencies = [
+ "ec-proc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -166,7 +168,16 @@ name = "ec-harness"
 version = "0.1.0"
 dependencies = [
  "ec-context",
+ "ec-proc",
  "serde_json",
+]
+
+[[package]]
+name = "ec-proc"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "signal-hook",
 ]
 
 [[package]]
@@ -175,6 +186,7 @@ version = "0.1.0"
 dependencies = [
  "ec-context",
  "ec-harness",
+ "ec-proc",
  "image-webp",
  "png",
  "pulldown-cmark",

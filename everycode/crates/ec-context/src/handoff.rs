@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::history::{HistoryItem, clip, start_of};
 use crate::store::HarnessId;
@@ -206,7 +206,7 @@ fn one_line(text: &str) -> String {
 
 /// The branch (with its distance from upstream) and the changed files.
 fn git_status(cwd: &Path) -> Option<(String, Vec<String>)> {
-    let output = Command::new("git")
+    let output = ec_proc::command("git")
         .args(["--no-optional-locks", "status", "--short", "--branch"])
         .current_dir(cwd)
         .stdin(Stdio::null())

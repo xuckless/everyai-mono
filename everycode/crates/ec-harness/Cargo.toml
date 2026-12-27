@@ -10,5 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ec-proc = { workspace = true }
 ec-context = { workspace = true }
 serde_json = { workspace = true }

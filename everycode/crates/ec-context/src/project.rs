@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::links::skill_names;
 use crate::store::{Store, claude_home, codex_home};
@@ -30,7 +30,7 @@ pub fn project_files(root: &Path, limit: usize) -> Vec<String> {
 }
 
 fn git_files(root: &Path, limit: usize) -> Option<BTreeSet<String>> {
-    let mut child = Command::new("git")
+    let mut child = ec_proc::command("git")
         .args(["ls-files", "-co", "--exclude-standard", "-z"])
         .current_dir(root)
         .stdin(Stdio::null())

@@ -28,6 +28,11 @@ fn main() {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if let [watch, mark] = args.as_slice()
+        && watch == ec_proc::WATCH
+    {
+        return ec_proc::watch(mark);
+    }
     let output = match args::parse(&args) {
         Ok(Parsed::Help(text)) => Output {
             out: text,
@@ -88,6 +93,9 @@ fn call(cmd: Cmd, words: Vec<String>, opts: Opts) -> Result<Output, Failure> {
             env::current_dir().map_err(|e| failed(format!("can't tell the current folder: {e}")))?
         }
     };
+    // Whatever runs from here on ends with this process, however that ends.
+    let _guard = ec_proc::Guard::start()
+        .map_err(|e| failed(format!("can't start the watcher that cleans up: {e}")))?;
     let place = Place {
         home,
         cwd,

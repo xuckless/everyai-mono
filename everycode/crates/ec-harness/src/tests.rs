@@ -443,7 +443,7 @@ fn ending_an_adapter_leaves_nothing_running() {
             let pid = said.trim_start_matches("text ").to_owned();
             // A zombie waiting for init has ended too.
             let lives = || {
-                let ps = std::process::Command::new("ps")
+                let ps = ec_proc::command("ps")
                     .args(["-o", "stat=", "-p", &pid])
                     .output()
                     .expect("ps");

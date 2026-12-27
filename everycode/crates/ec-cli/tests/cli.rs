@@ -23,7 +23,7 @@ impl World {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_everycode"));
+        let mut command = ec_proc::command(env!("CARGO_BIN_EXE_everycode"));
         command
             .args(args)
             .env_clear()

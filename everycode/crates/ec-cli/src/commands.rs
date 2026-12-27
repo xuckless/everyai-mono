@@ -3,7 +3,7 @@
 use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -271,7 +271,8 @@ fn on_path(program: &str) -> bool {
 
 /// The first line of `<binary> --version`, if it answers in time.
 fn version(binary: &Path) -> Option<String> {
-    let mut child = Command::new(binary)
+    let (part, mut cmd) = ec_proc::Part::command(&binary.to_string_lossy());
+    let mut child = cmd
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -287,8 +288,7 @@ fn version(binary: &Path) -> Option<String> {
         let _ = send.send(String::from_utf8_lossy(&text).into_owned());
     });
     let answer = receive.recv_timeout(VERSION_TIMEOUT).ok();
-    let _ = child.kill();
-    let _ = child.wait();
+    part.end(&mut child, Duration::ZERO);
     answer?.lines().map(|l| line(l, 40)).find(|l| !l.is_empty())
 }
 

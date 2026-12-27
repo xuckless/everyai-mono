@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ec-proc",
     "crates/ec-context",
     "crates/ec-harness",
     "crates/ec-tui",
@@ -22,6 +23,7 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+ec-proc = { path = "crates/ec-proc" }
 ec-context = { path = "crates/ec-context" }
 ec-harness = { path = "crates/ec-harness" }
 ec-tui = { path = "crates/ec-tui" }
@@ -32,6 +34,7 @@ ratatui = "0.29"
 unicode-width = "=0.2.0"
 unicode-segmentation = "1"
 signal-hook = "0.3"
+rustix = { version = "0.38", features = ["process"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 png = { version = "0.18", default-features = false }
 zune-jpeg = "0.5"

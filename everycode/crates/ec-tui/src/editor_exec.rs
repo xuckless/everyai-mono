@@ -100,7 +100,7 @@ fn command(argv: &[String]) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("no command to run"))?;
-    let mut command = Command::new(program);
+    let mut command = ec_proc::command(program);
     command.args(args);
     Ok(command)
 }

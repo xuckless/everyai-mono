@@ -31,7 +31,6 @@ mod test_support {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -73,7 +72,7 @@ mod test_support {
 
     /// Git without the user's own settings.
     pub fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = ec_proc::command("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "init.defaultBranch=main"])
             .args(args)
