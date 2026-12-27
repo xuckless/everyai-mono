@@ -44,8 +44,9 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::io::{self, IsTerminal, Stdout, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How everycode was started.
@@ -102,6 +103,64 @@ pub fn run(cfg: Config) -> io::Result<()> {
     result.and(left)
 }
 
+/// Reads the terminal on a thread of its own. When the terminal is closed the
+/// reader never comes back from its read; the main loop must, to stop the agents.
+struct Input {
+    events: Receiver<io::Result<Event>>,
+    reading: Arc<Mutex<()>>,
+    wanted: Arc<AtomicBool>,
+}
+
+impl Input {
+    fn start() -> Self {
+        let (tx, events) = mpsc::channel();
+        let (reading, wanted) = (Arc::new(Mutex::new(())), Arc::new(AtomicBool::new(false)));
+        let (turn, yields) = (reading.clone(), wanted.clone());
+        std::thread::spawn(move || {
+            loop {
+                if yields.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let _turn = turn.lock();
+                let next = match event::poll(IDLE) {
+                    Ok(false) => continue,
+                    Ok(true) => event::read(),
+                    Err(e) => Err(e),
+                };
+                let failed = next.is_err();
+                if tx.send(next).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Self {
+            events,
+            reading,
+            wanted,
+        }
+    }
+
+    /// Run `f` while nothing here reads the terminal: another program has it.
+    fn away<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.wanted.store(true, Ordering::SeqCst);
+        let turn = self.reading.lock();
+        let out = f();
+        self.wanted.store(false, Ordering::SeqCst);
+        drop(turn);
+        out
+    }
+
+    /// The next event within `wait`.
+    fn next(&self, wait: Duration) -> io::Result<Option<Event>> {
+        match self.events.recv_timeout(wait) {
+            Ok(event) => event.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    }
+}
+
 fn event_loop(
     term: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -110,6 +169,7 @@ fn event_loop(
     let mut dirty = true;
     let mut drawn = Instant::now();
     let mut title = String::new();
+    let input = Input::start();
     while !app.quit && !ended.load(Ordering::Relaxed) {
         dirty |= app.poll();
         if dirty || (app.animating() && drawn.elapsed() >= TICK) {
@@ -126,9 +186,9 @@ fn event_loop(
         }
         let mut wait = if app.animating() { BUSY } else { IDLE };
         // Everything typed so far, then one frame.
-        while event::poll(wait)? {
+        while let Some(event) = input.next(wait)? {
             wait = Duration::ZERO;
-            dirty |= match event::read()? {
+            dirty |= match event {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     app.on_key(k);
                     true
@@ -148,7 +208,7 @@ fn event_loop(
             }
         }
         for effect in std::mem::take(&mut app.effects) {
-            perform(effect, term, app);
+            input.away(|| perform(effect, term, app));
             dirty = true;
         }
     }
