@@ -83,7 +83,7 @@ flowchart LR
 `backend-exp/` (Zig 0.17 on [Anole](https://github.com/xuckless/anole)) is optional for Code with outside agents. It
 provides the chat tool loop (SSE), an OpenAI-compatible gateway the EveryAI harness uses, the model catalog, images,
 and the remote-control relay. In the dev build it holds no provider keys: calls run on the key the user adds in the
-app. The full `/v1` contract is in [`AGENTS.md`](../AGENTS.md#v1-contract-backend-exp--app); setup and endpoints are in
+app. The full `/v1` contract is in [`docs/agents/api-v1.md`](agents/api-v1.md); setup and endpoints are in
 [`backend-exp/README.md`](../backend-exp/README.md).
 
 ## Repository

@@ -1,8 +1,8 @@
 # Contributing
 
 Thanks for helping with EveryAI. It is in alpha, so expect rough edges and fast changes.
-[`AGENTS.md`](AGENTS.md) has the working notes (rules, the `/v1` contract, decisions, progress); read it before a
-larger change, and if you use a coding agent, point it there.
+[`AGENTS.md`](AGENTS.md) has the rules, the decisions and an index of the notes per subsystem
+([`docs/agents/`](docs/agents/)); read it before a larger change, and if you use a coding agent, point it there.
 
 ## Branches and pull requests
 

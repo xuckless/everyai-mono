@@ -24,7 +24,7 @@ typedef RemoteHostInfo = ({String id, String name, String platform, bool online,
 /// A webhook on the account (`GET /v1/hooks`); the secret is only in [RemoteApi.createHook]'s answer.
 typedef HookInfo = ({String id, String name, String hostId, String url, DateTime? lastDelivery, int pending});
 
-/// The backend's `/v1/remote` REST endpoints (see AGENTS.md) and `/v1/hooks` (backend-exp `hooks.zig`).
+/// The backend's `/v1/remote` REST endpoints (see docs/agents/api-v1.md) and `/v1/hooks` (backend-exp `hooks.zig`).
 final class RemoteApi {
   const RemoteApi(this._api, {required this.authenticated});
 

@@ -218,7 +218,7 @@ const _sessionClose = '</everyai-session>';
   return (text.substring(_sessionOpen.length, end).trim(), text.substring(end + _sessionClose.length).trimLeft());
 }
 
-/// The question-card client tool (see AGENTS.md "Question cards").
+/// The question-card client tool (see docs/agents/chat-and-artifacts.md).
 const askUserQuestionTool = 'ask_user_question';
 
 /// Registered with `client_tools` when a session starts.

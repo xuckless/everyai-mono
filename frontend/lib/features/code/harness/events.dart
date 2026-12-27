@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 /// Harness events, decoded tolerantly: fields the app doesn't use are kept in
 /// [HarnessEvent.raw], unknown kinds become [UnknownEvent]. The EveryAI
 /// harness emits the `kind`s of OpenHands' agent-server (v1.59, see
-/// AGENTS.md), which the app first ran on.
+/// docs/agents/code-sessions.md), which the app first ran on.
 @immutable
 sealed class HarnessEvent {
   const HarnessEvent({required this.id, required this.raw});
