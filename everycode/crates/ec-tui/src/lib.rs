@@ -1,169 +1,185 @@
-//! Ratatui interface for `everycode` — a TUI in no way worse than a GUI.
+//! The terminal interface of everycode.
 //!
-//! Patterns ported from skink-ui (MIT/Apache-2.0): tabs, top menu bar,
-//! context-aware right-click menus, splits, fuzzy picker, theme, OSC-52
-//! clipboard, editor shell-out. Layout follows OpenCode's home/session routes.
+//! `app` holds the state and does the work, `input` turns keys and mouse
+//! into actions, `view` draws. A `session` is one conversation with a harness;
+//! `transcript` lays it out. Slow work runs in `jobs`, so this thread only ever
+//! folds events and draws.
 
+pub mod action;
 pub mod app;
+pub mod ask;
 pub mod banner;
+pub mod board;
 pub mod clip;
-pub mod code_view;
+pub mod complete;
 pub mod composer;
 pub mod context_menu;
-pub mod diff_view;
+pub mod diff;
 pub mod editor_exec;
-pub mod home;
+pub mod git;
+pub mod highlight;
+pub mod info;
+pub mod input;
+pub mod jobs;
 pub mod markdown;
 pub mod menubar;
+pub mod panel;
 pub mod paste;
 pub mod picker;
 pub mod picture;
-pub mod session_view;
-pub mod splits;
-pub mod tabs;
+pub mod rail;
+pub mod session;
+pub mod tab;
+pub mod terminal;
+#[cfg(test)]
+mod test_dir;
+pub mod text;
 pub mod theme;
+pub mod transcript;
+pub mod view;
 
-pub use app::{App, EditorRequest};
-pub use clip::set as clip_set;
-
-use ec_context::HarnessId;
-use ec_harness::Effort;
-use ratatui::crossterm::{
-    event::{self, Event, KeyEventKind},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen},
-};
+use app::{App, Effect};
+use ec_context::{HarnessId, HarnessPrefs};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
-pub struct TuiConfig {
+/// How everycode was started.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
     pub cwd: PathBuf,
-    pub harness: HarnessId,
-    pub binary: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<Effort>,
-    pub mode: Option<String>,
-    pub seed_prompt: Option<String>,
+    pub home: PathBuf,
+    /// `None` uses the harness of last time.
+    pub harness: Option<HarnessId>,
+    /// Given on the command line; wins over saved preferences.
+    pub overrides: HarnessPrefs,
+    /// Sent as soon as the interface is up.
+    pub prompt: Option<String>,
+    /// A session id of `harness` to open.
+    pub resume: Option<String>,
+    /// Refresh the context links in the background at start.
+    pub sync: bool,
 }
 
-pub fn banner() -> &'static str {
-    "everycode"
-}
+/// How often harnesses are listened to: often while they talk.
+const BUSY: Duration = Duration::from_millis(25);
+const IDLE: Duration = Duration::from_millis(100);
+/// Spinners turn, and clocks tick, this often.
+const TICK: Duration = Duration::from_millis(100);
 
-fn handle_editor<B>(term: &mut Terminal<B>, app: &mut App, req: EditorRequest)
-where
-    B: ratatui::backend::Backend + Write,
-{
-    match req {
-        EditorRequest::Edit(path, line) => {
-            if let Err(e) = editor_exec::edit_file(&path, line, term) {
-                app.notice(format!("editor failed: {e}"));
-            }
-        }
-        EditorRequest::Draft(path) => {
-            if let Err(e) = editor_exec::edit_file(&path, None, term) {
-                app.notice(format!("editor failed: {e}"));
-            }
-            app.reload_draft(&path);
-        }
-    }
-}
-
-/// Full TUI loop. Syncs context links non-destructively first (create-only,
-/// adopt=false). Requires a real terminal on stdin and stdout.
-pub fn run(cfg: TuiConfig) -> io::Result<()> {
+pub fn run(cfg: Config) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "everycode TUI needs a terminal (use sync/status/recall instead)",
+        return Err(io::Error::other(
+            "the interface needs a terminal; for scripts there is everycode run",
         ));
     }
-    let links = app::sync_links(&cfg.cwd).unwrap_or(0);
-    let mut app = App::new(cfg, links);
-
-    ratatui::crossterm::terminal::enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        ratatui::crossterm::event::EnableMouseCapture,
-        ratatui::crossterm::event::EnableBracketedPaste
-    )?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut term = Terminal::new(backend)?;
-
-    let result = (|| -> io::Result<()> {
-        loop {
-            term.draw(|f| app.draw(f))?;
-            app.drain_events();
-            if app.quit {
-                break;
-            }
-            if event::poll(Duration::from_millis(50))? {
-                match event::read()? {
-                    Event::Key(k)
-                        if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        if let Some(req) = app.on_key(k) {
-                            handle_editor(&mut term, &mut app, req);
-                        }
-                    }
-                    Event::Mouse(m) => {
-                        if let Some(req) = app.on_mouse(m) {
-                            handle_editor(&mut term, &mut app, req);
-                        }
-                    }
-                    Event::Paste(text) => app.on_paste(text),
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    app.shutdown();
-    let _ = ratatui::crossterm::terminal::disable_raw_mode();
-    let _ = execute!(
-        term.backend_mut(),
-        LeaveAlternateScreen,
-        ratatui::crossterm::event::DisableMouseCapture,
-        ratatui::crossterm::event::DisableBracketedPaste
+    let ended = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+        signal_hook::flag::register(signal, ended.clone())?;
+    }
+    // Raw mode turns Ctrl+C into a key. While an editor or a sign-in has the
+    // terminal it is a signal again, meant for them and not for us.
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::default())?;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = terminal::leave(&mut io::stdout());
+        hook(info);
+    }));
+    terminal::enter(&mut io::stdout())?;
+    let mut app = App::new(
+        cfg,
+        theme::Theme::detect(),
+        Arc::new(ec_harness::adapter_for),
     );
-    let _ = term.show_cursor();
-    result
+    let result = Terminal::new(CrosstermBackend::new(io::stdout()))
+        .and_then(|mut term| event_loop(&mut term, &mut app, &ended));
+    let left = terminal::leave(&mut io::stdout());
+    app.shut_down();
+    result.and(left)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    #[test]
-    fn banner_word() {
-        assert_eq!(banner(), "everycode");
+fn event_loop(
+    term: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    ended: &AtomicBool,
+) -> io::Result<()> {
+    let mut dirty = true;
+    let mut drawn = Instant::now();
+    let mut title = String::new();
+    while !app.quit && !ended.load(Ordering::Relaxed) {
+        dirty |= app.poll();
+        if dirty || (app.animating() && drawn.elapsed() >= TICK) {
+            term.draw(|f| app.draw(f))?;
+            drawn = Instant::now();
+            dirty = false;
+            if app.window_title() != title {
+                title = app.window_title();
+                ratatui::crossterm::execute!(
+                    io::stdout(),
+                    ratatui::crossterm::terminal::SetTitle(&title)
+                )?;
+            }
+        }
+        let mut wait = if app.animating() { BUSY } else { IDLE };
+        // Everything typed so far, then one frame.
+        while event::poll(wait)? {
+            wait = Duration::ZERO;
+            dirty |= match event::read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    app.on_key(k);
+                    true
+                }
+                Event::Mouse(m) => app.on_mouse(m),
+                Event::Paste(text) => {
+                    app.on_paste(&text);
+                    true
+                }
+                Event::Resize(..) => true,
+                Event::FocusGained => std::mem::replace(&mut app.focused, true),
+                Event::FocusLost => std::mem::replace(&mut app.focused, false),
+                Event::Key(_) => false,
+            };
+            if app.quit || !app.effects.is_empty() {
+                break;
+            }
+        }
+        for effect in std::mem::take(&mut app.effects) {
+            perform(effect, term, app);
+            dirty = true;
+        }
     }
+    Ok(())
+}
 
-    #[test]
-    fn home_render_smoke() {
-        let cfg = TuiConfig {
-            cwd: std::env::current_dir().unwrap(),
-            harness: HarnessId::Claude,
-            binary: None,
-            model: None,
-            effort: None,
-            mode: None,
-            seed_prompt: None,
-        };
-        let mut app = App::new(cfg, 3);
-        let backend = TestBackend::new(100, 30);
-        let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let buf = term.backend().buffer().clone();
-        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("everyai-mono"), "repo line missing:\n{text}");
-        assert!(text.contains("links synced"), "badge missing:\n{text}");
+fn perform(effect: Effect, term: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) {
+    let done = match effect {
+        Effect::Notify(text) => {
+            let mut out = io::stdout();
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            write!(out, "\x07\x1b]9;{text}\x07").and_then(|()| out.flush())
+        }
+        Effect::Edit(path, line) => editor_exec::edit_file(&path, line, term),
+        Effect::Run(argv) => {
+            let cwd = app.cur().session.cfg.cwd.clone();
+            editor_exec::run_in_terminal(&argv, &cwd, term)
+        }
+        Effect::Draft => {
+            let path =
+                std::env::temp_dir().join(format!("everycode-prompt-{}.md", std::process::id()));
+            std::fs::write(&path, app.cur().composer.text())
+                .and_then(|()| editor_exec::edit_file(&path, None, term))
+                .and_then(|()| std::fs::read_to_string(&path))
+                .map(|text| {
+                    app.tab().composer.set_text(text.trim_end());
+                    let _ = std::fs::remove_file(&path);
+                })
+        }
+    };
+    if let Err(e) = done {
+        app.fail(e.to_string());
     }
 }

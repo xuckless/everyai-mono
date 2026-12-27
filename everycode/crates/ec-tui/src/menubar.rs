@@ -1,11 +1,13 @@
 //! Top menu bar. Pattern ported from skink-ui (MIT/Apache-2.0): `Entry`
 //! data table, `Dropdown` that never lands on a separator, narrow `≡` fold.
 
+use crate::action::{Action, keys_for};
 use crate::context_menu::When;
 use crate::theme::Theme;
+use ec_context::HarnessId;
 use ratatui::{
     Frame,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -13,19 +15,20 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-/// One menu entry: label + run (empty label = separator), or a submenu.
+/// One menu entry: a label and what it does, a separator (no label), or a
+/// submenu.
 #[derive(Debug)]
 pub struct Entry {
     pub label: &'static str,
-    pub run: &'static str,
+    pub run: Action,
     pub when: When,
     pub sub: &'static [Entry],
 }
 
-pub const fn e(label: &'static str, run: &'static str) -> Entry {
+pub const fn e(label: &'static str, run: Action) -> Entry {
     w(When::Always, label, run)
 }
-pub const fn w(when: When, label: &'static str, run: &'static str) -> Entry {
+pub const fn w(when: When, label: &'static str, run: Action) -> Entry {
     Entry {
         label,
         run,
@@ -36,71 +39,89 @@ pub const fn w(when: When, label: &'static str, run: &'static str) -> Entry {
 pub const fn s(label: &'static str, sub: &'static [Entry]) -> Entry {
     Entry {
         label,
-        run: "",
+        run: Action::None,
         when: When::Always,
         sub,
     }
 }
-pub const SEP: Entry = e("", "");
+pub const SEP: Entry = e("", Action::None);
 
-const HANDOFF: &[Entry] = &[
-    e("Claude Code", "Handoff:CLAUDE"),
-    e("Codex", "Handoff:CODEX"),
-    e("OpenCode", "Handoff:OPENCODE"),
-    e("Antigravity", "Handoff:ANTIGRAVITY"),
+pub const HANDOFF: &[Entry] = &[
+    e("Claude Code", Action::HandoffTo(HarnessId::Claude)),
+    e("Codex", Action::HandoffTo(HarnessId::Codex)),
+    e("OpenCode", Action::HandoffTo(HarnessId::OpenCode)),
+    e("Antigravity", Action::HandoffTo(HarnessId::Antigravity)),
 ];
 
 const FILE: &[Entry] = &[
-    e("New tab", "NewTab"),
-    e("Close tab", "CloseTab"),
-    e("Close other tabs", "CloseOthers"),
+    e("New session", Action::NewTab),
+    e("Open session…", Action::Sessions),
+    e("Reopen closed tab", Action::ReopenTab),
     SEP,
-    e("Reopen closed tab", "ReopenClosedTab"),
+    e("Close tab", Action::CloseTab),
+    e("Close other tabs", Action::CloseOthers),
     SEP,
-    e("Quit", "Quit"),
+    e("Quit", Action::Quit),
 ];
 const EDIT: &[Entry] = &[
-    e("Copy", "Copy"),
-    e("Paste", "Paste"),
+    e("Copy", Action::Copy),
+    e("Paste", Action::Paste),
+    e("Find…", Action::Find),
     SEP,
-    e("Clear composer", "ClearComposer"),
-    e("Draft in editor", "DraftInEditor"),
+    e("Clear input", Action::ClearInput),
+    e("Write in editor", Action::Editor),
+    SEP,
+    e("Attach file…", Action::AttachFile),
+    e("Insert skill…", Action::AttachSkill),
 ];
 const VIEW: &[Entry] = &[
-    e("Command palette", "CommandPalette"),
+    e("Command palette", Action::Palette),
+    e("Board", Action::Board),
     SEP,
-    e("Toggle diff split", "ToggleSplit"),
-    e("Open code split", "OpenCodeSplit"),
+    e("Changes", Action::Changes),
+    e("Open file…", Action::ViewFile),
+    e("Close side panel", Action::ClosePanel),
     SEP,
-    e("Next tab", "NextTab"),
-    e("Previous tab", "PrevTab"),
+    e("Show or fold all details", Action::UnfoldAll),
+    e("Start of conversation", Action::ToTop),
+    e("Latest", Action::ToEnd),
+    SEP,
+    e("Next tab", Action::NextTab),
+    e("Previous tab", Action::PrevTab),
+    e("Next session that needs you", Action::NextWaiting),
 ];
 const SESSION: &[Entry] = &[
-    e("New tab", "NewTab"),
-    e("Close tab", "CloseTab"),
+    e("Stop", Action::Stop),
+    e("Start over", Action::Clear),
     SEP,
-    s("Hand off to another harness…", HANDOFF),
-    e("Show usage", "ShowUsage"),
-    e("Compact", "Compact"),
+    s("Hand off to", HANDOFF),
+    e("Fork", Action::Fork),
+    e("Rewind one turn", Action::Rewind),
+    e("Compact context", Action::Compact),
+    SEP,
+    e("Own git worktree", Action::Worktree),
+    e("Rename tab…", Action::RenameTab),
+    e("Usage", Action::Usage),
 ];
 const HARNESS: &[Entry] = &[
-    e("Switch harness…", "SwitchHarnessMenu"),
-    e("Switch model…", "SwitchModel"),
-    e("Switch effort…", "SwitchEffort"),
-    e("Switch mode…", "SwitchMode"),
+    e("Harness…", Action::PickHarness),
+    e("Model…", Action::PickModel),
+    e("Effort…", Action::PickEffort),
+    e("Mode…", Action::PickMode),
+    e("Next mode", Action::NextMode),
     SEP,
-    e("Interrupt", "Interrupt"),
+    e("How to sign in", Action::SignIn),
 ];
 const CONTEXT: &[Entry] = &[
-    e("Sync now", "SyncNow"),
-    e("Recall sessions…", "Recall"),
+    e("Sync links", Action::Sync),
+    e("Search past sessions…", Action::SearchSessions),
     SEP,
-    e("Save to memory", "SaveMemory"),
-    e("Save to scratchpad", "SaveScratch"),
+    e("Save last reply to memory", Action::SaveMemory),
+    e("Save last reply to scratchpad", Action::SaveScratch),
 ];
 const HELP: &[Entry] = &[
-    e("Key bindings", "HelpKeys"),
-    e("About everycode", "HelpAbout"),
+    e("Keys and commands", Action::Help),
+    e("Doctor", Action::Doctor),
 ];
 
 pub static MENUS: &[(&str, &[Entry])] = &[
@@ -171,7 +192,7 @@ impl Bar {
 /// What a dropdown key did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropKey {
-    Run(&'static str),
+    Run(Action),
     Open(usize),
     Close,
     /// Esc at submenu depth: `Menu` already popped one level; keep it open.
@@ -370,29 +391,28 @@ impl Dropdown {
         true
     }
 
-    pub fn click(&mut self, ev: MouseEvent) -> Option<DropKey> {
-        let MouseEventKind::Down(MouseButton::Left) = ev.kind else {
-            return None;
-        };
-        let i = self.entry_at(Position::new(ev.column, ev.row))?;
-        self.item = i;
-        if self.entries[i].sub.is_empty() && !self.entries[i].label.is_empty() {
-            Some(DropKey::Run(self.entries[i].run))
-        } else if !self.entries[i].sub.is_empty() {
-            Some(DropKey::Open(i))
-        } else {
-            None
-        }
-    }
-
     pub fn render(&mut self, frame: &mut Frame, t: &Theme, at: Position, min_y: u16) {
         let full = frame.area();
-        // Label (+ " ▸" for submenus) + 1 space each side + border.
-        // No key-hint field exists on Entry, so nothing to reserve for one.
+        if full.is_empty() {
+            self.rect = Rect::default();
+            self.hits.clear();
+            return;
+        }
+        // Label, then the key it is bound to (or ▸ for a submenu).
+        let hint = |e: &Entry| {
+            if e.sub.is_empty() {
+                keys_for(e.run)
+            } else {
+                "▸"
+            }
+        };
         let lw = self
             .entries
             .iter()
-            .map(|e| e.label.width() + if e.sub.is_empty() { 0 } else { 2 })
+            .map(|e| match (e.label.width(), hint(e).width()) {
+                (l, 0) => l,
+                (l, h) => l + 3 + h,
+            })
             .max()
             .unwrap_or(4);
         // Never full-bleed: at least 1 col from the right (and bottom) edge.
@@ -403,21 +423,15 @@ impl Dropdown {
             .min(full.bottom().saturating_sub(min_y).saturating_sub(1)))
         .max(3)
         .min(full.height);
-        // Keep >=1 margin from frame edges where the frame is big enough.
-        let left = full.x + 1;
-        let top = (full.y + 1).max(min_y);
-        let hi_x = full.right().saturating_sub(1).saturating_sub(width);
-        let hi_y = full.bottom().saturating_sub(1).saturating_sub(height);
-        let x = if hi_x >= left {
-            at.x.clamp(left, hi_x)
-        } else {
-            at.x.min(hi_x).max(full.x)
-        };
-        let y = if hi_y >= top {
-            at.y.clamp(top, hi_y)
-        } else {
-            at.y.clamp(min_y, hi_y.max(min_y))
-        };
+        // Keep a column and a row of margin, but never leave the frame: a
+        // tiny one gives up the margin first.
+        let hi_x = full.right().saturating_sub(width + 1);
+        let hi_y = full.bottom().saturating_sub(height + 1);
+        let x = at.x.min(hi_x).max(full.x + 1).min(full.right() - width);
+        let y =
+            at.y.min(hi_y)
+                .max((full.y + 1).max(min_y))
+                .min(full.bottom() - height);
         let rect = Rect {
             x,
             y,
@@ -429,11 +443,12 @@ impl Dropdown {
         let block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(t.blue())
+            .border_style(t.border())
             .style(Style::new().bg(t.c(t.bg_popup)).fg(t.c(t.fg)));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
-        let rows = usize::from(inner.height).max(1);
+        // None at all on a terminal under three rows high.
+        let rows = usize::from(inner.height);
         self.ensure_visible();
         let top = self.top;
         self.hits.clear();
@@ -455,18 +470,24 @@ impl Dropdown {
             self.hits.push((y, i));
             let selected = i == self.item;
             let bg = t.c(if selected { t.bg_sel } else { t.bg_popup });
-            let suffix = if entry.sub.is_empty() { "" } else { " ▸" };
             let mut style = Style::new()
-                .fg(t.c(if selected { t.fg } else { t.dim }))
+                .fg(t.c(if selected { t.fg } else { t.fg_muted }))
                 .bg(bg);
             if selected {
                 style = style.add_modifier(Modifier::BOLD);
             }
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!(" {}{} ", entry.label, suffix),
-                    style,
-                )))
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!(" {}", entry.label), style),
+                    Span::styled(
+                        format!(
+                            "{:>1$} ",
+                            hint(entry),
+                            usize::from(inner.width).saturating_sub(entry.label.width() + 2)
+                        ),
+                        t.dim().bg(bg),
+                    ),
+                ]))
                 .style(Style::new().bg(bg)),
                 row,
             );
@@ -474,13 +495,16 @@ impl Dropdown {
     }
 }
 
-/// The open menu-bar menu: a stack of dropdowns (bar menu, then submenus).
+/// An open menu: a stack of dropdowns (the menu, then its submenus). It hangs
+/// from the bar, or was opened at a point as a context menu.
 pub struct Menu {
     pub bar: Bar,
     pub menu: usize,
     levels: Vec<Dropdown>,
     /// Bar-title x-ranges, captured in `render` (shifted from `Bar::titles`).
     titles: Vec<(u16, u16, usize)>,
+    /// Where a context menu was asked for; `None` for a bar menu.
+    anchor: Option<Position>,
 }
 
 impl Menu {
@@ -492,7 +516,22 @@ impl Menu {
             menu,
             levels: vec![Dropdown::new(menus[menu].1.iter())],
             titles: Vec::new(),
+            anchor: None,
         }
+    }
+
+    /// A context menu at `pos`: submenus, but no bar to move along.
+    pub fn at(entries: Vec<&'static Entry>, pos: Position) -> Menu {
+        Self {
+            levels: vec![Dropdown::new(entries.into_iter())],
+            anchor: Some(pos),
+            ..Self::new(Bar::Full, 0)
+        }
+    }
+
+    /// Whether `pos` is on any open level, its border included.
+    pub fn contains(&self, pos: Position) -> bool {
+        self.levels.iter().any(|l| l.rect.contains(pos))
     }
 
     pub fn last(&mut self) -> &mut Dropdown {
@@ -502,8 +541,11 @@ impl Menu {
         &self.levels
     }
 
+    /// Open another of the bar's menus; a context menu stays as it is.
     pub fn switch(&mut self, idx: usize) {
-        *self = Menu::new(self.bar, idx);
+        if self.anchor.is_none() {
+            *self = Menu::new(self.bar, idx);
+        }
     }
 
     /// Hover applies to the top (deepest) level. While open, hovering
@@ -555,9 +597,9 @@ impl Menu {
         }
     }
 
-    /// Mouse activation of entry `item` in level `level`: returns the run
-    /// string for a leaf, or pushes its submenu and returns None.
-    pub fn activate(&mut self, level: usize, item: usize) -> Option<&'static str> {
+    /// Mouse activation of entry `item` in level `level`: returns the
+    /// action of a leaf, or pushes its submenu and returns None.
+    pub fn activate(&mut self, level: usize, item: usize) -> Option<Action> {
         let (run, sub) = self
             .levels
             .get(level)
@@ -582,6 +624,7 @@ impl Menu {
                 self.levels.pop();
                 return DropKey::Used;
             }
+            KeyCode::Left if self.anchor.is_some() => return DropKey::Close,
             KeyCode::Left => {
                 let n = self.bar.menus().len();
                 if n > 0 {
@@ -597,6 +640,7 @@ impl Menu {
                     .get(self.levels[0].item)
                     .is_some_and(|en| !en.sub.is_empty());
                 if !has_sub {
+                    // With no bar there is nowhere to go; keep the key.
                     let n = self.bar.menus().len();
                     self.switch((self.menu + 1) % n);
                     return DropKey::Used;
@@ -615,11 +659,14 @@ impl Menu {
         }
     }
 
+    /// `x` places a bar menu under its title; a context menu ignores it.
     pub fn render(&mut self, frame: &mut Frame, t: &Theme, x: u16) {
         // `x` is this menu's title x0; shift `Bar::titles` so hover can
         // hit every title, not only the open one.
         let base = self.bar.titles(0);
-        if let Some(cur) = base.get(self.menu) {
+        if self.anchor.is_none()
+            && let Some(cur) = base.get(self.menu)
+        {
             let shift = x as i32 - cur.0 as i32;
             self.titles = base
                 .iter()
@@ -635,9 +682,12 @@ impl Menu {
         // Cascade: each deeper level hangs off its parent's right edge
         // (minus the shared border column), aligned with the parent's
         // selected entry row. Per-level rects are stored by `render`.
-        let mut at = Position { x, y: 1 };
+        let (mut at, min_y) = match self.anchor {
+            Some(pos) => (pos, 0),
+            None => (Position { x, y: 1 }, 1),
+        };
         for level in self.levels.iter_mut() {
-            level.render(frame, t, at, 1);
+            level.render(frame, t, at, min_y);
             let r = level.rect();
             let entry_y = level
                 .hits
@@ -666,7 +716,14 @@ mod tests {
         }
     }
 
-    static TRIMMED: &[Entry] = &[SEP, e("Copy", "Copy"), SEP, SEP, e("Paste", "Paste"), SEP];
+    static TRIMMED: &[Entry] = &[
+        SEP,
+        e("Copy", Action::Copy),
+        SEP,
+        SEP,
+        e("Paste", Action::Paste),
+        SEP,
+    ];
 
     #[test]
     fn dropdown_trims_seps_and_never_lands_on_one() {
@@ -676,7 +733,7 @@ mod tests {
         assert_eq!(d.item, 0);
         assert_eq!(d.key(key(KeyCode::Down)), DropKey::Used);
         assert!(!d.entries[d.item].label.is_empty());
-        assert_eq!(d.key(key(KeyCode::Enter)), DropKey::Run("Paste"));
+        assert_eq!(d.key(key(KeyCode::Enter)), DropKey::Run(Action::Paste));
     }
 
     #[test]
@@ -712,7 +769,7 @@ mod tests {
     fn dropdown_hover_sets_item_and_ignores_seps_and_outside() {
         let mut d = Dropdown::new(MENUS[0].1.iter()); // File
         let buf = render_dropdown(&mut d);
-        // Inner starts at y=2; rows: New, Close, CloseOthers, sep, Reopen, sep, Quit.
+        // Inner starts at y=2; rows: New, Open, Reopen, sep, Close, CloseOthers, sep, Quit.
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains('─'), "separator row must draw ─:\n{text}");
         let sep_pos = Position { x: 3, y: 5 };
@@ -722,11 +779,11 @@ mod tests {
             !d.hover(Position { x: 59, y: 19 }),
             "outside must not hover"
         );
-        assert!(d.hover(Position { x: 3, y: 4 })); // Close other tabs
-        assert_eq!(d.entries[d.item].label, "Close other tabs");
-        assert!(!d.hover(Position { x: 3, y: 4 }), "same row: no change");
-        assert!(d.hover(Position { x: 3, y: 6 })); // Reopen closed tab
+        assert!(d.hover(Position { x: 3, y: 4 }));
         assert_eq!(d.entries[d.item].label, "Reopen closed tab");
+        assert!(!d.hover(Position { x: 3, y: 4 }), "same row: no change");
+        assert!(d.hover(Position { x: 3, y: 6 }));
+        assert_eq!(d.entries[d.item].label, "Close tab");
     }
 
     #[test]
@@ -748,9 +805,12 @@ mod tests {
         // Menu::hover on an entry in the open (top) level.
         m.hover(Position {
             x: session_x + 1,
-            y: 2,
+            y: 3,
         });
-        assert_eq!(m.levels()[0].entries[m.levels()[0].item].label, "New tab");
+        assert_eq!(
+            m.levels()[0].entries[m.levels()[0].item].label,
+            "Start over"
+        );
         // Hover the File bar title (row 0) switches menus.
         let file_x = Bar::Full.titles(0)[0].0 + 1;
         m.hover(Position { x: file_x, y: 0 });
@@ -843,29 +903,100 @@ mod tests {
         assert_eq!(m.levels().len(), 1);
     }
 
+    #[test]
+    fn a_context_menu_has_submenus_but_no_bar() {
+        use crate::context_menu::{Facts, Spot, menu_for};
+        let entries = menu_for(Spot::Message, &Facts::default());
+        let mut m = Menu::at(entries, Position { x: 30, y: 4 });
+        // (key, what it did, open levels)
+        for (code, did, levels) in [
+            (KeyCode::Right, DropKey::Used, 1),
+            (KeyCode::Down, DropKey::Used, 1),
+            (KeyCode::Down, DropKey::Used, 1),
+            (KeyCode::Right, DropKey::Used, 2), // Hand off to
+            (KeyCode::Left, DropKey::Used, 1),
+            (KeyCode::Right, DropKey::Used, 2),
+            (KeyCode::Esc, DropKey::Pop, 1),
+            (KeyCode::Left, DropKey::Close, 1),
+            (KeyCode::Esc, DropKey::Close, 1),
+        ] {
+            assert_eq!(
+                (m.key(key(code)), m.levels().len()),
+                (did, levels),
+                "{code:?}"
+            );
+        }
+        render_menu(&mut m, 0, 100);
+        let r = m.levels()[0].rect();
+        assert_eq!((r.x, r.y), (30, 4), "x is ignored");
+        assert!(m.contains(Position { x: 30, y: 4 }) && !m.contains(Position { x: 0, y: 0 }));
+        m.hover(Position { x: 2, y: 0 });
+        assert_eq!(m.levels().len(), 1);
+    }
+
+    #[test]
+    fn every_menu_fits_and_scrolls_on_a_small_terminal() {
+        use crate::context_menu::{Facts, Spot, menu_for};
+        use ratatui::{Terminal, backend::TestBackend};
+        let theme = Theme::new(true);
+        let facts = Facts {
+            selection: true,
+            file: true,
+            session: true,
+        };
+        let corner = Position { x: 39, y: 9 };
+        let spots = [
+            Spot::Tab,
+            Spot::Message,
+            Spot::Tool,
+            Spot::Panel,
+            Spot::Composer,
+            Spot::Status,
+        ];
+        let menus = (0..MENUS.len())
+            .map(|i| Menu::new(Bar::Full, i))
+            .chain([Menu::new(Bar::Folded, 0)])
+            .chain(spots.map(|s| Menu::at(menu_for(s, &facts), corner)));
+        for mut m in menus {
+            for (w, h) in [(40, 10), (10, 3), (0, 0)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                // Down the list, opening every submenu on the way to the end.
+                m.key(key(KeyCode::End));
+                term.draw(|f| m.render(f, &theme, 35)).unwrap();
+                let top = m.last();
+                let r = top.rect();
+                assert!(r.right() <= w && r.bottom() <= h, "{r:?} in {w}x{h}");
+                if h >= 10 {
+                    let last = top.entries.len() - 1;
+                    assert!(top.hits.iter().any(|(_, i)| *i == last), "{r:?}");
+                }
+            }
+        }
+    }
+
     static MANY: &[Entry] = &[
-        e("Item00", "R00"),
-        e("Item01", "R01"),
-        e("Item02", "R02"),
-        e("Item03", "R03"),
-        e("Item04", "R04"),
+        e("Item00", Action::Copy),
+        e("Item01", Action::Copy),
+        e("Item02", Action::Copy),
+        e("Item03", Action::Copy),
+        e("Item04", Action::Copy),
         SEP,
-        e("Item05", "R05"),
-        e("Item06", "R06"),
-        e("Item07", "R07"),
-        e("Item08", "R08"),
-        e("Item09", "R09"),
+        e("Item05", Action::Copy),
+        e("Item06", Action::Copy),
+        e("Item07", Action::Copy),
+        e("Item08", Action::Copy),
+        e("Item09", Action::Copy),
         SEP,
-        e("Item10", "R10"),
-        e("Item11", "R11"),
-        e("Item12", "R12"),
-        e("Item13", "R13"),
-        e("Item14", "R14"),
-        e("Item15", "R15"),
-        e("Item16", "R16"),
-        e("Item17", "R17"),
-        e("Item18", "R18"),
-        e("Item19", "R19"),
+        e("Item10", Action::Copy),
+        e("Item11", Action::Copy),
+        e("Item12", Action::Copy),
+        e("Item13", Action::Copy),
+        e("Item14", Action::Copy),
+        e("Item15", Action::Copy),
+        e("Item16", Action::Copy),
+        e("Item17", Action::Copy),
+        e("Item18", Action::Copy),
+        e("Item19", Action::Copy),
     ];
 
     #[test]

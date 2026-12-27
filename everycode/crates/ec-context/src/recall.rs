@@ -1,1017 +1,801 @@
-//! Read-only cross-harness session recall. Parsers are defensive and
-//! written fresh from the spec (TODO §4.2): native transcript files are
-//! read in place, never converted. Unknown shapes are skipped, not fatal.
+//! Find earlier sessions of every harness, newest first.
+//!
+//! A home holds gigabytes of transcripts, so a list reads directory metadata
+//! first and then only the ends of the newest files, in parallel.
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-use crate::store::HarnessId;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionTurn {
-    pub is_user: bool,
-    pub text: String,
-}
+use crate::history::{is_v2, open_db, text_of, typed};
+use crate::store::{HarnessId, claude_home, codex_home, git_root, project_slug};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub harness: HarnessId,
     pub session_id: String,
-    pub repo: Option<String>,
-    pub timestamp: Option<String>,
+    pub cwd: Option<PathBuf>,
     pub title: String,
-    pub recent_turns: Vec<String>,
+    /// Unix seconds.
+    pub updated: Option<u64>,
+    /// The transcript; for OpenCode the database that holds all sessions.
     pub path: PathBuf,
 }
 
-/// Read every recognizable session under `home` (`~/.claude/projects`,
-/// `~/.codex/sessions`, `~/.local/share/opencode/storage/session`,
-/// `~/.gemini/antigravity-cli/brain`). Missing trees yield no sessions.
-/// JSONL transcripts are read edge-bounded (head for the title, tail for
-/// recent turns) — real homes hold gigabytes of transcripts, and a full
-/// parse takes minutes.
-pub fn read_sessions(home: &Path) -> Vec<SessionSummary> {
-    transcript_files(home)
-        .iter()
-        .filter_map(|(h, p)| parse_file(*h, home, p))
-        .collect()
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecallQuery<'a> {
+    /// Every word must appear in the title or in the text read (the ends of
+    /// a transcript). Case is ignored; empty matches all.
+    pub text: &'a str,
+    pub harness: Option<HarnessId>,
+    /// Sessions started in this directory's git root, or below it.
+    pub project: Option<&'a Path>,
+    pub limit: usize,
 }
 
-/// The `limit` most recently modified sessions, newest first — for lists
-/// that only show recents (TUI home), where parsing every transcript
-/// would stall startup.
-pub fn read_sessions_recent(home: &Path, limit: usize) -> Vec<SessionSummary> {
-    let mut files = transcript_files(home);
-    files.sort_by_key(|a| std::cmp::Reverse(modified(&a.1)));
-    files.truncate(limit);
-    files
-        .iter()
-        .filter_map(|(h, p)| parse_file(*h, home, p))
-        .collect()
-}
+/// How far to look for the session's facts and first prompt.
+const HEAD_CAP: u64 = 2 * 1024 * 1024;
+/// Titles are written again after every turn, so they are near the end.
+const TAIL: u64 = 64 * 1024;
+/// How much of each end a text query reads.
+const SEARCHED: u64 = 256 * 1024;
+const TITLE_CHARS: usize = 80;
 
-fn modified(path: &Path) -> std::time::SystemTime {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .unwrap_or(std::time::UNIX_EPOCH)
-}
-
-fn transcript_files(home: &Path) -> Vec<(HarnessId, PathBuf)> {
-    let mut out = Vec::new();
-    for p in walk_files(&crate::store::claude_home(home).join("projects"), "jsonl") {
-        out.push((HarnessId::Claude, p));
-    }
-    for p in walk_files(&crate::store::codex_home(home).join("sessions"), "jsonl") {
-        out.push((HarnessId::Codex, p));
-    }
-    let oc = home.join(".local/share/opencode/storage/session");
-    for p in walk_files(&oc, "json") {
-        out.push((HarnessId::OpenCode, p));
-    }
-    for p in walk_files(&home.join(".gemini/antigravity-cli/brain"), "jsonl") {
-        if p.file_name()
-            .map(|n| n == "transcript.jsonl")
-            .unwrap_or(false)
-        {
-            out.push((HarnessId::Antigravity, p));
-        }
-    }
-    out
-}
-
-fn parse_file(harness: HarnessId, home: &Path, path: &Path) -> Option<SessionSummary> {
-    match harness {
-        HarnessId::Claude => parse_claude(path),
-        HarnessId::Codex => parse_codex(path),
-        HarnessId::OpenCode => parse_opencode(path),
-        HarnessId::Antigravity => parse_antigravity(home, path),
-        HarnessId::Acp => None,
-    }
-}
-
-const HISTORY_TAIL_CAP: u64 = 512 * 1024;
-
-fn read_tail_jsonl(path: &Path) -> Vec<Value> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = fs::File::open(path) else {
-        return Vec::new();
-    };
-    let Ok(len) = f.metadata().map(|m| m.len()) else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    if len > HISTORY_TAIL_CAP && f.seek(SeekFrom::Start(len - HISTORY_TAIL_CAP)).is_err() {
-        return Vec::new();
-    }
-    if f.read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
-}
-
-fn is_harness_preamble(s: &str) -> bool {
-    let t = s.trim_start();
-    t.is_empty()
-        || t.starts_with("# AGENTS.md instructions")
-        || t.starts_with("<environment_context")
-        || t.starts_with("<INSTRUCTIONS")
-        || t.starts_with("<permissions instructions")
-        || t.starts_with("<collaboration_mode")
-        || t.starts_with("<skills_instructions")
-        || t.starts_with("<turn_aborted")
-        || t.starts_with("<command-name>")
-        || t.starts_with("<command-message>")
-        || t.starts_with("<local-command-stdout>")
-        || t.starts_with("<local-command-caveat>")
-        || t.starts_with("<system-reminder>")
-        || t.starts_with("Caveat: The messages below were generated by the user")
-}
-
-/// Sanitize a session title (ported from T3 Code's `sanitizeThreadTitle` in
-/// `packages/provider-core/src/server/textGenerationUtils.ts`, MIT): strip
-/// envelopes, leading markdown/quote wrappers, collapse whitespace, and
-/// truncate at a word boundary.
-pub fn sanitize_session_title(raw: &str, max_chars: usize) -> String {
-    let stripped = strip_request_envelope(raw);
-    let first_line = stripped
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut s = first_line
-        .trim_start_matches('#')
-        .trim_start_matches('>')
-        .trim_start_matches("- ")
-        .trim_start_matches("* ")
-        .trim();
-    for q in ['"', '\'', '`'] {
-        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            s = &s[1..s.len() - 1];
-        }
-    }
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars {
-        return collapsed;
-    }
-    let prefix: String = collapsed.chars().take(max_chars).collect();
-    if let Some(pos) = prefix.rfind(' ')
-        && pos >= max_chars / 2
-    {
-        return prefix[..pos].trim_end().to_string();
-    }
-    prefix
-}
-fn strip_request_envelope(s: &str) -> String {
-    let mut t = s.trim();
-    for tag in [
-        "<USER_REQUEST>",
-        "</USER_REQUEST>",
-        "<user_request>",
-        "</user_request>",
-    ] {
-        if let Some(rest) = t.strip_prefix(tag) {
-            t = rest.trim();
-        }
-        if let Some(rest) = t.strip_suffix(tag) {
-            t = rest.trim();
-        }
-    }
-    t.replace("<USER_REQUEST>", "")
-        .replace("</USER_REQUEST>", "")
-        .trim()
-        .to_string()
-}
-
-/// Read the conversation turns (bounded to the last 512 KiB of the native
-/// transcript) so opening a past session immediately renders its chat history.
-pub fn read_session_turns(session: &SessionSummary) -> Vec<SessionTurn> {
-    let mut turns: Vec<SessionTurn> = Vec::new();
-    match session.harness {
-        HarnessId::Claude => {
-            for line in read_tail_jsonl(&session.path) {
-                if line.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                if (line.get("message").is_some()
-                    || matches!(
-                        line.get("type").and_then(Value::as_str),
-                        Some("user" | "assistant")
-                    ))
-                    && let Some((is_user, raw)) = generic_turn(&line)
-                {
-                    let text = if is_user {
-                        strip_request_envelope(&raw)
-                    } else {
-                        raw.trim().to_string()
-                    };
-                    if !text.is_empty() && !is_harness_preamble(&text) {
-                        turns.push(SessionTurn { is_user, text });
-                    }
-                }
-            }
-        }
-        HarnessId::Codex => {
-            let mut from_items = Vec::new();
-            let mut from_events = Vec::new();
-            for line in read_tail_jsonl(&session.path) {
-                let Some(payload) = line.get("payload") else {
-                    continue;
-                };
-                match line.get("type").and_then(Value::as_str) {
-                    Some("response_item")
-                        if payload.get("type").and_then(Value::as_str) == Some("message") =>
-                    {
-                        let role = str_field(payload, &["role"]).unwrap_or_default();
-                        if !matches!(role.as_str(), "user" | "assistant") {
-                            continue;
-                        }
-                        if let Some(content) = payload.get("content") {
-                            let text = content_texts(content).join("\n").trim().to_string();
-                            if !text.is_empty() && !is_harness_preamble(&text) {
-                                from_items.push(SessionTurn {
-                                    is_user: is_user_role(&role),
-                                    text,
-                                });
-                            }
-                        }
-                    }
-                    Some("event_msg") => {
-                        let kind = str_field(payload, &["type"]).unwrap_or_default();
-                        let is_user = match kind.as_str() {
-                            "user_message" => Some(true),
-                            "agent_message" => Some(false),
-                            _ => None,
-                        };
-                        if let Some(is_user) = is_user
-                            && let Some(raw) = str_field(payload, &["message", "text"])
-                        {
-                            let text = raw.trim().to_string();
-                            if !text.is_empty() {
-                                from_events.push(SessionTurn { is_user, text });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            turns = if from_items.is_empty() {
-                from_events
-            } else {
-                from_items
-            };
-        }
-        HarnessId::Antigravity => {
-            for line in read_tail_jsonl(&session.path) {
-                if let Some((is_user, raw)) = generic_turn(&line) {
-                    let text = if is_user {
-                        strip_request_envelope(&raw)
-                    } else {
-                        raw.trim().to_string()
-                    };
-                    if !text.is_empty() && !is_harness_preamble(&text) {
-                        turns.push(SessionTurn { is_user, text });
-                    }
-                }
-            }
-        }
-        HarnessId::OpenCode => {
-            if let Ok(raw) = fs::read_to_string(&session.path)
-                && let Ok(v) = serde_json::from_str::<Value>(&raw)
-                && let Some(arr) = v
-                    .get("messages")
-                    .or_else(|| v.get("turns"))
-                    .and_then(Value::as_array)
-            {
-                for m in arr {
-                    if let Some((is_user, raw)) = generic_turn(m) {
-                        let text = raw.trim().to_string();
-                        if !text.is_empty() {
-                            turns.push(SessionTurn { is_user, text });
-                        }
-                    }
-                }
-            }
-        }
-        HarnessId::Acp => {}
-    }
-    turns
-}
-
-/// Case-insensitive substring search over title + turns + repo.
-/// Empty query matches everything (subject to the harness filter).
-pub fn search_sessions(
-    sessions: &[SessionSummary],
-    query: &str,
-    harness: Option<HarnessId>,
-) -> Vec<SessionSummary> {
-    let q = query.trim().to_lowercase();
-    sessions
-        .iter()
-        .filter(|s| harness.is_none() || harness == Some(s.harness))
-        .filter(|s| {
-            if q.is_empty() {
-                return true;
-            }
-            let haystack = format!(
-                "{}\n{}\n{}",
-                s.title,
-                s.recent_turns.join("\n"),
-                s.repo.as_deref().unwrap_or("")
-            )
-            .to_lowercase();
-            haystack.contains(&q)
+/// Sessions the user had, newest first: no subagents, no sessions without a
+/// prompt of theirs.
+pub fn recall(home: &Path, q: &RecallQuery) -> Vec<SessionSummary> {
+    let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
+    let project = q.project.map(|p| {
+        let root = git_root(p).unwrap_or_else(|| p.to_path_buf());
+        (
+            fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
+            root,
+        )
+    });
+    let wanted = |s: &SessionSummary, text: &dyn Fn() -> String| {
+        let here = project.as_ref().is_none_or(|(real, root)| {
+            s.cwd
+                .as_ref()
+                .is_some_and(|c| c.starts_with(root) || c.starts_with(real))
+        });
+        let title = s.title.to_lowercase();
+        here && (words.iter().all(|w| title.contains(w)) || {
+            let text = text().to_lowercase();
+            words.iter().all(|w| title.contains(w) || text.contains(w))
         })
-        .cloned()
-        .collect()
-}
-
-/// Compact markdown handoff packet for seeding another harness.
-pub fn handoff_packet(session: &SessionSummary) -> String {
-    let goal = if !session.title.is_empty() {
-        session.title.clone()
-    } else {
-        session.recent_turns.first().cloned().unwrap_or_default()
     };
-    let mut recent = String::new();
-    if session.recent_turns.is_empty() {
-        recent.push_str("(no turns recorded)\n");
-    } else {
-        for turn in &session.recent_turns {
-            recent.push_str("- ");
-            recent.push_str(turn);
-            recent.push('\n');
+
+    let sources = Sources::gather(home, q.harness, !words.is_empty());
+    let mut found: Vec<SessionSummary> = Vec::new();
+    // Files are sorted by time, so the first `limit` hits are the newest.
+    for batch in sources.candidates.chunks(q.limit.clamp(64, 512)) {
+        if found.len() >= q.limit {
+            break;
+        }
+        let hits = parallel(batch, |c| match &c.from {
+            From::File(harness) => {
+                let s = sources.read(*harness, c)?;
+                wanted(&s, &|| ends_text(*harness, &c.path)).then_some(s)
+            }
+            From::Row(s, text) => wanted(s, &|| text.clone()).then(|| s.clone()),
+        });
+        for hit in hits.into_iter().flatten() {
+            // A project folder that was copied holds its sessions twice.
+            let same =
+                |s: &SessionSummary| (s.harness, &s.session_id) == (hit.harness, &hit.session_id);
+            if !found.iter().any(same) {
+                found.push(hit);
+            }
         }
     }
-    let next = match session.recent_turns.last() {
-        Some(last) if last.trim_end().ends_with('?') => format!("{last}\n"),
-        _ => "Continue from the last turn above.\n".to_string(),
-    };
-    format!(
-        "# Handoff\n\n\
-         - Harness: {}\n\
-         - Session: {}\n\
-         - Repo: {}\n\
-         - When: {}\n\n\
-         ## Goal\n{}\n\n\
-         ## Recent turns\n{}\n\
-         ## Next steps\n{}",
-        session.harness.as_str(),
-        session.session_id,
-        session.repo.as_deref().unwrap_or("unknown"),
-        session.timestamp.as_deref().unwrap_or("unknown"),
-        goal,
-        recent,
-        next
-    )
+    found.truncate(q.limit);
+    found
 }
 
-// ---------------------------------------------------------------------------
-// Shared accumulation
-
-#[derive(Default)]
-struct Acc {
-    session_id: Option<String>,
-    repo: Option<String>,
-    timestamp: Option<String>,
-    /// Native title/summary written by the harness (e.g. Claude `custom-title` / `summary`).
-    explicit_title: Option<String>,
-    /// (is_user, text) in file order.
-    turns: Vec<(bool, String)>,
-    first_user: Option<String>,
+struct Candidate {
+    updated: u64,
+    path: PathBuf,
+    from: From,
 }
 
-impl Acc {
-    fn push(&mut self, is_user: bool, text: &str) {
-        if is_harness_preamble(text) {
-            return;
+enum From {
+    File(HarnessId),
+    /// Already complete, with the text to search.
+    Row(SessionSummary, String),
+}
+
+struct Sources {
+    /// Newest first.
+    candidates: Vec<Candidate>,
+    codex_names: HashMap<String, String>,
+    antigravity: HashMap<String, AntigravityRow>,
+}
+
+impl Sources {
+    fn gather(home: &Path, only: Option<HarnessId>, search: bool) -> Sources {
+        let on = |id| only.is_none_or(|o| o == id);
+        let mut all = Sources {
+            candidates: Vec::new(),
+            codex_names: HashMap::new(),
+            antigravity: HashMap::new(),
+        };
+        if on(HarnessId::Claude) {
+            // Deeper files belong to subagents.
+            for project in children(&claude_home(home).join("projects")) {
+                all.add(HarnessId::Claude, children(&project));
+            }
         }
-        let text = clean(text);
-        if text.is_empty() || is_harness_preamble(&text) {
-            return;
+        if on(HarnessId::Codex) {
+            let codex = codex_home(home);
+            let days = children(&codex.join("sessions"))
+                .iter()
+                .flat_map(|year| children(year))
+                .flat_map(|month| children(&month))
+                .collect::<Vec<_>>();
+            for day in days {
+                all.add(HarnessId::Codex, children(&day));
+            }
+            all.codex_names = codex_names(&codex.join("session_index.jsonl"));
         }
-        if is_user && self.first_user.is_none() {
-            self.first_user = Some(text.clone());
+        if on(HarnessId::Antigravity) {
+            let dir = home.join(".gemini/antigravity-cli");
+            all.antigravity =
+                antigravity_rows(&dir.join("conversation_summaries.db")).unwrap_or_default();
+            let logs = children(&dir.join("brain"))
+                .into_iter()
+                .map(|d| d.join(".system_generated/logs/transcript.jsonl"));
+            all.add(HarnessId::Antigravity, logs);
         }
-        self.turns.push((is_user, text));
+        if on(HarnessId::OpenCode) {
+            let db = home.join(".local/share/opencode/opencode.db");
+            all.candidates
+                .extend(opencode_rows(&db, search).unwrap_or_default());
+        }
+        all.candidates
+            .sort_by(|a, b| (b.updated, &b.path).cmp(&(a.updated, &a.path)));
+        all
     }
 
-    fn set_once(slot: &mut Option<String>, value: Option<String>) {
-        if slot.is_none() {
-            *slot = value.filter(|s| !s.is_empty());
+    fn add(&mut self, harness: HarnessId, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if path.extension().is_some_and(|e| e == "jsonl")
+                && let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+            {
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                self.candidates.push(Candidate {
+                    updated: age.map_or(0, |d| d.as_secs()),
+                    path,
+                    from: From::File(harness),
+                });
+            }
         }
     }
 
-    fn finish(self, harness: HarnessId, path: PathBuf) -> Option<SessionSummary> {
-        if self.turns.is_empty() && self.session_id.is_none() {
-            return None;
-        }
-        let title_source = self
-            .explicit_title
-            .clone()
-            .or_else(|| self.first_user.clone())
-            .or_else(|| self.turns.first().map(|(_, t)| t.clone()))
-            .unwrap_or_default();
-        let skip = self.turns.len().saturating_sub(8);
-        let recent_turns = self.turns[skip..]
-            .iter()
-            .map(|(_, t)| truncate(t, 300))
-            .collect();
+    /// `None` for a session that isn't one of the user's own.
+    fn read(&self, harness: HarnessId, c: &Candidate) -> Option<SessionSummary> {
+        let facts = match harness {
+            HarnessId::Claude => claude(&c.path),
+            HarnessId::Codex => codex(&c.path, &self.codex_names),
+            HarnessId::Antigravity => antigravity(&c.path, &self.antigravity),
+            HarnessId::OpenCode | HarnessId::Acp => None,
+        }?;
         Some(SessionSummary {
             harness,
-            session_id: self.session_id.unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            }),
-            repo: self.repo,
-            timestamp: self.timestamp,
-            title: sanitize_session_title(&title_source, 80),
-            recent_turns,
-            path,
+            session_id: facts.id,
+            cwd: facts.cwd,
+            title: title(&facts.title),
+            updated: Some(c.updated),
+            path: c.path.clone(),
         })
     }
 }
 
-fn clean(s: &str) -> String {
-    let mut t = s.trim();
-    for tag in [
-        "<USER_REQUEST>",
-        "</USER_REQUEST>",
-        "<user_request>",
-        "</user_request>",
-    ] {
-        if let Some(rest) = t.strip_prefix(tag) {
-            t = rest.trim();
-        }
-        if let Some(rest) = t.strip_suffix(tag) {
-            t = rest.trim();
-        }
-    }
-    let stripped = t
-        .replace("<USER_REQUEST>", " ")
-        .replace("</USER_REQUEST>", " ");
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+struct Facts {
+    id: String,
+    cwd: Option<PathBuf>,
+    title: String,
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+fn children(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect()
 }
 
-fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Some(s) = v.get(*k).and_then(Value::as_str)
-            && !s.is_empty()
-        {
-            return Some(s.to_string());
-        }
-    }
-    None
-}
-
-/// All text pieces inside a content value: a string, a `{text}` object,
-/// or an array of parts/objects (Claude/Codex style).
-fn content_texts(v: &Value) -> Vec<String> {
-    match v {
-        Value::String(s) => vec![s.clone()],
-        Value::Array(items) => items.iter().flat_map(content_texts).collect(),
-        Value::Object(_) => {
-            if let Some(t) = str_field(v, &["text", "content", "input_text", "output_text"]) {
-                return vec![t];
-            }
-            // Nested message object.
-            if let Some(inner) = v.get("message") {
-                return content_texts(inner);
-            }
-            Vec::new()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn is_user_role(role: &str) -> bool {
-    matches!(role, "user" | "human")
-}
-
-/// Generic single-line turn extraction (role + text), used by the
-/// Claude and Antigravity parsers as a fallback shape.
-fn generic_turn(v: &Value) -> Option<(bool, String)> {
-    let (role_raw, text_v): (Option<String>, Option<Value>) = if let Some(msg) = v.get("message") {
-        (
-            str_field(msg, &["role"]).or_else(|| str_field(v, &["type"])),
-            Some(msg.get("content").cloned().unwrap_or(Value::Null)),
-        )
-    } else {
-        (
-            str_field(v, &["role", "type", "sender", "author"]),
-            ["text", "content", "message", "output", "prompt", "input"]
-                .iter()
-                .find_map(|k| v.get(*k).cloned()),
-        )
+/// Map in parallel, keeping the order.
+fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        std::iter::from_fn(|| {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            items.get(i).map(|item| (i, f(item)))
+        })
+        .collect::<Vec<_>>()
     };
-    let text = text_v.as_ref().map(|t| content_texts(t).join("\n"))?;
-    let role = role_raw.unwrap_or_default();
-    Some((is_user_role(&role), text))
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..cores.min(12).min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Bytes read from each end of a transcript. Title/session facts live at
-/// the head, the last 8 turns at the tail; partial lines at the cut
-/// points simply fail to parse and are skipped.
-const EDGE_CAP: u64 = 64 * 1024;
+// ---------------------------------------------------------------------------
+// Reading the ends of a file
 
-fn read_edges(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len <= EDGE_CAP * 2 {
-        let mut s = String::new();
-        f.read_to_string(&mut s).ok()?;
-        return Some(s);
-    }
-    let mut head = vec![0u8; EDGE_CAP as usize];
-    f.read_exact(&mut head).ok()?;
-    f.seek(SeekFrom::Start(len - EDGE_CAP)).ok()?;
-    let mut tail = vec![0u8; EDGE_CAP as usize];
-    f.read_exact(&mut tail).ok()?;
-    Some(format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&head),
-        String::from_utf8_lossy(&tail)
-    ))
-}
-
-fn read_jsonl(path: &Path) -> Vec<Value> {
-    match read_edges(path) {
-        Some(text) => text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect(),
-        None => Vec::new(),
-    }
-}
-
-/// Recursively collect files with `ext` under `dir`, sorted.
-fn walk_files(dir: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    fn rec(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
+/// Visit lines from the start until `f` returns false or the cap is reached.
+fn head(path: &Path, mut f: impl FnMut(&str) -> bool) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut from = BufReader::with_capacity(TAIL as usize, file.take(HEAD_CAP));
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        if !f(&String::from_utf8_lossy(&line)) {
             return;
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            if p.is_dir() {
-                rec(&p, ext, out);
-            } else if p.extension().map(|e| e == ext).unwrap_or(false) {
-                out.push(p);
-            }
         }
+        line.clear();
     }
-    rec(dir, ext, &mut out);
-    out
 }
 
-// ---------------------------------------------------------------------------
-// Claude: ~/.claude/projects/<slug>/*.jsonl
-
-fn parse_claude(path: &Path) -> Option<SessionSummary> {
-    let mut acc = Acc::default();
-    for line in read_jsonl(path) {
-        Acc::set_once(
-            &mut acc.session_id,
-            str_field(&line, &["sessionId", "session_id"]),
-        );
-        Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
-        Acc::set_once(&mut acc.repo, str_field(&line, &["cwd"]));
-        match line.get("type").and_then(Value::as_str) {
-            Some("custom-title") => {
-                if let Some(t) = str_field(&line, &["customTitle", "title"]) {
-                    acc.explicit_title = Some(t);
-                }
-                continue;
-            }
-            Some("summary") => {
-                Acc::set_once(&mut acc.explicit_title, str_field(&line, &["summary"]));
-                continue;
-            }
-            _ => {}
-        }
-        if line.get("isMeta").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if let Some((is_user, text)) = generic_turn(&line) {
-            // Only real conversation lines carry turns.
-            if line.get("message").is_some()
-                || matches!(
-                    line.get("type").and_then(Value::as_str),
-                    Some("user" | "assistant")
-                )
-            {
-                acc.push(is_user, &text);
-            }
-        }
+/// The last `size` bytes. The first line is likely cut, and then won't parse.
+fn tail(path: &Path, size: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = File::open(path) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        let _ = file
+            .seek(SeekFrom::Start(len.saturating_sub(size)))
+            .and_then(|_| file.take(size).read_to_end(&mut bytes));
     }
-    acc.finish(HarnessId::Claude, path.to_path_buf())
+    bytes
 }
 
-// ---------------------------------------------------------------------------
-// Codex: ~/.codex/sessions/**/*.jsonl
-
-fn parse_codex(path: &Path) -> Option<SessionSummary> {
-    let mut acc = Acc::default();
-    // response_item and event_msg mirror the same turns; collect
-    // separately and prefer response_item to avoid duplicates.
-    let mut from_items: Vec<(bool, String)> = Vec::new();
-    let mut from_events: Vec<(bool, String)> = Vec::new();
-    for line in read_jsonl(path) {
-        Acc::set_once(&mut acc.timestamp, str_field(&line, &["timestamp"]));
-        let Some(payload) = line.get("payload") else {
-            continue;
-        };
-        match line.get("type").and_then(Value::as_str) {
-            Some("session_meta") => {
-                Acc::set_once(
-                    &mut acc.session_id,
-                    str_field(payload, &["id", "session_id"]),
-                );
-                Acc::set_once(&mut acc.repo, str_field(payload, &["cwd"]));
-            }
-            Some("response_item")
-                if payload.get("type").and_then(Value::as_str) == Some("message") =>
-            {
-                let role = str_field(payload, &["role"]).unwrap_or_default();
-                if let Some(content) = payload.get("content") {
-                    let text = content_texts(content).join("\n");
-                    if !clean(&text).is_empty() {
-                        from_items.push((is_user_role(&role), text));
-                    }
-                }
-            }
-            Some("event_msg") => {
-                let kind = str_field(payload, &["type"]).unwrap_or_default();
-                let is_user = match kind.as_str() {
-                    "user_message" => Some(true),
-                    "agent_message" => Some(false),
-                    _ => None,
-                };
-                if let Some(is_user) = is_user
-                    && let Some(text) = str_field(payload, &["message", "text"])
-                {
-                    from_events.push((is_user, text));
-                }
-            }
-            _ => {}
-        }
+fn ends_text(harness: HarnessId, path: &Path) -> String {
+    let mut start = Vec::new();
+    if let Ok(file) = File::open(path) {
+        let _ = file.take(SEARCHED).read_to_end(&mut start);
     }
-    let chosen = if from_items.is_empty() {
-        from_events
-    } else {
-        from_items
+    let mut text = text_of(harness, &start);
+    if start.len() as u64 == SEARCHED {
+        text.push_str(&text_of(harness, &tail(path, SEARCHED)));
+    }
+    text
+}
+
+fn parse(line: &str) -> Value {
+    serde_json::from_str(line).unwrap_or_default()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// One line for a list: the first line with words in it, without Markdown
+/// dressing, cut at a word.
+fn title(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(|l| l.trim_start_matches(['#', '>', '-', '*', '"', '\'', '`', ' ', '\t']))
+        .find(|l| l.contains(char::is_alphanumeric))
+        .unwrap_or(text)
+        .trim_end_matches(['"', '\'', '`', ' ', '\r']);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some((cut, _)) = line.char_indices().nth(TITLE_CHARS) else {
+        return line;
     };
-    for (is_user, text) in chosen {
-        acc.push(is_user, &text);
-    }
-    acc.finish(HarnessId::Codex, path.to_path_buf())
+    let cut = line[..cut]
+        .rfind(' ')
+        .filter(|at| *at > cut / 2)
+        .unwrap_or(cut);
+    format!("{}…", &line[..cut])
+}
+
+/// A command alone (`/model`) says nothing about a session.
+fn is_bare_command(text: &str) -> bool {
+    text.starts_with('/') && !text.contains(char::is_whitespace)
 }
 
 // ---------------------------------------------------------------------------
-// OpenCode: ~/.local/share/opencode/storage/session/**/*.json
-// (an `opencode.db` may also sit alongside; unreadable without sqlite,
-// so JSON storage is what we scan — absence is tolerated.)
+// Claude Code: ~/.claude/projects/<slug>/<session>.jsonl
 
-fn parse_opencode(path: &Path) -> Option<SessionSummary> {
-    // Single JSON document: whole-file parse, but skip pathological sizes.
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 8 * 1024 * 1024 {
+fn claude(path: &Path) -> Option<Facts> {
+    let end = tail(path, TAIL);
+    let end = String::from_utf8_lossy(&end);
+    let mut custom = None;
+    let mut generated = None;
+    let mut last_cwd = None;
+    for line in end.lines().rev() {
+        let (slot, kind, key) = if line.contains("\"custom-title\"") {
+            (&mut custom, "custom-title", "customTitle")
+        } else if line.contains("\"ai-title\"") {
+            (&mut generated, "ai-title", "aiTitle")
+        } else {
+            if last_cwd.is_none() && line.contains("\"cwd\":") {
+                last_cwd = parse(line)["cwd"].as_str().map(PathBuf::from);
+            }
+            continue;
+        };
+        if slot.is_none() {
+            let v = parse(line);
+            if v["type"] == kind {
+                *slot = v[key]
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        if custom.is_some() {
+            break;
+        }
+    }
+
+    let known = custom.or(generated);
+    let mut cwd = None;
+    let mut prompt = None;
+    let mut command = None;
+    let mut replied = false;
+    let mut subagent = false;
+    head(path, |line| {
+        replied |= line.contains("\"type\":\"assistant\"");
+        if !line.contains("\"cwd\":") {
+            return true;
+        }
+        let v = parse(line);
+        subagent |= v["isSidechain"] == true;
+        if cwd.is_none() {
+            cwd = v["cwd"].as_str().map(PathBuf::from);
+        }
+        if known.is_none() && prompt.is_none() && v["type"] == "user" {
+            let text = text_of(HarnessId::Claude, line.as_bytes());
+            let text = text.trim();
+            if is_bare_command(text) {
+                command.get_or_insert_with(|| text.to_owned());
+            } else if !text.is_empty() {
+                prompt = Some(text.to_owned());
+            }
+        }
+        !subagent && (cwd.is_none() || known.is_none() && prompt.is_none())
+    });
+    if subagent {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<Value>(&text).ok()?;
-    opencode_session(&value, path)
-}
-
-fn opencode_session(v: &Value, path: &Path) -> Option<SessionSummary> {
-    let mut acc = Acc::default();
-    Acc::set_once(
-        &mut acc.session_id,
-        str_field(v, &["id", "sessionID", "session_id"]),
-    );
-    Acc::set_once(&mut acc.repo, str_field(v, &["directory", "cwd", "repo"]));
-    if let Some(created) = v.get("time").and_then(|t| t.get("created")) {
-        let ts = match created {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        };
-        Acc::set_once(&mut acc.timestamp, ts);
-    }
-    Acc::set_once(&mut acc.timestamp, str_field(v, &["timestamp"]));
-
-    let messages: Vec<Value> = if let Some(arr) = v.get("messages").and_then(Value::as_array) {
-        arr.clone()
-    } else if let Some(arr) = v.as_array() {
-        arr.clone()
-    } else {
-        Vec::new()
-    };
-    for msg in &messages {
-        let role = str_field(msg, &["role"])
-            .or_else(|| msg.get("info").and_then(|i| str_field(i, &["role"])))
-            .unwrap_or_default();
-        let content = msg
-            .get("content")
-            .or_else(|| msg.get("parts"))
-            .or_else(|| msg.get("text"));
-        if let Some(content) = content {
-            let text = content_texts(content).join("\n");
-            acc.push(is_user_role(&role), &text);
-        }
-    }
-    // Untitled single-message files: fall back to a title-ish field.
-    if acc.turns.is_empty()
-        && let Some(title) = str_field(v, &["title", "name"])
-    {
-        acc.first_user = Some(title);
-    }
-    acc.finish(HarnessId::OpenCode, path.to_path_buf())
+    // Sessions resume from the folder they are filed under. A session that
+    // moved, or a project that did, names an older one first.
+    let slug = path.parent()?.file_name()?.to_string_lossy().into_owned();
+    let filed = [&cwd, &last_cwd]
+        .into_iter()
+        .flatten()
+        .find(|c| project_slug(c) == slug)
+        .cloned();
+    Some(Facts {
+        id: stem(path),
+        cwd: filed.or(cwd).or(last_cwd),
+        title: known.or(prompt).or(command.filter(|_| replied))?,
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
+// Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl
 
-fn parse_antigravity(home: &Path, path: &Path) -> Option<SessionSummary> {
-    let brain = home.join(".gemini").join("antigravity-cli").join("brain");
-    let mut acc = Acc::default();
-    // brain/<session-id>/… — the component after `brain`.
-    if let Some(id) = brain_session_id(&brain, path) {
-        acc.session_id = Some(id);
-    }
-    for line in read_jsonl(path) {
-        Acc::set_once(
-            &mut acc.timestamp,
-            str_field(&line, &["timestamp", "time", "created_at"]),
-        );
-        Acc::set_once(
-            &mut acc.repo,
-            str_field(&line, &["cwd", "repo", "workspace"]),
-        );
-        Acc::set_once(
-            &mut acc.session_id,
-            str_field(&line, &["sessionId", "session_id", "id"]),
-        );
-        if let Some((is_user, text)) = generic_turn(&line) {
-            acc.push(is_user, &text);
-        }
-    }
-    acc.finish(HarnessId::Antigravity, path.to_path_buf())
+/// Names of threads; a rename adds a line, so the last one counts.
+fn codex_names(index: &Path) -> HashMap<String, String> {
+    fs::read_to_string(index)
+        .unwrap_or_default()
+        .lines()
+        .map(parse)
+        .filter_map(|v| {
+            let name = v["thread_name"].as_str().filter(|n| !n.trim().is_empty())?;
+            Some((v["id"].as_str()?.to_owned(), name.to_owned()))
+        })
+        .collect()
 }
 
-fn brain_session_id(brain: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(brain).ok()?;
-    rel.components()
-        .next()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+fn codex(path: &Path, names: &HashMap<String, String>) -> Option<Facts> {
+    let mut meta = None;
+    let mut prompt = None;
+    head(path, |line| {
+        if meta.is_none() && line.contains("\"session_meta\"") {
+            meta = Some(parse(line)["payload"].take());
+        } else if line.contains("\"role\":\"user\"") || line.contains("\"UserMessage\"") {
+            let text = text_of(HarnessId::Codex, line.as_bytes());
+            prompt = Some(text).filter(|t| !t.trim().is_empty());
+        }
+        prompt.is_none()
+    });
+    let meta = meta?;
+    // As in Codex's own picker: no `codex exec` runs, MCP calls or subagents.
+    let source = &meta["source"];
+    let own = !matches!(source.as_str(), Some("exec" | "mcp"))
+        && source["subagent"].is_null()
+        && meta["thread_source"] != "subagent";
+    let id = meta["id"].as_str()?.to_owned();
+    let prompt = prompt.filter(|_| own)?;
+    Some(Facts {
+        cwd: meta["cwd"].as_str().map(PathBuf::from),
+        title: names.get(&id).cloned().unwrap_or(prompt),
+        id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs
+
+struct AntigravityRow {
+    title: String,
+    cwd: Option<PathBuf>,
+    subagent: bool,
+}
+
+/// Titles and workspaces are only in the CLI's index, not in the transcripts.
+fn antigravity_rows(db: &Path) -> rusqlite::Result<HashMap<String, AntigravityRow>> {
+    let db = open_db(db)?;
+    let mut query = db.prepare(
+        "SELECT conversation_id, title, preview, workspace_uris,
+                parent_conversation_id <> '' OR agent_name <> ''
+         FROM conversation_summaries",
+    )?;
+    let rows = query.query_map([], |row| {
+        let title: String = row.get(1)?;
+        let preview: String = row.get(2)?;
+        let workspaces = parse(&row.get::<_, String>(3)?);
+        Ok((
+            row.get(0)?,
+            AntigravityRow {
+                title: if title.trim().is_empty() {
+                    preview
+                } else {
+                    title
+                },
+                cwd: workspaces[0].as_str().map(uri_path),
+                subagent: row.get(4)?,
+            },
+        ))
+    })?;
+    rows.collect()
+}
+
+/// `file:///a%20b` → `/a b`
+fn uri_path(uri: &str) -> PathBuf {
+    let raw = uri.strip_prefix("file://").unwrap_or(uri);
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let code = after
+            .get(..2)
+            .filter(|_| first == b'%')
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        bytes.push(code.unwrap_or(first));
+        rest = if code.is_some() { &after[2..] } else { after };
+    }
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn antigravity(path: &Path, rows: &HashMap<String, AntigravityRow>) -> Option<Facts> {
+    let id = path
+        .ancestors()
+        .nth(3)?
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    let row = rows.get(&id);
+    if row.is_some_and(|r| r.subagent) {
+        return None;
+    }
+    let known = row
+        .map(|r| r.title.clone())
+        .filter(|t| !t.trim().is_empty());
+    let title = known.or_else(|| {
+        let mut prompt = None;
+        head(path, |line| {
+            if line.contains("\"USER_INPUT\"") {
+                let text = text_of(HarnessId::Antigravity, line.as_bytes());
+                prompt = Some(text).filter(|t| !t.trim().is_empty());
+            }
+            prompt.is_none()
+        });
+        prompt
+    })?;
+    Some(Facts {
+        id,
+        cwd: row.and_then(|r| r.cwd.clone()),
+        title,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode: ~/.local/share/opencode/opencode.db
+
+/// Columns: id, directory, updated (ms), title, first prompt, text to search.
+/// `?1` is how many prompts to search in.
+const SESSIONS_V2: &str = "
+    SELECT s.id, s.directory, s.time_updated, s.title,
+      (SELECT json_extract(data, '$.text') FROM session_message
+        WHERE session_id = s.id AND type = 'user' ORDER BY seq LIMIT 1),
+      (SELECT group_concat(t, char(10)) FROM
+        (SELECT substr(json_extract(data, '$.text'), 1, 4000) t FROM session_message
+          WHERE session_id = s.id AND type = 'user' ORDER BY seq DESC LIMIT ?1))
+    FROM session_v2 s WHERE s.parent_id IS NULL AND s.time_archived IS NULL";
+const SESSIONS_V1: &str = "
+    WITH prompt AS
+      (SELECT m.session_id, p.time_created at, json_extract(p.data, '$.text') t
+        FROM message m JOIN part p ON p.message_id = m.id
+        WHERE json_extract(m.data, '$.role') = 'user'
+          AND json_extract(p.data, '$.type') = 'text'
+          AND json_extract(p.data, '$.synthetic') IS NOT 1)
+    SELECT s.id, s.directory, s.time_updated, s.title,
+      (SELECT t FROM prompt WHERE session_id = s.id ORDER BY at LIMIT 1),
+      (SELECT group_concat(t, char(10)) FROM
+        (SELECT substr(t, 1, 4000) t FROM prompt WHERE session_id = s.id LIMIT ?1))
+    FROM session s WHERE s.parent_id IS NULL AND s.time_archived IS NULL";
+
+fn opencode_rows(path: &Path, search: bool) -> rusqlite::Result<Vec<Candidate>> {
+    let db = open_db(path)?;
+    let mut query = db.prepare(if is_v2(&db)? {
+        SESSIONS_V2
+    } else {
+        SESSIONS_V1
+    })?;
+    let mut rows = query.query([if search { 100 } else { 0 }])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        // No prompt: opened and left.
+        let Some(prompt) = row.get::<_, Option<String>>(4)? else {
+            continue;
+        };
+        // The placeholder until a title is generated.
+        let named = row
+            .get::<_, Option<String>>(3)?
+            .filter(|t| !t.trim().is_empty() && !t.starts_with("New session - "));
+        let updated = row.get::<_, i64>(2)?.max(0) as u64 / 1000;
+        let summary = SessionSummary {
+            harness: HarnessId::OpenCode,
+            session_id: row.get(0)?,
+            cwd: Some(PathBuf::from(row.get::<_, String>(1)?)),
+            title: title(&named.or_else(|| typed(&prompt)).unwrap_or_default()),
+            updated: Some(updated),
+            path: path.to_path_buf(),
+        };
+        let text = row.get::<_, Option<String>>(5)?.unwrap_or_default();
+        found.push(Candidate {
+            updated,
+            path: path.to_path_buf(),
+            from: From::Row(summary, text),
+        });
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::tests::{ANTIGRAVITY, CLAUDE, CODEX, opencode_db};
+    use crate::test_support::{temp_dir, write};
+    use std::time::Duration;
 
-    fn write(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
+    /// Write a transcript last changed at `1796000000 + age`.
+    fn put(path: &Path, text: &str, at: u64) {
+        write(path, text);
+        let time = UNIX_EPOCH + Duration::from_secs(1_796_000_000 + at);
+        let file = File::options().append(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
     }
 
-    fn fixture_home(tag: &str) -> PathBuf {
-        let home = crate::test_support::temp_dir(tag).join("home");
-        write(
-            &home.join(".claude/projects/-work-repo/sess1.jsonl"),
-            "{\"type\":\"user\",\"sessionId\":\"claude-1\",\"timestamp\":\"2026-11-01T10:00:00Z\",\"cwd\":\"/work/repo\",\"message\":{\"role\":\"user\",\"content\":\"Fix the parser bug please\"}}\n\
-             {\"type\":\"assistant\",\"sessionId\":\"claude-1\",\"timestamp\":\"2026-11-01T10:00:05Z\",\"cwd\":\"/work/repo\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Looking at the parser now.\"}]}}\n\
-             {\"type\":\"user\",\"sessionId\":\"claude-1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Should we add a regression test?\"}]}}\n",
+    fn home() -> PathBuf {
+        let home = temp_dir("recall");
+        let claude = home.join(".claude/projects/-work-app");
+        put(&claude.join("s1.jsonl"), CLAUDE, 90);
+        let line = |v: serde_json::Value| v.to_string() + "\n";
+        let user = |text: &str| {
+            line(
+                serde_json::json!({"parentUuid": null, "type": "user", "uuid": "u",
+                "cwd": "/work/app/crates/core", "message": {"role": "user", "content": text}}),
+            )
+        };
+        // A long session: its title is only near the end.
+        let filler = user("more").repeat(20_000);
+        let titled = user("first words")
+            + &filler
+            + &line(serde_json::json!({"type": "ai-title", "aiTitle": "Old name"}))
+            + &line(serde_json::json!({"type": "ai-title", "aiTitle": "Tail title"}));
+        put(&claude.join("titled.jsonl"), &titled, 80);
+        put(
+            &home.join(".claude/projects/-work-copy/titled.jsonl"),
+            &titled,
+            10,
+        );
+        let named =
+            titled + &line(serde_json::json!({"type": "custom-title", "customTitle": "Mine"}));
+        put(&claude.join("named.jsonl"), &named, 70);
+        // Nothing of the user's in these.
+        let command = "<command-name>/clear</command-name><command-args></command-args>";
+        put(&claude.join("cleared.jsonl"), &user(command), 99);
+        put(&claude.join("s1/subagents/agent-1.jsonl"), CLAUDE, 99);
+        let side = user("You are a worker").replacen('{', "{\"isSidechain\":true,", 1);
+        put(&claude.join("agent-2.jsonl"), &side, 99);
+        put(&claude.join("empty.jsonl"), "", 99);
+
+        let codex = home.join(".codex");
+        let day = codex.join("sessions/2026/12/01");
+        put(&day.join("rollout-1.jsonl"), CODEX, 60);
+        let other = |id: &str, source: &str| {
+            CODEX
+                .replace("th-1", id)
+                .replace("\"source\":\"cli\"", &format!("\"source\":{source}"))
+        };
+        put(
+            &day.join("rollout-2.jsonl"),
+            &other("th-named", "\"vscode\""),
+            55,
+        );
+        put(&day.join("rollout-3.jsonl"), &other("x", "\"exec\""), 99);
+        put(
+            &day.join("rollout-4.jsonl"),
+            &other("y", "{\"subagent\":\"review\"}"),
+            99,
         );
         write(
-            &home.join(".codex/sessions/2026/11/01/rollout-codex.jsonl"),
-            "{\"timestamp\":\"2026-11-02T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-1\",\"cwd\":\"/work/api\"}}\n\
-             {\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Add rate limiting\"}}\n\
-             {\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Add rate limiting\"}]}}\n\
-             {\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done, middleware added.\"}]}}\n\
-             {\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Done, middleware added.\"}}\n",
+            &codex.join("session_index.jsonl"),
+            "{\"id\":\"th-named\",\"thread_name\":\"First\"}\n{\"id\":\"th-named\",\"thread_name\":\"Renamed\"}\n",
         );
-        write(
-            &home.join(
-                ".gemini/antigravity-cli/brain/agy-42/.system_generated/logs/transcript.jsonl",
-            ),
-            "{\"role\":\"user\",\"text\":\"Refactor the billing module\",\"timestamp\":\"2026-11-03T08:00:00Z\"}\n\
-             {\"role\":\"assistant\",\"content\":\"Split complete.\"}\n",
-        );
-        write(
-            &home.join(".local/share/opencode/storage/session/proj/sess9.json"),
-            "{\"id\":\"oc-9\",\"title\":\"Bump dependencies\",\"directory\":\"/work/web\",\"time\":{\"created\":1793500000},\"messages\":[{\"role\":\"user\",\"content\":\"Bump dependencies\"},{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"text\":\"Updated lockfile.\"}]}]}",
-        );
+
+        opencode_db(&home, true);
+
+        let agy = home.join(".gemini/antigravity-cli");
+        for (id, at) in [("ag-listed", 30), ("ag-new", 20), ("ag-sub", 99)] {
+            let log = format!("brain/{id}/.system_generated/logs/transcript.jsonl");
+            put(&agy.join(log), ANTIGRAVITY, at);
+        }
+        rusqlite::Connection::open(agy.join("conversation_summaries.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT,
+                   workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT);
+                 INSERT INTO conversation_summaries VALUES
+                   ('ag-listed', 'Project rating', '', '[\"file:///work/my%20web\"]', '', ''),
+                   ('ag-sub', '', '', '[]', 'ag-listed', 'research');",
+            )
+            .unwrap();
         home
     }
 
     #[test]
-    fn reads_all_harness_transcripts() {
-        let home = fixture_home("recall-read");
-        let sessions = read_sessions(&home);
-        assert_eq!(sessions.len(), 4, "{sessions:?}");
-
-        let claude = sessions
-            .iter()
-            .find(|s| s.harness == HarnessId::Claude)
-            .unwrap();
-        assert_eq!(claude.session_id, "claude-1");
-        assert_eq!(claude.repo.as_deref(), Some("/work/repo"));
-        assert_eq!(claude.title, "Fix the parser bug please");
-        assert_eq!(claude.recent_turns.len(), 3);
-        assert_eq!(claude.recent_turns[2], "Should we add a regression test?");
-
-        let codex = sessions
-            .iter()
-            .find(|s| s.harness == HarnessId::Codex)
-            .unwrap();
-        assert_eq!(codex.session_id, "codex-1");
-        assert_eq!(codex.repo.as_deref(), Some("/work/api"));
-        assert_eq!(codex.title, "Add rate limiting");
-        // event_msg mirrors must not duplicate response_item turns.
-        assert_eq!(codex.recent_turns.len(), 2, "{:?}", codex.recent_turns);
-
-        let agy = sessions
-            .iter()
-            .find(|s| s.harness == HarnessId::Antigravity)
-            .unwrap();
-        assert_eq!(agy.session_id, "agy-42");
-        assert_eq!(agy.title, "Refactor the billing module");
-
-        let oc = sessions
-            .iter()
-            .find(|s| s.harness == HarnessId::OpenCode)
-            .unwrap();
-        assert_eq!(oc.session_id, "oc-9");
-        assert_eq!(oc.repo.as_deref(), Some("/work/web"));
-        assert_eq!(oc.title, "Bump dependencies");
-    }
-
-    #[test]
-    fn recent_limit_and_edge_reads() {
-        let home = fixture_home("recall-recent");
-        let two = read_sessions_recent(&home, 2);
-        assert_eq!(two.len(), 2, "{two:?}");
-        assert_eq!(read_sessions_recent(&home, 0).len(), 0);
-
-        // A transcript far larger than the edge cap: title comes from the
-        // head, the last turn from the tail, the middle is never read.
-        let home = crate::test_support::temp_dir("recall-edges").join("home");
-        let filler = "{\"type\":\"assistant\",\"sessionId\":\"big\",\"message\":{\"role\":\"assistant\",\"content\":\"filler filler filler\"}}\n"
-            .repeat(4000);
-        let text = format!(
-            "{{\"type\":\"user\",\"sessionId\":\"big\",\"message\":{{\"role\":\"user\",\"content\":\"Head title question\"}}}}\n{filler}{{\"type\":\"user\",\"sessionId\":\"big\",\"message\":{{\"role\":\"user\",\"content\":\"Tail question?\"}}}}\n"
-        );
-        write(&home.join(".claude/projects/-r/big.jsonl"), &text);
-        let sessions = read_sessions(&home);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].title, "Head title question");
-        assert_eq!(
-            sessions[0].recent_turns.last().map(String::as_str),
-            Some("Tail question?")
-        );
-    }
-
-    #[test]
-    fn missing_trees_yield_no_sessions() {
-        let home = crate::test_support::temp_dir("recall-empty").join("home");
-        assert!(read_sessions(&home).is_empty());
-    }
-
-    #[test]
-    fn search_filters_by_harness_and_query() {
-        let home = fixture_home("recall-search");
-        let sessions = read_sessions(&home);
-
-        let all = search_sessions(&sessions, "", None);
-        assert_eq!(all.len(), 4);
-
-        let claude_only = search_sessions(&sessions, "", Some(HarnessId::Claude));
-        assert_eq!(claude_only.len(), 1);
-        assert_eq!(claude_only[0].harness, HarnessId::Claude);
-
-        let parser = search_sessions(&sessions, "PARSER", None);
-        assert_eq!(parser.len(), 1);
-        assert_eq!(parser[0].session_id, "claude-1");
-
-        let by_repo = search_sessions(&sessions, "/work/api", None);
-        assert_eq!(by_repo.len(), 1);
-        assert_eq!(by_repo[0].harness, HarnessId::Codex);
-
-        let in_turns = search_sessions(&sessions, "regression test", None);
-        assert_eq!(in_turns.len(), 1);
-
-        let none = search_sessions(&sessions, "parser", Some(HarnessId::Codex));
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn title_and_turns_are_truncated() {
-        let home = crate::test_support::temp_dir("recall-truncate").join("home");
-        let long = "word ".repeat(50);
-        let line = serde_json::json!({
-            "type": "user",
-            "sessionId": "s",
-            "message": {"role": "user", "content": long.trim()},
-        })
-        .to_string();
-        write(
-            &home.join(".claude/projects/-r/s.jsonl"),
-            &format!("{line}\n"),
-        );
-        let sessions = read_sessions(&home);
-        assert_eq!(sessions.len(), 1);
-        assert!(sessions[0].title.chars().count() <= 80);
-        assert!(sessions[0].title.chars().count() >= 40);
-        assert!(sessions[0].recent_turns[0].chars().count() <= 300);
-    }
-
-    #[test]
-    fn handoff_packet_sections_and_next_steps() {
-        let interrogative = SessionSummary {
-            harness: HarnessId::Claude,
-            session_id: "sess-7".into(),
-            repo: Some("/work/repo".into()),
-            timestamp: Some("2026-11-01T10:00:00Z".into()),
-            title: "Fix the parser bug please".into(),
-            recent_turns: vec![
-                "Fix the parser bug please".into(),
-                "Should we add a regression test?".into(),
-            ],
-            path: PathBuf::from("/nowhere/sess7.jsonl"),
+    fn lists_the_users_own_sessions_newest_first() {
+        let home = home();
+        let query = RecallQuery {
+            limit: 50,
+            ..RecallQuery::default()
         };
-        let packet = handoff_packet(&interrogative);
-        for needle in [
-            "# Handoff",
-            "Harness: claude",
-            "Session: sess-7",
-            "Repo: /work/repo",
-            "When: 2026-11-01T10:00:00Z",
-            "## Goal",
-            "Fix the parser bug please",
-            "## Recent turns",
-            "Should we add a regression test?",
-            "## Next steps",
-        ] {
-            assert!(packet.contains(needle), "missing {needle:?} in:\n{packet}");
-        }
-        // Last turn is a question → it becomes the next step.
-        let after_steps = packet.split("## Next steps").nth(1).unwrap();
-        assert!(
-            after_steps.contains("Should we add a regression test?"),
-            "{packet}"
-        );
-        assert!(!packet.contains("Continue from the last turn above."));
-
-        let mut declarative = interrogative.clone();
-        declarative.recent_turns = vec!["Fix it".into(), "Fixed and tested.".into()];
-        declarative.title = "Fix it".into();
-        let packet = handoff_packet(&declarative);
-        let after_steps = packet.split("## Next steps").nth(1).unwrap();
-        assert!(
-            after_steps.contains("Continue from the last turn above."),
-            "{packet}"
-        );
+        let all: Vec<(String, String, String, u64)> = recall(&home, &query)
+            .into_iter()
+            .map(|s| {
+                let cwd = s.cwd.map(|c| c.display().to_string()).unwrap_or_default();
+                (
+                    s.session_id,
+                    s.title,
+                    cwd,
+                    s.updated.unwrap() - 1_796_000_000,
+                )
+            })
+            .collect();
+        let expected = [
+            ("s1", "Fix the parser", "/work/app", 90),
+            ("titled", "Tail title", "/work/app/crates/core", 80),
+            ("named", "Mine", "/work/app/crates/core", 70),
+            ("th-1", "Add rate limiting", "/work/api", 60),
+            ("th-named", "Renamed", "/work/api", 55),
+            ("oc1", "Bump dependencies", "/work/web", 50),
+            ("oc2", "Say hello", "/work/web", 40),
+            ("ag-listed", "Project rating", "/work/my web", 30),
+            ("ag-new", "Rate this project", "", 20),
+        ]
+        .map(|(id, title, cwd, at)| (id.into(), title.into(), cwd.into(), at));
+        assert_eq!(all, expected);
     }
 
     #[test]
-    fn skips_preambles_and_prefers_native_titles() {
-        let dir = crate::test_support::temp_dir("titles");
-        let p = dir.join("c.jsonl");
-        fs::write(
-            &p,
-            concat!(
-                r##"{"type":"user","sessionId":"s1","message":{"role":"user","content":"<command-name>/model</command-name> <command-message>model</command-message>"}}"##,
-                "\n",
-                r##"{"type":"user","sessionId":"s1","message":{"role":"user","content":"# AGENTS.md instructions for /repo\nrules"}}"##,
-                "\n",
-                r##"{"type":"user","sessionId":"s1","message":{"role":"user","content":"Fix the login redirect bug"}}"##,
-                "\n",
-                r##"{"type":"summary","summary":"\"Login redirect fix\""}"##,
-                "\n",
+    fn filters() {
+        let home = home();
+        let all = RecallQuery {
+            limit: 50,
+            ..RecallQuery::default()
+        };
+        let cases: [(&str, RecallQuery, &[&str]); 8] = [
+            ("limit", RecallQuery { limit: 2, ..all }, &["s1", "titled"]),
+            ("no room", RecallQuery { limit: 0, ..all }, &[]),
+            (
+                "harness",
+                RecallQuery {
+                    harness: Some(HarnessId::Codex),
+                    ..all
+                },
+                &["th-1", "th-named"],
             ),
-        )
-        .unwrap();
-        let s = parse_claude(&p).unwrap();
-        assert_eq!(s.title, "Login redirect fix");
-        let turns = read_session_turns(&s);
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].text, "Fix the login redirect bug");
-        assert_eq!(
-            sanitize_session_title("<USER_REQUEST>  # \"Hello world\"  </USER_REQUEST>", 40),
-            "Hello world"
-        );
+            (
+                "project and below",
+                RecallQuery {
+                    project: Some(Path::new("/work/app")),
+                    ..all
+                },
+                &["s1", "titled", "named"],
+            ),
+            (
+                "title, any case",
+                RecallQuery {
+                    text: "RATE limiting",
+                    ..all
+                },
+                &["th-1", "th-named"],
+            ),
+            (
+                "what was said",
+                RecallQuery {
+                    text: "format fixed",
+                    ..all
+                },
+                &["s1"],
+            ),
+            (
+                "title and prompt together",
+                RecallQuery {
+                    text: "bump the",
+                    ..all
+                },
+                &["oc1"],
+            ),
+            (
+                "nothing",
+                RecallQuery {
+                    text: "zebra",
+                    ..all
+                },
+                &[],
+            ),
+        ];
+        for (name, query, expected) in cases {
+            let ids: Vec<String> = recall(&home, &query)
+                .into_iter()
+                .map(|s| s.session_id)
+                .collect();
+            assert_eq!(ids, expected, "{name}");
+        }
+        assert!(recall(&temp_dir("recall-none"), &all).is_empty());
+    }
+
+    #[test]
+    fn titles() {
+        let long = "word ".repeat(40);
+        let cases = [
+            ("## Fix  the\tbug\nmore", "Fix the bug"),
+            ("\n\n> \"quoted\"", "quoted"),
+            ("- item", "item"),
+            ("...", "..."),
+            ("こんにちは", "こんにちは"),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(title(text), expected);
+        }
+        let cut = title(&long);
+        assert!(cut.ends_with("word…") && cut.chars().count() <= TITLE_CHARS + 1);
+        assert_eq!(title(&"é".repeat(200)).chars().count(), TITLE_CHARS + 1);
     }
 }

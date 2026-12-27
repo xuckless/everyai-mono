@@ -1,470 +1,454 @@
-//! Shared stdio pump for harness child processes.
-//!
-//! Pattern follows Skink's non-blocking poll seam (`skink-ai/src/local.rs`,
-//! MIT/Apache-2.0, Copyright the Skink authors): child stdout/stderr are read
-//! on helper threads into queues the caller drains with `poll_events` /
-//! `try_drain`, so the TUI never blocks on a child.
+//! A harness child process: line-based stdio that never blocks the caller,
+//! and an end that takes everything the child started with it.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const STDERR_RING_LEN: usize = 50;
-const STDERR_LINE_MAX: usize = 500;
+const NOTES_KEPT: usize = 20;
+const NOTE_MAX_CHARS: usize = 500;
+/// How long a dead child's pipes may stay open (a grandchild can hold them),
+/// and how long a child may outlive its own closed stdout.
+const LINGER: Duration = Duration::from_millis(500);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+/// The last lines the child said outside its protocol, for error messages.
+#[derive(Clone, Default)]
+struct Notes(Arc<Mutex<VecDeque<String>>>);
+
+impl Notes {
+    fn push(&self, line: &str) {
+        let line = strip_ansi(line.trim());
+        if line.is_empty() {
+            return;
+        }
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() == NOTES_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(line.chars().take(NOTE_MAX_CHARS).collect());
+    }
+
+    fn tail(&self) -> String {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let skip = kept.len().saturating_sub(4);
+        kept.iter()
+            .skip(skip)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
-/// A spawned harness process with piped stdio.
+/// Drop CSI escape sequences (colours), which harnesses put in their logs.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+        } else if chars.next() == Some('[') {
+            chars.by_ref().find(|c| ('@'..='~').contains(c));
+        }
+    }
+    out
+}
+
+/// Hand every line of `from` to `each`, whatever its length or encoding.
+fn read_lines(from: impl Read, mut each: impl FnMut(String) -> bool) {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    while matches!(from.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+        if !each(String::from_utf8_lossy(&line).trim_end().to_owned()) {
+            return;
+        }
+        line.clear();
+    }
+}
+
 pub struct Process {
-    child: Option<Child>,
-    stdin: Option<Mutex<ChildStdin>>,
-    rx: Receiver<String>,
-    stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    child: Child,
+    name: String,
+    stdin: Option<Sender<String>>,
+    lines: Receiver<String>,
+    notes: Notes,
+    stderr: JoinHandle<()>,
+    /// First sign of the end: the child gone, or its stdout closed.
+    ending: Option<Instant>,
+    over: bool,
+}
+
+/// What came out of a [`Process`] since the last look.
+#[derive(Default)]
+pub struct Output {
+    pub lines: Vec<String>,
+    /// The process ended, and why. Comes once, after its last line.
+    pub exit: Option<String>,
 }
 
 impl Process {
-    /// Spawn `program args..` in `cwd`. When `session_env` is `Some`, the
-    /// child sees `EVERYCODE_SESSION=<value>`.
+    /// Start `program` in `cwd` without the `drop_env` variables. The error
+    /// says what to do about it.
     pub fn spawn(
         program: &str,
-        args: &[&str],
+        args: &[String],
         cwd: &Path,
-        session_env: Option<&str>,
+        drop_env: &[&str],
     ) -> Result<Self, String> {
+        let name = Path::new(program)
+            .file_name()
+            .map_or(program.into(), |n| n.to_string_lossy().into_owned());
+        if !cwd.is_dir() {
+            return Err(format!("The folder {} doesn't exist.", cwd.display()));
+        }
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(s) = session_env {
-            cmd.env("EVERYCODE_SESSION", s);
+        for var in drop_env {
+            cmd.env_remove(var);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("spawn {program}: {e}"))?;
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+            ErrorKind::NotFound => format!("{program} isn't installed or not on PATH."),
+            ErrorKind::PermissionDenied => format!("{program} isn't executable."),
+            _ => format!("Couldn't start {program}: {e}"),
+        })?;
 
-        let stdout = child.stdout.take().expect("stdout piped");
-        let (tx, rx) = channel::<String>();
-        thread::Builder::new()
-            .name("ec-harness-stdout".into())
-            .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    match line {
-                        Ok(l) => {
-                            if tx.send(l).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
+        let (mut to_child, stdout, stderr) =
+            match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+                (Some(i), Some(o), Some(e)) => (i, o, e),
+                _ => unreachable!("all three are piped above"),
+            };
+        let (stdin, outbox) = channel::<String>();
+        thread::spawn(move || {
+            for line in outbox {
+                if to_child.write_all(line.as_bytes()).is_err() || to_child.flush().is_err() {
+                    return;
                 }
-            })
-            .map_err(|e| format!("stdout reader thread: {e}"))?;
-
-        let stderr = child.stderr.take().expect("stderr piped");
-        let ring = Arc::new(Mutex::new(VecDeque::<String>::new()));
-        {
-            let ring = Arc::clone(&ring);
-            thread::Builder::new()
-                .name("ec-harness-stderr".into())
-                .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines() {
-                        let Ok(l) = line else { break };
-                        let mut truncated: String = l.chars().take(STDERR_LINE_MAX).collect();
-                        if truncated.len() < l.len() {
-                            truncated.push('…');
-                        }
-                        let mut g = lock(&ring);
-                        if g.len() >= STDERR_RING_LEN {
-                            g.pop_front();
-                        }
-                        g.push_back(truncated);
-                    }
-                })
-                .map_err(|e| format!("stderr reader thread: {e}"))?;
-        }
-
-        let stdin = child.stdin.take().map(Mutex::new);
+            }
+        });
+        let (tx, lines) = channel();
+        thread::spawn(move || read_lines(stdout, |l| tx.send(l).is_ok()));
+        let notes = Notes::default();
+        let sink = notes.clone();
+        let stderr = thread::spawn(move || {
+            read_lines(stderr, |l| {
+                sink.push(&l);
+                true
+            });
+        });
         Ok(Self {
-            child: Some(child),
-            stdin,
-            rx,
-            stderr_ring: ring,
+            child,
+            name,
+            stdin: Some(stdin),
+            lines,
+            notes,
+            stderr,
+            ending: None,
+            over: false,
         })
     }
 
-    /// Write one line (newline appended) to the child's stdin.
-    pub fn write_line(&self, line: &str) -> Result<(), String> {
-        let stdin = self.stdin.as_ref().ok_or("child stdin closed")?;
-        let mut g = lock(stdin);
-        g.write_all(line.as_bytes())
-            .and_then(|()| g.write_all(b"\n"))
-            .and_then(|()| g.flush())
-            .map_err(|e| format!("write to child stdin: {e}"))
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
-    /// Non-blocking drain of the stdout lines queued so far.
-    pub fn try_drain(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        while let Ok(l) = self.rx.try_recv() {
-            out.push(l);
-        }
-        out
-    }
-
-    /// Last `max_chars` characters of captured child stderr (bounded tail).
-    pub fn stderr_summary(&self, max_chars: usize) -> String {
-        let joined: String = lock(&self.stderr_ring)
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let count = joined.chars().count();
-        if count <= max_chars {
-            joined
-        } else {
-            let tail: String = joined.chars().skip(count - max_chars).collect();
-            format!("…{tail}")
+    /// Queue one line for the child. A child that is gone is noticed by
+    /// [`poll`](Self::poll), not here.
+    pub fn write_line(&self, line: &str) {
+        if let Some(stdin) = &self.stdin {
+            let _ = stdin.send(format!("{line}\n"));
         }
     }
 
-    /// Drained lines, waiting up to `timeout` for at least the stream to
-    /// close. Used by tests/smoke paths; the TUI loop uses `try_drain`.
-    pub fn drain_blocking(&self, timeout: Duration) -> Vec<String> {
-        let mut out = Vec::new();
-        loop {
-            match self.rx.recv_timeout(timeout) {
-                Ok(l) => out.push(l),
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => {
-                    out.extend(self.try_drain());
-                    break;
-                }
+    /// Remember a stdout line that wasn't protocol, in case it explains the end.
+    pub fn note(&self, line: &str) {
+        self.notes.push(line);
+    }
+
+    pub fn poll(&mut self) -> Output {
+        let mut out = Output::default();
+        let closed = loop {
+            match self.lines.try_recv() {
+                Ok(line) => out.lines.push(line),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
+        };
+        if self.over || !out.lines.is_empty() {
+            return out;
+        }
+        let status = self.child.try_wait().ok().flatten();
+        if !closed && status.is_none() {
+            return out;
+        }
+        let since = *self.ending.get_or_insert_with(Instant::now);
+        let settled = closed && status.is_some() && self.stderr.is_finished();
+        if settled || since.elapsed() > LINGER {
+            let what = match status {
+                Some(status) => describe(status),
+                None => "closed its output".into(),
+            };
+            let tail = self.notes.tail();
+            let sep = if tail.is_empty() { "." } else { ": " };
+            out.exit = Some(format!("{} {what}{sep}{tail}", self.name));
+            self.terminate(Duration::ZERO);
         }
         out
     }
 
-    /// Last stderr lines (oldest first), capped at [`STDERR_RING_LEN`].
-    pub fn stderr_tail(&self) -> Vec<String> {
-        lock(&self.stderr_ring).iter().cloned().collect()
-    }
-
-    /// OS pid of the child, if it has not been consumed by
-    /// [`wait_status`](Self::wait_status) / [`kill`](Self::kill) yet.
-    pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
-    }
-
-    pub fn try_wait(&mut self) -> Option<Result<ExitStatus, String>> {
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => Some(Ok(status)),
-            Ok(None) => None,
-            Err(e) => Some(Err(e.to_string())),
-        }
-    }
-
-    /// Gracefully terminate the child, then force-kill it if it does not
-    /// exit within `grace`. (TODO §5.7 process reaper.)
-    ///
-    /// Contract for adapter `stop()` impls: call this instead of
-    /// [`kill`](Self::kill) so a harness child (Codex app-server,
-    /// bidirectional Claude, ACP agent, …) gets a chance to flush state
-    /// and shut down cleanly — e.g. siblings use
-    /// `terminate_graceful(Duration::from_millis(500))` on stop.
-    ///
-    /// - Unix: send `SIGINT` to the child pid (`/bin/kill -INT <pid>`,
-    ///   std-only, no libc dep; spawn failure ignored), then poll
-    ///   `try_wait` every 10 ms until the child exits or `grace` elapses.
-    ///   On timeout escalate to `Child::kill` (SIGKILL) and reap.
-    /// - Non-Unix: `Child::kill` + reap immediately; `grace` is unused.
-    ///
-    /// Idempotent: safe to call twice, after the child already exited, or
-    /// with no child. An already-exited child is never signalled (its pid
-    /// may have been reused). The child is left in place with its exit
-    /// status cached by std, so [`try_wait`](Self::try_wait) /
-    /// [`wait_status`](Self::wait_status) still report it afterwards;
-    /// stdin is closed.
-    pub fn terminate_graceful(&mut self, grace: Duration) {
-        #[cfg(not(unix))]
-        let _ = grace;
-        if self.child.is_none() {
-            self.stdin = None;
+    /// End the child and everything it started: ask, wait up to `grace`,
+    /// then kill what is left.
+    pub fn terminate(&mut self, grace: Duration) {
+        if self.over {
             return;
         }
-        // Already exited (and reaped by try_wait): never signal its pid.
-        let already_exited = match self.child.as_mut().expect("child checked").try_wait() {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(_) => false,
-        };
-        if already_exited {
-            self.stdin = None;
-            return;
-        }
-
+        self.over = true;
+        self.stdin = None;
         #[cfg(unix)]
         {
-            let pid = self.pid().expect("child checked");
-            let _ = Command::new("/bin/kill")
-                .args(["-INT", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let start = Instant::now();
-            loop {
-                match self.child.as_mut().expect("child checked").try_wait() {
-                    Ok(Some(_)) => {
-                        self.stdin = None;
+            let family = Family::of(self.pid());
+            if grace > Duration::ZERO {
+                family.signal("-TERM");
+                let deadline = Instant::now() + grace;
+                while Instant::now() < deadline {
+                    let gone = !matches!(self.child.try_wait(), Ok(None));
+                    if gone && family.survivors().is_empty() {
                         return;
                     }
-                    Ok(None) if start.elapsed() < grace => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    // Grace elapsed, or try_wait failed: escalate below.
-                    _ => break,
+                    thread::sleep(Duration::from_millis(20));
                 }
             }
+            family.signal("-KILL");
         }
-
-        // Escalation (and the only path on non-Unix): SIGKILL via
-        // Child::kill, then reap in place so the status stays cached.
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        self.stdin = None;
+        #[cfg(not(unix))]
+        let _ = grace;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
-    /// Kill the child (if still running) and reap it.
-    pub fn kill(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // Don't signal a pid std has already reaped (it may be reused).
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
-        self.stdin = None;
-    }
-
-    /// Wait for exit, returning its status.
-    pub fn wait_status(&mut self) -> Option<Result<ExitStatus, String>> {
-        let mut child = self.child.take()?;
-        let r = child.wait().map_err(|e| e.to_string());
-        Some(r)
+    /// [`terminate`](Self::terminate) without making the caller wait.
+    pub fn retire(mut self) {
+        thread::spawn(move || self.terminate(Duration::from_secs(1)));
     }
 }
 
 impl Drop for Process {
-    /// Kill + reap any still-running child, so dropping an adapter (or
-    /// `Process` itself) without an explicit stop cannot leak a zombie
-    /// or orphan. No-op when the child already exited/was consumed.
     fn drop(&mut self) {
-        self.kill();
+        self.terminate(Duration::from_millis(200));
     }
 }
 
-#[cfg(test)]
+fn describe(status: ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("was killed (signal {signal})");
+    }
+    match status.code() {
+        Some(0) | None => "stopped on its own".into(),
+        Some(code) => format!("stopped with exit code {code}"),
+    }
+}
+
+/// A process group plus the descendants that left it for groups of their own
+/// (Claude Code runs its shells that way).
+#[cfg(unix)]
+struct Family {
+    leader: u32,
+    /// (pid, pgid) of every descendant when the end began.
+    strays: Vec<(u32, u32)>,
+}
+
+#[cfg(unix)]
+impl Family {
+    fn of(leader: u32) -> Self {
+        let table = process_table();
+        let mut known = vec![leader];
+        let mut strays = Vec::new();
+        let mut next = 0;
+        while let Some(&parent) = known.get(next) {
+            next += 1;
+            for &[pid, ppid, pgid] in table.iter().filter(|row| row[1] == parent) {
+                debug_assert_eq!(ppid, parent);
+                known.push(pid);
+                if pgid != leader {
+                    strays.push((pid, pgid));
+                }
+            }
+        }
+        Self { leader, strays }
+    }
+
+    /// Everything of the family still running (zombies are not).
+    fn survivors(&self) -> Vec<u32> {
+        process_table()
+            .into_iter()
+            .filter(|&[pid, _, pgid]| pgid == self.leader || self.strays.contains(&(pid, pgid)))
+            .map(|[pid, ..]| pid)
+            .collect()
+    }
+
+    fn signal(&self, signal: &str) {
+        let mut targets = vec![format!("-{}", self.leader)];
+        // Asking is for the harness to pass on; only killing goes to each stray.
+        if signal == "-KILL" && !self.strays.is_empty() {
+            targets.extend(self.survivors().iter().map(u32::to_string));
+        }
+        let _ = quiet("/bin/kill")
+            .args([signal, "--"])
+            .args(&targets)
+            .status()
+            .or_else(|_| quiet("kill").args([signal, "--"]).args(&targets).status());
+    }
+}
+
+#[cfg(unix)]
+fn quiet(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// [pid, ppid, pgid] of every process that isn't a zombie.
+#[cfg(unix)]
+fn process_table() -> Vec<[u32; 3]> {
+    let Ok(out) = quiet("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat="])
+        .stdout(Stdio::piped())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let mut id = || cols.next()?.parse().ok();
+            let row = [id()?, id()?, id()?];
+            (!cols.next()?.starts_with('Z')).then_some(row)
+        })
+        .collect()
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn spawn_missing_binary_is_error() {
-        match Process::spawn("everycode-no-such-binary-xyz", &[], Path::new("."), None) {
-            Err(err) => assert!(err.contains("spawn"), "{err}"),
-            Ok(_) => panic!("missing binary must not spawn"),
+    fn sh(script: &str) -> Process {
+        let args = ["-c".to_owned(), script.to_owned()];
+        Process::spawn("sh", &args, Path::new("."), &[]).expect("sh")
+    }
+
+    fn until_exit(p: &mut Process) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut all = Output::default();
+        while all.exit.is_none() && Instant::now() < deadline {
+            let now = p.poll();
+            all.lines.extend(now.lines);
+            all.exit = now.exit;
+            thread::sleep(Duration::from_millis(5));
         }
+        all
     }
 
-    #[cfg(unix)]
-    fn tmp_path(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "ec-harness-process-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
-
-    #[cfg(unix)]
-    fn wait_until(mut pred: impl FnMut() -> bool, timeout: Duration) -> bool {
-        let start = Instant::now();
-        loop {
-            if pred() {
-                return true;
-            }
-            if start.elapsed() >= timeout {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// `kill -0` succeeds for live processes and zombies alike, fails
-    /// once reaped — a portable (macOS has no /proc) "pid is gone" check.
-    #[cfg(unix)]
-    fn pid_alive(pid: u32) -> bool {
-        Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn terminate_graceful_sigint_kills_sleep_before_grace() {
-        let mut p = Process::spawn("sleep", &["30"], Path::new("."), None).expect("spawn sleep");
-        let pid = p.pid().expect("pid");
-        let start = Instant::now();
-        p.terminate_graceful(Duration::from_secs(2));
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-        assert!(!pid_alive(pid), "pid {pid} should be reaped");
-        // sleep dies on SIGINT by default disposition.
-        match p.try_wait() {
-            Some(Ok(status)) => assert!(!status.success(), "status: {status}"),
-            other => panic!("expected exited status, got {other:?}"),
-        }
-        // Idempotent: a second call (after exit) is a fast no-op and the
-        // cached status is still reportable via wait_status.
-        let start = Instant::now();
-        p.terminate_graceful(Duration::from_millis(500));
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(matches!(p.wait_status(), Some(Ok(_))));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn terminate_graceful_sigint_runs_trap() {
-        // `ready` is only touched after the trap is installed, so waiting
-        // for it removes the spawn race. The trap exits 42: only SIGINT
-        // (not the SIGKILL escalation) can produce that status + file.
-        let int_file = tmp_path("int");
-        let ready_file = tmp_path("ready");
-        let script = format!(
-            "trap \"touch {}; exit 42\" INT; touch {}; while true; do sleep 0.05; done",
-            int_file.display(),
-            ready_file.display()
-        );
-        let mut p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
-        assert!(
-            wait_until(|| ready_file.exists(), Duration::from_secs(2)),
-            "trapper never became ready"
-        );
-        let pid = p.pid().expect("pid");
-        let start = Instant::now();
-        p.terminate_graceful(Duration::from_secs(2));
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-        assert!(int_file.exists(), "SIGINT trap did not run");
-        assert!(!pid_alive(pid));
-        match p.try_wait() {
-            Some(Ok(status)) => assert_eq!(status.code(), Some(42), "status: {status}"),
-            other => panic!("expected exit 42, got {other:?}"),
-        }
-        let _ = std::fs::remove_file(&int_file);
-        let _ = std::fs::remove_file(&ready_file);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn terminate_graceful_kills_sigint_ignoring_process_after_grace() {
-        let ready_file = tmp_path("ign-ready");
-        let script = format!(
-            "trap '' INT; touch {}; while true; do sleep 0.05; done",
-            ready_file.display()
-        );
-        let mut p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
-        assert!(
-            wait_until(|| ready_file.exists(), Duration::from_secs(2)),
-            "ignoring process never became ready"
-        );
-        let pid = p.pid().expect("pid");
-        let start = Instant::now();
-        p.terminate_graceful(Duration::from_millis(300));
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(250),
-            "killed too early ({elapsed:?}); grace not honoured"
-        );
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-        assert!(!pid_alive(pid));
-        match p.try_wait() {
-            // Killed by SIGKILL escalation: signalled, no exit code.
-            Some(Ok(status)) => assert_eq!(status.code(), None, "status: {status}"),
-            other => panic!("expected signalled exit, got {other:?}"),
-        }
-        let _ = std::fs::remove_file(&ready_file);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn drop_kills_and_reaps_child() {
-        let pid_file = tmp_path("drop-pid");
-        let script = format!("echo $$ > {}; exec sleep 30", pid_file.display());
-        let p = Process::spawn("sh", &["-c", &script], Path::new("."), None).expect("spawn sh");
-        let want = wait_until(
-            || {
-                std::fs::read_to_string(&pid_file)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .is_some()
-            },
-            Duration::from_secs(2),
-        );
-        assert!(want, "pid file never written");
-        let pid: u32 = std::fs::read_to_string(&pid_file)
-            .expect("read pid file")
-            .trim()
-            .parse()
-            .expect("pid file contents");
-        assert_eq!(p.pid(), Some(pid), "exec should keep the pid");
-        assert!(pid_alive(pid));
-        drop(p);
-        assert!(
-            wait_until(|| !pid_alive(pid), Duration::from_secs(2)),
-            "pid {pid} still alive after drop"
-        );
-        let _ = std::fs::remove_file(&pid_file);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn terminate_graceful_after_exit_is_noop() {
-        let mut p = Process::spawn("true", &[], Path::new("."), None).expect("spawn true");
-        assert!(
-            wait_until(
-                || matches!(p.try_wait(), Some(Ok(_))),
-                Duration::from_secs(2)
+    fn output_and_the_reason_it_ended() {
+        let long = "x".repeat(3_000_000);
+        for (name, script, lines, reason) in [
+            ("clean end", "echo hi", vec!["hi"], "sh stopped on its own."),
+            (
+                "code and stderr",
+                "printf '\\033[31mno key\\033[0m\\n' >&2; exit 3",
+                vec![],
+                "sh stopped with exit code 3: no key",
             ),
-            "true never exited"
-        );
+            ("signal", "kill -9 $$", vec![], "sh was killed (signal 9)."),
+            (
+                "invalid UTF-8 and a last line without a newline",
+                "printf 'a\\377b\\nend'",
+                vec!["a\u{fffd}b", "end"],
+                "sh stopped on its own.",
+            ),
+            (
+                "a grandchild keeps stdout open",
+                "sleep 30 & echo hi",
+                vec!["hi"],
+                "sh stopped on its own.",
+            ),
+            (
+                "a huge line",
+                "head -c 3000000 /dev/zero | tr '\\0' x; echo",
+                vec![&long],
+                "sh stopped on its own.",
+            ),
+        ] {
+            let out = until_exit(&mut sh(script));
+            assert!(out.lines == lines, "{name}: {} lines", out.lines.len());
+            assert_eq!(out.exit.as_deref(), Some(reason), "{name}");
+        }
+    }
+
+    #[test]
+    fn spawn_errors_say_what_to_do() {
+        for (program, cwd, want) in [
+            (
+                "ec-no-such",
+                ".",
+                "ec-no-such isn't installed or not on PATH.",
+            ),
+            ("sh", "/ec/no", "The folder /ec/no doesn't exist."),
+            ("/etc/passwd", ".", "/etc/passwd isn't executable."),
+        ] {
+            let got = Process::spawn(program, &[], Path::new(cwd), &[]).err();
+            assert_eq!(got.as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn writing_never_blocks() {
+        let p = sh("sleep 30");
+        let line = "x".repeat(1 << 20);
         let start = Instant::now();
-        p.terminate_graceful(Duration::from_secs(2));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "signalled a dead pid?"
-        );
-        match p.wait_status() {
-            Some(Ok(status)) => assert!(status.success(), "status: {status}"),
-            other => panic!("expected cached success, got {other:?}"),
+        for _ in 0..20 {
+            p.write_line(&line);
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// The child, a grandchild in its group, one in a session of its own, and
+    /// all of them deaf to TERM.
+    #[test]
+    fn ending_takes_the_whole_tree() {
+        const TREE: &str = "trap '' TERM; sleep 71 & setsid sleep 72 & echo ready; wait; wait";
+        type End = fn(Process);
+        let ends: [(&str, End); 2] = [
+            ("terminate", |mut p| p.terminate(Duration::from_millis(200))),
+            ("drop", |p| drop(p)),
+        ];
+        for (name, end) in ends {
+            let mut p = sh(TREE);
+            while p.poll().lines.is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(50));
+            let family = Family::of(p.pid());
+            assert_eq!(family.survivors().len(), 3, "{name}: before");
+            end(p);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !family.survivors().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(family.survivors(), Vec::<u32>::new(), "{name}: after");
         }
     }
 }

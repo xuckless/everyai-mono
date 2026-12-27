@@ -4,13 +4,16 @@
 //! WebP), safe byte/pixel caps, box-filter scaling, and universal `▀`
 //! two-pixels-per-cell terminal rendering.
 
-use crate::theme::{Rgb, Theme};
+use crate::theme::{Depth, Rgb, Theme};
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const MAX_BYTES: u64 = 64 << 20;
 const MAX_PIXELS: u64 = 50_000_000;
@@ -222,7 +225,12 @@ pub fn render_half_blocks(img: &Rgba, theme: &Theme) -> Vec<Line<'static>> {
         }
         let i = (y as usize * img.w as usize + x as usize) * 4;
         composite(
-            [img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3]],
+            [
+                img.data[i],
+                img.data[i + 1],
+                img.data[i + 2],
+                img.data[i + 3],
+            ],
             theme.bg,
         )
     };
@@ -243,14 +251,36 @@ pub fn render_half_blocks(img: &Rgba, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
+/// A drawn picture and its real size, or why there is none.
+type Drawn = Result<(Vec<Line<'static>>, (u32, u32)), String>;
+/// The file, when it last changed, and the room it was drawn for.
+type Key = (PathBuf, Option<SystemTime>, u16, u16, Depth);
+
+thread_local! {
+    /// A reply that streams in is laid out many times a second; decoding its
+    /// pictures each time would stall the screen.
+    static DRAWN: RefCell<VecDeque<(Key, Drawn)>> = const { RefCell::new(VecDeque::new()) };
+}
+const DRAWN_MAX: usize = 32;
+
+/// [`draw_file`], remembered until the file changes.
+pub fn load_lines(path: &Path, max_cols: u16, max_rows: u16, theme: &Theme) -> Drawn {
+    let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let key = (path.to_owned(), changed, max_cols, max_rows, theme.depth);
+    let known = DRAWN.with_borrow(|d| d.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()));
+    known.unwrap_or_else(|| {
+        let drawn = draw_file(path, max_cols, max_rows, theme);
+        DRAWN.with_borrow_mut(|d| {
+            d.truncate(DRAWN_MAX - 1);
+            d.push_front((key, drawn.clone()));
+        });
+        drawn
+    })
+}
+
 /// Load a local raster image and render it into at most `(max_cols, max_rows)`
 /// terminal cells, preserving aspect ratio (assuming ~1:2 cell aspect).
-pub fn load_lines(
-    path: &Path,
-    max_cols: u16,
-    max_rows: u16,
-    theme: &Theme,
-) -> Result<(Vec<Line<'static>>, (u32, u32)), String> {
+fn draw_file(path: &Path, max_cols: u16, max_rows: u16, theme: &Theme) -> Drawn {
     let raw = read_file(path)?;
     let img = decode(&raw)?;
     let orig = (img.w, img.h);
@@ -276,6 +306,35 @@ fn fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_files_fail_cleanly() {
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, 8, 8);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[200; 256])
+            .unwrap();
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&[200; 256], 8, 8, image_webp::ColorType::Rgba8)
+            .unwrap();
+        // A JPEG header promising a huge picture, then nothing.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0xff, 0xff, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xda, 0,
+            8, 1, 1, 0, 0, 63, 0,
+        ];
+        for data in [&png[..], &webp[..], &jpeg[..]] {
+            for end in 0..=data.len() {
+                if let Ok(img) = decode(&data[..end]) {
+                    assert_eq!(img.data.len(), (img.w * img.h * 4) as usize);
+                }
+            }
+        }
+        assert_eq!(decode(&png).map(|i| (i.w, i.h)), Ok((8, 8)));
+        assert!(decode(&jpeg).is_err());
+    }
 
     #[test]
     fn format_sniffing_and_half_block_render() {

@@ -1,45 +1,66 @@
-//! Multiline composer: text + char-index cursor + selection + undo, with
-//! display-width wrapping and a real terminal cursor.
+//! Multiline composer: text + cursor + selection + undo, grapheme-cluster
+//! editing, word wrapping and a real terminal cursor.
 //!
-//! Text math ported from Skink's editor (`crates/skink-core/src/editor.rs`,
-//! MIT/Apache-2.0): the 3-class word motion (`class()` below), collapse-to-edge
-//! on plain left/right, and insert-replaces-selection. Differences from
-//! Skink, per the composer spec: positions are plain char indices (no
-//! grapheme snapping, no multi-cursor), Home/End are logical-line
-//! start/end (no first-nonblank toggle), and Up/Down recompute the char
-//! column from the cursor each move (no remembered want-column).
+//! Word motion (`class()`), collapse-to-edge on plain left/right and
+//! insert-replaces-selection are ported from Skink's editor
+//! (`crates/skink-core/src/editor.rs`, MIT/Apache-2.0).
 //!
-//! All wrapping decisions (render, `char_at`, `height_for`) share the one
-//! [`Composer::wrapped_rows`] walk: explicit `\n` breaks a row, a char wider
-//! than the remaining cells breaks before it (never split), zero-width and
-//! control chars occupy no cell.
+//! Cursor and selection are byte offsets on grapheme boundaries inside; every
+//! public position is a char index. Render, `char_at`, `height_for` and
+//! Up/Down all read the one [`layout`] walk.
 
+use crate::action;
+use crate::picker::follow;
 use crate::theme::Theme;
 use ratatui::{
     Frame,
-    layout::{Position, Rect},
-    style::Modifier,
+    crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::{Margin, Position, Rect},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, BorderType, Borders},
 };
-use std::ops::Range;
-use unicode_width::UnicodeWidthChar;
+use std::{cell::Cell, ops::Range};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use unicode_width::UnicodeWidthStr;
 
 const MAX_UNDO: usize = 100;
 const TAB_WIDTH: usize = 4;
 const MIN_HEIGHT: u16 = 3;
 const MAX_HEIGHT: u16 = 10;
 
-/// One display row of wrapped text. `end` is the char index one past the
-/// last char drawn in the row (`\n` index for newline-terminated rows, the
-/// next row's first char for wrapped rows, text length for the final row)
-/// — so a click past the row's text maps to `end`. `newline` distinguishes
-/// the two cursor-at-`end` cases (see `cursor_row_col`).
+/// How the composer box is drawn.
+pub struct ComposerLook<'a> {
+    pub title: &'a str,
+    pub placeholder: &'a str,
+    pub focused: bool,
+    pub accent: Style,
+}
+
+/// The `/` or `@` word being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    /// `/` or `@`.
+    pub kind: char,
+    /// Char index of `kind`.
+    pub start: usize,
+    /// The word without `kind` and quotes.
+    pub text: String,
+}
+
+/// One display row: the bytes drawn on it (a newline is not part of it).
 struct Row {
+    start: usize,
     end: usize,
-    newline: bool,
-    /// (char idx, char, display width, display col) per drawn char.
-    cells: Vec<(usize, char, usize, usize)>,
+}
+
+/// What the last action was: typing joins one undo step, Up/Down keep the
+/// column they started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Other,
+    Typing,
+    Vertical(usize),
 }
 
 type Snapshot = (String, usize, Option<usize>);
@@ -51,8 +72,10 @@ pub struct Composer {
     anchor: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
-    /// True while consecutive `insert_char` calls form one undo step.
-    typing_run: bool,
+    run: Run,
+    /// Inner width and first visible row of the last render.
+    width: Cell<usize>,
+    scroll: Cell<usize>,
 }
 
 impl PartialEq<&str> for Composer {
@@ -79,92 +102,172 @@ impl Default for Composer {
     }
 }
 
-/// Display width of one char: control and zero-width chars draw nothing.
-fn char_width(c: char) -> usize {
-    if c == '\n' || c.is_control() {
+pub(crate) fn prev_boundary(s: &str, at: usize) -> usize {
+    GraphemeCursor::new(at, s.len(), true)
+        .prev_boundary(s, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+pub(crate) fn next_boundary(s: &str, at: usize) -> usize {
+    GraphemeCursor::new(at, s.len(), true)
+        .next_boundary(s, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(s.len())
+}
+
+fn is_boundary(s: &str, at: usize) -> bool {
+    GraphemeCursor::new(at, s.len(), true)
+        .is_boundary(s, 0)
+        .unwrap_or(true)
+}
+
+/// Cells a grapheme takes when it starts at column `col`.
+fn width_at(g: &str, col: usize) -> usize {
+    if g == "\t" {
+        TAB_WIDTH - col % TAB_WIDTH
+    } else if g.starts_with(char::is_control) {
         0
     } else {
-        UnicodeWidthChar::width(c).unwrap_or(0)
+        g.width()
+    }
+}
+
+/// Wrap at word boundaries, else between graphemes. The last column is kept
+/// free for the cursor; one space may hang into it.
+fn layout(text: &str, inner_w: usize) -> Vec<Row> {
+    let max = inner_w.saturating_sub(1).max(1);
+    let mut rows = Vec::new();
+    let (mut start, mut col) = (0, 0);
+    // The last word start on this row, and the column it begins at.
+    let mut word: Option<(usize, usize)> = None;
+    let mut after_space = false;
+    for (i, g) in text.grapheme_indices(true) {
+        if g.ends_with('\n') {
+            rows.push(Row { start, end: i });
+            (start, col, word, after_space) = (i + g.len(), 0, None, false);
+            continue;
+        }
+        let space = g.starts_with(char::is_whitespace);
+        if !space && after_space {
+            word = Some((i, col));
+        }
+        after_space = space;
+        let mut w = width_at(g, col);
+        if col + w > max && col > 0 && !(space && col <= max) {
+            if let Some((at, from)) = word.take().filter(|&(at, _)| !space && at > start) {
+                rows.push(Row { start, end: at });
+                (start, col) = (at, col - from);
+            }
+            if col + w > max && col > 0 {
+                rows.push(Row { start, end: i });
+                (start, col) = (i, 0);
+                w = width_at(g, 0);
+            }
+        }
+        col += w;
+    }
+    rows.push(Row {
+        start,
+        end: text.len(),
+    });
+    rows
+}
+
+/// (byte, grapheme, width, column) of everything drawn on `row`.
+fn cells<'a>(text: &'a str, row: &Row) -> impl Iterator<Item = (usize, &'a str, usize, usize)> {
+    let (start, mut col) = (row.start, 0);
+    text[row.start..row.end]
+        .grapheme_indices(true)
+        .map(move |(i, g)| {
+            let (w, at) = (width_at(g, col), col);
+            col += w;
+            (start + i, g, w, at)
+        })
+}
+
+fn row_of(rows: &[Row], byte: usize) -> usize {
+    rows.partition_point(|r| r.start <= byte).saturating_sub(1)
+}
+
+fn col_of(text: &str, row: &Row, byte: usize) -> usize {
+    cells(text, row)
+        .take_while(|c| c.0 < byte)
+        .map(|c| c.2)
+        .sum()
+}
+
+/// The byte under column `col` of row `i`, never leaving that row.
+fn byte_in_row(text: &str, rows: &[Row], i: usize, col: usize) -> usize {
+    let row = &rows[i];
+    if let Some(cell) = cells(text, row).find(|c| col < c.3 + c.2) {
+        return cell.0;
+    }
+    // The end of a wrapped row is the start of the next one.
+    match rows.get(i + 1) {
+        Some(next) if next.start == row.end => prev_boundary(text, row.end),
+        _ => row.end,
     }
 }
 
 /// Skink's word classes: 0 = alphanumeric/`_`, 1 = whitespace, 2 = other.
-fn class(c: char) -> u8 {
-    if c.is_alphanumeric() || c == '_' {
-        0
-    } else if c.is_whitespace() {
-        1
-    } else {
-        2
+fn class(g: &str) -> u8 {
+    match g.chars().next() {
+        Some(c) if c.is_alphanumeric() || c == '_' => 0,
+        Some(c) if c.is_whitespace() => 1,
+        _ => 2,
     }
 }
 
-fn word_left(chars: &[char], mut i: usize) -> usize {
-    while i > 0 && class(chars[i - 1]) == 1 {
-        i -= 1;
-    }
-    if let Some(&c) = i.checked_sub(1).and_then(|j| chars.get(j)) {
-        let k = class(c);
-        while i > 0 && class(chars[i - 1]) == k {
-            i -= 1;
-        }
-    }
-    i
+/// Bytes covered by skipping whitespace, then one run of one class.
+fn word_len<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    let mut kind = 1;
+    graphemes
+        .take_while(|g| {
+            let k = class(g);
+            let more = kind == 1 || k == kind;
+            kind = k;
+            more
+        })
+        .map(str::len)
+        .sum()
 }
 
-fn word_right(chars: &[char], mut i: usize) -> usize {
-    while i < chars.len() && class(chars[i]) == 1 {
-        i += 1;
+/// The word whose `/` or `@` is at byte `at`: all of it, its query, and the
+/// last cursor position that is still inside it.
+fn word_at(text: &str, at: usize) -> (Range<usize>, Range<usize>, usize) {
+    let rest = &text[at..];
+    if rest.starts_with("@\"") {
+        let line = at + rest.find('\n').unwrap_or(rest.len());
+        return match text[at + 2..line].find('"') {
+            Some(i) => (at..at + 3 + i, at + 2..at + 2 + i, at + 2 + i),
+            None => (at..line, at + 2..line, line),
+        };
     }
-    if let Some(&c) = chars.get(i) {
-        let k = class(c);
-        while i < chars.len() && class(chars[i]) == k {
-            i += 1;
-        }
-    }
-    i
-}
-
-fn line_start(chars: &[char], idx: usize) -> usize {
-    let mut i = idx.min(chars.len());
-    while i > 0 && chars[i - 1] != '\n' {
-        i -= 1;
-    }
-    i
-}
-
-fn line_end(chars: &[char], idx: usize) -> usize {
-    let mut i = idx.min(chars.len());
-    while i < chars.len() && chars[i] != '\n' {
-        i += 1;
-    }
-    i
+    let end = at + rest.find(char::is_whitespace).unwrap_or(rest.len());
+    (at..end, at + 1..end, end)
 }
 
 /// Expand tabs to the next multiple-of-`TAB_WIDTH` display column, drop other
 /// control chars, keep `\n` (`\r\n` and lone `\r` normalize to `\n`).
-/// `start_col` is the display column the string is inserted at.
-fn expand(s: &str, start_col: usize) -> String {
+/// `col` is the display column the string is inserted at.
+fn expand(s: &str, mut col: usize) -> String {
     let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
-    let mut col = start_col;
-    for c in normalized.chars() {
-        match c {
-            '\n' => {
-                out.push(c);
+    for g in normalized.graphemes(true) {
+        match g {
+            "\n" => {
+                out.push('\n');
                 col = 0;
+                continue;
             }
-            '\t' => {
-                let n = TAB_WIDTH - col % TAB_WIDTH;
-                out.extend(std::iter::repeat_n(' ', n));
-                col += n;
-            }
-            _ if c.is_control() => {}
-            _ => {
-                out.push(c);
-                col += char_width(c);
-            }
+            "\t" => out.extend(std::iter::repeat_n(' ', width_at(g, col))),
+            _ if g.starts_with(char::is_control) => continue,
+            _ => out.push_str(g),
         }
+        col += width_at(g, col);
     }
     out
 }
@@ -177,7 +280,9 @@ impl Composer {
             anchor: None,
             undo: Vec::new(),
             redo: Vec::new(),
-            typing_run: false,
+            run: Run::Other,
+            width: Cell::new(usize::MAX),
+            scroll: Cell::new(0),
         }
     }
 
@@ -186,7 +291,7 @@ impl Composer {
     }
 
     pub fn cursor(&self) -> usize {
-        self.cursor
+        self.chars_to(self.cursor)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,228 +300,296 @@ impl Composer {
 
     /// Empty the composer as one undoable edit (no-op when already empty).
     pub fn clear(&mut self) {
-        if self.text.is_empty() {
-            self.cursor = 0;
-            self.anchor = None;
-            return;
+        if !self.text.is_empty() {
+            self.edit(0..self.text.len(), "", Run::Other);
         }
-        self.push_undo();
-        self.text.clear();
-        self.cursor = 0;
-        self.anchor = None;
-        self.typing_run = false;
     }
 
     /// Replace the whole text (draft reload): cursor to end, undo/redo and
     /// selection cleared. The text is taken verbatim.
     pub fn set_text(&mut self, s: &str) {
         self.text = s.to_string();
-        self.cursor = s.chars().count();
+        self.cursor = s.len();
         self.anchor = None;
         self.undo.clear();
         self.redo.clear();
-        self.typing_run = false;
+        self.run = Run::Other;
     }
 
     /// Insert one char, replacing any selection. `'\n'` inserts a newline;
     /// `'\t'` inserts spaces to the next multiple-of-4 display column; other
-    /// control chars are dropped. Consecutive calls coalesce into one undo
-    /// step while the typing run lasts.
+    /// control chars are dropped. Consecutive calls are one undo step.
     pub fn insert_char(&mut self, c: char) {
         if c != '\n' && c != '\t' && c.is_control() {
             return;
         }
-        let range = self.selection().unwrap_or(self.cursor..self.cursor);
-        let repl = if c == '\t' {
-            " ".repeat(TAB_WIDTH - self.display_col_at(range.start) % TAB_WIDTH)
-        } else {
-            c.to_string()
-        };
-        self.edit(range, &repl, true);
+        let range = self.replaced();
+        let repl = expand(c.encode_utf8(&mut [0; 4]), self.display_col_at(range.start));
+        self.edit(range, &repl, Run::Typing);
     }
 
     /// Insert a string (paste): one undo step, `\n` kept, tabs expanded to
     /// the next multiple-of-4 display column, other control chars dropped.
     /// An empty result is a no-op (the selection survives).
     pub fn insert_str(&mut self, s: &str) {
-        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+        let range = self.replaced();
         let repl = expand(s, self.display_col_at(range.start));
-        if repl.is_empty() {
-            return;
+        if !repl.is_empty() {
+            self.edit(range, &repl, Run::Other);
         }
-        self.edit(range, &repl, false);
+    }
+
+    /// Delete the selection, else from the cursor to `to`.
+    fn delete_to(&mut self, to: usize) {
+        let range = self
+            .byte_selection()
+            .unwrap_or(self.cursor.min(to)..self.cursor.max(to));
+        if !range.is_empty() {
+            self.edit(range, "", Run::Other);
+        }
     }
 
     pub fn backspace(&mut self) {
-        match self.selection() {
-            Some(r) => self.edit(r, "", false),
-            None if self.cursor > 0 => {
-                let at = self.cursor;
-                self.edit(at - 1..at, "", false);
-            }
-            None => {}
-        }
+        self.delete_to(prev_boundary(&self.text, self.cursor));
     }
 
     pub fn delete(&mut self) {
-        match self.selection() {
-            Some(r) => self.edit(r, "", false),
-            None if self.cursor < self.text.chars().count() => {
-                let at = self.cursor;
-                self.edit(at..at + 1, "", false);
-            }
-            None => {}
-        }
+        self.delete_to(next_boundary(&self.text, self.cursor));
     }
 
     pub fn move_left(&mut self, select: bool) {
-        if !select && let Some(r) = self.selection() {
-            return self.move_to(r.start, false);
+        match self.byte_selection() {
+            Some(r) if !select => self.move_to(r.start, false),
+            _ => self.move_to(prev_boundary(&self.text, self.cursor), select),
         }
-        self.move_to(self.cursor.saturating_sub(1), select);
     }
 
     pub fn move_right(&mut self, select: bool) {
-        if !select && let Some(r) = self.selection() {
-            return self.move_to(r.end, false);
+        match self.byte_selection() {
+            Some(r) if !select => self.move_to(r.end, false),
+            _ => self.move_to(next_boundary(&self.text, self.cursor), select),
         }
-        let target = (self.cursor + 1).min(self.text.chars().count());
-        self.move_to(target, select);
+    }
+
+    fn word_left(&self) -> usize {
+        self.cursor - word_len(self.text[..self.cursor].graphemes(true).rev())
+    }
+
+    fn word_right(&self) -> usize {
+        self.cursor + word_len(self.text[self.cursor..].graphemes(true))
     }
 
     pub fn move_word_left(&mut self, select: bool) {
-        let chars = self.chars();
-        let target = word_left(&chars, self.cursor);
-        self.move_to(target, select);
+        self.move_to(self.word_left(), select);
     }
 
     pub fn move_word_right(&mut self, select: bool) {
-        let chars = self.chars();
-        let target = word_right(&chars, self.cursor);
-        self.move_to(target, select);
+        self.move_to(self.word_right(), select);
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.text[..at].rfind('\n').map_or(0, |i| i + 1)
     }
 
     /// Logical-line start (not first-nonblank).
     pub fn move_home(&mut self, select: bool) {
-        let target = line_start(&self.chars(), self.cursor);
-        self.move_to(target, select);
+        self.move_to(self.line_start(self.cursor), select);
     }
 
-    /// Logical-line end (the `\n`, or text end).
+    /// Logical-line end (the newline, or text end).
     pub fn move_end(&mut self, select: bool) {
-        let target = line_end(&self.chars(), self.cursor);
-        self.move_to(target, select);
+        let rest = &self.text[self.cursor..];
+        let end = self.cursor + rest.find(['\r', '\n']).unwrap_or(rest.len());
+        self.move_to(end, select);
     }
 
-    /// Same char-column in the previous logical line, clamped to its length.
-    /// On the first line this is a no-op.
-    pub fn move_up(&mut self, select: bool) {
-        let chars = self.chars();
-        let start = line_start(&chars, self.cursor);
-        if start == 0 {
-            return self.move_to(self.cursor, select);
-        }
-        let col = self.cursor - start;
-        let prev_end = start - 1; // the '\n'
-        let prev_start = line_start(&chars, prev_end);
-        let target = prev_start + col.min(prev_end - prev_start);
+    /// Move one display row, keeping the column the run of moves began at.
+    /// Past the first or last row: with `select` go to the text edge, without
+    /// it do nothing and return false.
+    fn move_rows(&mut self, delta: isize, select: bool) -> bool {
+        let rows = layout(&self.text, self.width.get());
+        let here = row_of(&rows, self.cursor);
+        let col = match self.run {
+            Run::Vertical(col) => col,
+            _ => col_of(&self.text, &rows[here], self.cursor),
+        };
+        let target = match here.checked_add_signed(delta).filter(|&i| i < rows.len()) {
+            Some(i) => byte_in_row(&self.text, &rows, i, col),
+            None if !select => return false,
+            None if delta < 0 => 0,
+            None => self.text.len(),
+        };
         self.move_to(target, select);
+        self.run = Run::Vertical(col);
+        true
     }
 
-    /// Same char-column in the next logical line, clamped to its length.
-    /// On the last line this is a no-op.
-    pub fn move_down(&mut self, select: bool) {
-        let chars = self.chars();
-        let end = line_end(&chars, self.cursor);
-        if end >= chars.len() {
-            return self.move_to(self.cursor, select);
-        }
-        let col = self.cursor - line_start(&chars, self.cursor);
-        let next_start = end + 1;
-        let next_end = line_end(&chars, next_start);
-        let target = next_start + col.min(next_end - next_start);
-        self.move_to(target, select);
+    pub fn move_up(&mut self, select: bool) -> bool {
+        self.move_rows(-1, select)
     }
 
-    /// Move the cursor to `pos` (clamped). With `select`, the anchor is
-    /// kept/established at the old cursor (mouse drag); otherwise cleared.
+    pub fn move_down(&mut self, select: bool) -> bool {
+        self.move_rows(1, select)
+    }
+
+    /// Move the cursor to char index `pos` (clamped). With `select`, the
+    /// anchor is kept/established at the old cursor (mouse drag).
     pub fn set_cursor(&mut self, pos: usize, select: bool) {
-        let target = pos.min(self.text.chars().count());
-        self.move_to(target, select);
+        let mut at = self.byte_at(pos);
+        if !is_boundary(&self.text, at) {
+            at = prev_boundary(&self.text, at);
+        }
+        self.move_to(at, select);
     }
 
     pub fn select_all(&mut self) {
-        self.typing_run = false;
+        self.run = Run::Other;
         self.anchor = Some(0);
-        self.cursor = self.text.chars().count();
+        self.cursor = self.text.len();
     }
 
     pub fn selection(&self) -> Option<Range<usize>> {
-        let anchor = self.anchor.filter(|&a| a != self.cursor)?;
-        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+        let r = self.byte_selection()?;
+        Some(self.chars_to(r.start)..self.chars_to(r.end))
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let r = self.selection()?;
-        Some(
-            self.text
-                .chars()
-                .skip(r.start)
-                .take(r.end - r.start)
-                .collect(),
-        )
+        Some(self.text[self.byte_selection()?].to_string())
     }
 
     /// Delete the selection as one undo step; false when there is none.
     pub fn delete_selection(&mut self) -> bool {
-        match self.selection() {
-            Some(r) => {
-                self.edit(r, "", false);
-                true
-            }
-            None => false,
+        let range = self.byte_selection();
+        if let Some(r) = range.clone() {
+            self.edit(r, "", Run::Other);
         }
+        range.is_some()
     }
 
-    /// Mouse cell → char index, using the same wrap walk (and cursor scroll)
-    /// as [`render`](Self::render). Border cells and cells outside `area`
-    /// return `None`; a cell past a row's text maps to that row's end.
-    pub fn char_at(&self, area: Rect, pos: Position) -> Option<usize> {
-        if area.width < 2 || area.height < 2 {
-            return None;
+    /// Apply one editing key; false when the key is the caller's (Enter, Esc,
+    /// Tab, app bindings, Ctrl+C/X, Up and Down past the text).
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release || action::bound(&key).is_some() {
+            return false;
         }
-        let right = area.x + area.width - 1;
-        let bottom = area.y + area.height - 1;
-        if pos.x <= area.x || pos.x >= right || pos.y <= area.y || pos.y >= bottom {
-            return None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let word = ctrl || alt;
+        match key.code {
+            // Ctrl+Alt together is AltGr.
+            KeyCode::Char(c) if ctrl == alt => self.insert_char(c),
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'j' => self.insert_char('\n'),
+                'a' => self.select_all(),
+                'e' => self.move_end(shift),
+                'u' => self.delete_to(self.line_start(self.cursor)),
+                'h' => self.delete_to(self.word_left()),
+                'z' if shift => {
+                    self.redo();
+                }
+                'z' => {
+                    self.undo();
+                }
+                'y' => {
+                    self.redo();
+                }
+                _ => return false,
+            },
+            KeyCode::Enter if shift || alt => self.insert_char('\n'),
+            KeyCode::Backspace if word => self.delete_to(self.word_left()),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete if word => self.delete_to(self.word_right()),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left if word => self.move_word_left(shift),
+            KeyCode::Left => self.move_left(shift),
+            KeyCode::Right if word => self.move_word_right(shift),
+            KeyCode::Right => self.move_right(shift),
+            KeyCode::Up if !word => return self.move_up(shift),
+            KeyCode::Down if !word => return self.move_down(shift),
+            KeyCode::Home if !ctrl => self.move_home(shift),
+            KeyCode::End if !ctrl => self.move_end(shift),
+            _ => return false,
         }
-        let inner_w = (area.width - 2) as usize;
-        let inner_h = (area.height - 2) as usize;
-        let rows = wrapped_rows(&self.text, inner_w);
-        let (cursor_row, _) = cursor_row_col(&rows, self.cursor);
-        let offset = scroll_offset(cursor_row, inner_h);
-        let row_idx = offset + (pos.y - area.y - 1) as usize;
-        let Some(row) = rows.get(row_idx) else {
-            return Some(self.text.chars().count());
+        true
+    }
+
+    /// The `/` command or `@` mention the cursor is in.
+    pub fn token(&self) -> Option<Token> {
+        let found = |at: usize| {
+            let (_, query, last) = word_at(&self.text, at);
+            (at < self.cursor && self.cursor <= last).then(|| Token {
+                kind: if self.text[at..].starts_with('/') {
+                    '/'
+                } else {
+                    '@'
+                },
+                start: self.chars_to(at),
+                text: self.text[query].to_string(),
+            })
         };
-        let click_col = (pos.x - area.x - 1) as usize;
-        for &(idx, _c, w, col) in &row.cells {
-            if click_col >= col && click_col < col + w {
-                return Some(idx);
-            }
+        if self.text.starts_with('/')
+            && let Some(token) = found(0)
+        {
+            return Some(token);
         }
-        Some(row.end)
+        let line = self.line_start(self.cursor);
+        let mut done = line;
+        for (i, _) in self.text[line..self.cursor].match_indices('@') {
+            let at = line + i;
+            if at < done || self.text[..at].ends_with(|c: char| !c.is_whitespace()) {
+                continue;
+            }
+            if let Some(token) = found(at) {
+                return Some(token);
+            }
+            done = word_at(&self.text, at).0.end;
+        }
+        None
+    }
+
+    /// Replace the whole word of `token` with `with`, as one undo step.
+    pub fn replace_token(&mut self, token: &Token, with: &str) {
+        let at = self.byte_at(token.start);
+        if !self.text[at..].starts_with(token.kind) {
+            return;
+        }
+        let mut range = word_at(&self.text, at).0;
+        // Don't leave two spaces behind.
+        if with.ends_with(' ') && self.text[range.end..].starts_with(' ') {
+            range.end += 1;
+        }
+        self.edit(range, with, Run::Other);
+    }
+
+    /// Mouse cell → char index, on the rows and scroll of
+    /// [`render`](Self::render). Border cells and cells outside `area` return
+    /// `None`; a cell past a row's text maps to that row's end.
+    pub fn char_at(&self, area: Rect, pos: Position) -> Option<usize> {
+        let inner = area.inner(Margin::new(1, 1));
+        if !inner.contains(pos) {
+            return None;
+        }
+        let rows = layout(&self.text, inner.width.into());
+        let i = self.first_row(&rows, inner.height.into()) + usize::from(pos.y - inner.y);
+        Some(self.chars_to(if i < rows.len() {
+            byte_in_row(&self.text, &rows, i, (pos.x - inner.x).into())
+        } else {
+            self.text.len()
+        }))
     }
 
     /// Box height for the given total width: wrapped rows + 2 border rows,
     /// clamped to 3..=10.
     pub fn height_for(&self, width: u16) -> u16 {
-        let inner = width.saturating_sub(2) as usize;
+        let inner = width.saturating_sub(2);
         if inner == 0 {
             return MIN_HEIGHT;
         }
-        let rows = wrapped_rows(&self.text, inner).len() as u16;
-        rows.saturating_add(2).clamp(MIN_HEIGHT, MAX_HEIGHT)
+        let rows = layout(&self.text, inner.into()).len();
+        u16::try_from(rows + 2)
+            .unwrap_or(MAX_HEIGHT)
+            .clamp(MIN_HEIGHT, MAX_HEIGHT)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -439,71 +612,91 @@ impl Composer {
         true
     }
 
-    /// Rounded purple border with `title` (used verbatim — pad it with
-    /// spaces if wanted), wrapped text, `bg_sel` selection cells, and the
-    /// real terminal cursor on the cursor's display cell. When wrapped rows
-    /// exceed the box, the window scrolls so the cursor row is visible.
-    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, title: &str) {
-        if area.width == 0 || area.height == 0 {
+    /// Rounded box with the wrapped text, scrolled to keep the cursor in view.
+    pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, look: &ComposerLook) {
+        if area.is_empty() {
             return;
         }
+        let (border, title) = if look.focused {
+            (look.accent, look.accent)
+        } else {
+            (theme.border(), theme.muted())
+        };
         let block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme.purple())
-            .title(Line::from(Span::styled(
-                title.to_string(),
-                theme.purple().add_modifier(Modifier::DIM),
-            )));
-        let inner = block.inner(area);
+            .border_style(border)
+            .title(Line::from(Span::styled(look.title, title)));
         frame.render_widget(block, area);
-        if inner.width == 0 || inner.height == 0 {
+        let inner = area.inner(Margin::new(1, 1));
+        if inner.is_empty() {
             return;
         }
-        let rows = wrapped_rows(&self.text, inner.width as usize);
-        let (cursor_row, cursor_col) = cursor_row_col(&rows, self.cursor);
-        let offset = scroll_offset(cursor_row, inner.height as usize);
-        let sel = self.selection();
+        let width = usize::from(inner.width);
+        self.width.set(width);
+        let rows = layout(&self.text, width);
+        let offset = self.first_row(&rows, inner.height.into());
+        self.scroll.set(offset);
+        let sel = self.byte_selection();
         let sel_style = theme.fg().bg(theme.c(theme.bg_sel));
-        for (vi, row) in rows
-            .iter()
-            .skip(offset)
-            .take(inner.height as usize)
-            .enumerate()
-        {
-            let spans: Vec<Span> = row
-                .cells
-                .iter()
-                .map(|&(idx, c, _w, _col)| {
-                    let style = match &sel {
-                        Some(r) if idx >= r.start && idx < r.end => sel_style,
-                        _ => theme.fg(),
-                    };
-                    Span::styled(c.to_string(), style)
-                })
-                .collect();
-            frame.render_widget(
-                Paragraph::new(Line::from(spans)),
-                Rect {
-                    x: inner.x,
-                    y: inner.y + vi as u16,
-                    width: inner.width,
-                    height: 1,
-                },
-            );
+        let buf = frame.buffer_mut();
+        for (y, row) in (inner.top()..inner.bottom()).zip(&rows[offset..]) {
+            for (at, g, w, col) in cells(&self.text, row) {
+                if col >= width || w == 0 {
+                    continue;
+                }
+                let style = match &sel {
+                    Some(r) if r.contains(&at) => sel_style,
+                    _ => theme.fg(),
+                };
+                let x = inner.x + col as u16;
+                if g == "\t" {
+                    buf.set_stringn(x, y, "    ", w.min(width - col), style);
+                } else {
+                    buf.set_stringn(x, y, g, width - col, style);
+                }
+            }
         }
-        let cx = inner
-            .x
-            .saturating_add(cursor_col.min(u16::MAX as usize) as u16)
-            .min(area.x + area.width - 1);
-        let cy = inner.y + (cursor_row - offset) as u16;
-        frame.set_cursor_position((cx, cy));
+        if self.text.is_empty() {
+            buf.set_stringn(inner.x, inner.y, look.placeholder, width, theme.dim());
+        }
+        if look.focused {
+            let row = row_of(&rows, self.cursor);
+            let col = col_of(&self.text, &rows[row], self.cursor).min(width - 1);
+            frame.set_cursor_position((inner.x + col as u16, inner.y + (row - offset) as u16));
+        }
     }
 
     // ---- internals -------------------------------------------------------
 
-    fn chars(&self) -> Vec<char> {
-        self.text.chars().collect()
+    fn first_row(&self, rows: &[Row], height: usize) -> usize {
+        follow(
+            self.scroll.get(),
+            row_of(rows, self.cursor),
+            height,
+            rows.len(),
+        )
+    }
+
+    fn chars_to(&self, byte: usize) -> usize {
+        self.text[..byte].chars().count()
+    }
+
+    fn byte_at(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.text.len(), |(b, _)| b)
+    }
+
+    fn byte_selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor.filter(|&a| a != self.cursor)?;
+        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    /// What an insert replaces.
+    fn replaced(&self) -> Range<usize> {
+        self.byte_selection().unwrap_or(self.cursor..self.cursor)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -514,51 +707,41 @@ impl Composer {
         self.text = text;
         self.cursor = cursor;
         self.anchor = anchor;
-        self.typing_run = false;
+        self.run = Run::Other;
     }
 
-    fn push_undo(&mut self) {
-        let snap = self.snapshot();
-        push_capped(&mut self.undo, snap);
-        self.redo.clear();
-    }
-
-    /// Replace `range` (char indices) with `repl` as one edit. When
-    /// `typing` and a typing run is open, no new undo snapshot is taken.
-    fn edit(&mut self, range: Range<usize>, repl: &str, typing: bool) {
-        if !(typing && self.typing_run) {
-            self.push_undo();
+    /// Replace the byte `range` with `repl`. A `Typing` edit that follows
+    /// another takes no new undo snapshot.
+    fn edit(&mut self, range: Range<usize>, repl: &str, run: Run) {
+        if !(run == Run::Typing && self.run == Run::Typing) {
+            let snap = self.snapshot();
+            push_capped(&mut self.undo, snap);
+            self.redo.clear();
         }
-        let bs = self.byte_at(range.start);
-        let be = self.byte_at(range.end);
-        self.text.replace_range(bs..be, repl);
-        self.cursor = range.start + repl.chars().count();
+        self.cursor = range.start + repl.len();
+        self.text.replace_range(range, repl);
+        // The edit may have joined the text around it into one cluster.
+        if !is_boundary(&self.text, self.cursor) {
+            self.cursor = next_boundary(&self.text, self.cursor);
+        }
         self.anchor = None;
-        self.typing_run = typing;
+        self.run = run;
     }
 
-    fn byte_at(&self, char_idx: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_idx)
-            .map_or(self.text.len(), |(b, _)| b)
-    }
-
-    fn display_col_at(&self, char_idx: usize) -> usize {
-        let chars = self.chars();
-        let idx = char_idx.min(chars.len());
-        let start = line_start(&chars, idx);
-        chars[start..idx].iter().map(|&c| char_width(c)).sum()
+    fn display_col_at(&self, at: usize) -> usize {
+        self.text[self.line_start(at)..at]
+            .graphemes(true)
+            .fold(0, |col, g| col + width_at(g, col))
     }
 
     fn move_to(&mut self, target: usize, select: bool) {
-        self.typing_run = false;
+        self.run = Run::Other;
         if select {
             self.anchor.get_or_insert(self.cursor);
         } else {
             self.anchor = None;
         }
-        self.cursor = target.min(self.text.chars().count());
+        self.cursor = target;
     }
 }
 
@@ -567,83 +750,6 @@ fn push_capped(stack: &mut Vec<Snapshot>, snap: Snapshot) {
         stack.remove(0);
     }
     stack.push(snap);
-}
-
-/// The one wrap walk: `\n` ends a row; a char that does not fit the
-/// remaining cells breaks before it (a char wider than the whole row is
-/// placed anyway and clipped by the buffer); zero-width chars get no cell.
-fn wrapped_rows(text: &str, inner_w: usize) -> Vec<Row> {
-    let total = text.chars().count();
-    if inner_w == 0 {
-        return vec![Row {
-            end: total,
-            newline: false,
-            cells: Vec::new(),
-        }];
-    }
-    let mut rows = Vec::new();
-    let mut col = 0usize;
-    let mut cells: Vec<(usize, char, usize, usize)> = Vec::new();
-    for (idx, c) in text.chars().enumerate() {
-        if c == '\n' {
-            rows.push(Row {
-                end: idx,
-                newline: true,
-                cells: std::mem::take(&mut cells),
-            });
-            col = 0;
-            continue;
-        }
-        let w = char_width(c);
-        if w == 0 {
-            continue;
-        }
-        if col + w > inner_w && col > 0 {
-            rows.push(Row {
-                end: idx,
-                newline: false,
-                cells: std::mem::take(&mut cells),
-            });
-            col = 0;
-        }
-        cells.push((idx, c, w, col));
-        col += w;
-    }
-    rows.push(Row {
-        end: total,
-        newline: false,
-        cells,
-    });
-    rows
-}
-
-/// (row, display col) of a char-index cursor. A cursor at a wrap boundary
-/// belongs to the next row's col 0; at a `\n` it sits at the end of its row.
-fn cursor_row_col(rows: &[Row], cursor: usize) -> (usize, usize) {
-    for (i, row) in rows.iter().enumerate() {
-        let last = i + 1 == rows.len();
-        if cursor < row.end || (cursor == row.end && (row.newline || last)) {
-            let col = row
-                .cells
-                .iter()
-                .filter(|&&(idx, _c, _w, _col)| idx < cursor)
-                .map(|&(_idx, _c, w, _col)| w)
-                .sum();
-            return (i, col);
-        }
-    }
-    let last = rows.len().saturating_sub(1);
-    let col = rows[last].cells.iter().map(|c| c.2).sum();
-    (last, col)
-}
-
-/// First visible row: the smallest offset that keeps `cursor_row` on screen.
-fn scroll_offset(cursor_row: usize, viewport: usize) -> usize {
-    if viewport == 0 {
-        cursor_row
-    } else {
-        cursor_row.saturating_sub(viewport - 1)
-    }
 }
 
 #[cfg(test)]
@@ -671,8 +777,13 @@ mod tests {
         };
         let backend = TestBackend::new(width, height);
         let mut term = Terminal::new(backend).unwrap();
-        term.draw(|f| c.render(f, area, &theme, " message "))
-            .unwrap();
+        let look = ComposerLook {
+            title: " message ",
+            placeholder: "ask anything",
+            focused: true,
+            accent: theme.purple(),
+        };
+        term.draw(|f| c.render(f, area, &theme, &look)).unwrap();
         let cells = term.backend().buffer().content().to_vec();
         let pos = term.backend_mut().get_cursor_position().unwrap();
         (cells, pos)
@@ -929,14 +1040,14 @@ mod tests {
         c.move_up(false);
         assert_eq!(c.cursor(), 7); // end of "x" (col 5 clamped to 1)
         c.move_up(false);
-        assert_eq!(c.cursor(), 1); // column recomputed from "x": col 1
+        assert_eq!(c.cursor(), 5); // the wanted column is remembered
         c.move_down(false);
         assert_eq!(c.cursor(), 7);
         c.move_down(false);
-        assert_eq!(c.cursor(), 9); // col 1 of the last line (recomputed)
-        // Down on the last line is a no-op (same line, same column).
-        c.move_down(false);
-        assert_eq!(c.cursor(), 9);
+        assert_eq!(c.cursor(), 13);
+        // Down on the last row is the caller's.
+        assert!(!c.move_down(false));
+        assert_eq!(c.cursor(), 13);
         // Up twice at column 0 reaches the first line; up there is a no-op.
         c.move_home(false);
         c.move_up(false);
@@ -1093,12 +1204,13 @@ mod tests {
         // (text, total width, want height)
         let cases: Vec<(&str, u16, u16)> = vec![
             ("", 10, 3),
-            ("abcde", 7, 3),               // inner 5: one exact row
-            ("hello world", 7, 5),         // inner 5: "hello" " worl" "d"
-            ("abcd\u{4e16}", 7, 4),        // wide char breaks before, not split
-            ("abc\u{4e16}\u{754c}", 7, 4), // wide fits row 1 exactly, next row
-            ("a\n\nb", 10, 5),             // 3 logical rows
-            ("x\n", 10, 4),                // trailing newline: empty last row
+            ("abcd", 7, 3), // inner 5: 4 + the cursor column
+            ("abcde", 7, 4),
+            ("hello world", 8, 4), // "hello " "world"
+            ("abc\u{4e16}", 7, 4), // wide char breaks before, not split
+            ("ab\u{4e16}\u{754c}", 7, 4),
+            ("a\n\nb", 10, 5), // 3 logical rows
+            ("x\n", 10, 4),    // trailing newline: empty last row
         ];
         for (text, w, want) in cases {
             assert_eq!(comp(text).height_for(w), want, "text {text:?} width {w}");
@@ -1136,23 +1248,23 @@ mod tests {
 
     #[test]
     fn char_at_on_wrapped_wide_chars() {
-        // inner width 5: row0 "abcd" (wide breaks), row1 "世界x".
+        // inner width 6, 5 for text: row0 "abcd" (wide breaks), row1 "世界x".
         let c = comp("abcd\u{4e16}\u{754c}x");
         let area = Rect {
             x: 0,
             y: 0,
-            width: 7,
+            width: 8,
             height: 6,
         };
         let at = |x: u16, y: u16| c.char_at(area, Position::new(x, y));
         assert_eq!(at(1, 1), Some(0));
         assert_eq!(at(4, 1), Some(3)); // 'd'
-        assert_eq!(at(5, 1), Some(4)); // the 1-col gap -> before the wide char
+        assert_eq!(at(5, 1), Some(3)); // past a wrapped row stays on it
         assert_eq!(at(1, 2), Some(4)); // first cell of 世
         assert_eq!(at(2, 2), Some(4)); // second cell of 世
         assert_eq!(at(3, 2), Some(5)); // 界
         assert_eq!(at(5, 2), Some(6)); // 'x'
-        assert_eq!(at(6, 2), None); // right border (width 7: x=6)
+        assert_eq!(at(7, 2), None); // right border (width 8: x=7)
     }
 
     #[test]
@@ -1193,10 +1305,12 @@ mod tests {
 
     #[test]
     fn render_cursor_wraps_to_next_row() {
-        // inner width 5, "hello world" cursor at end: row 2 col 1.
+        // Words wrap whole: "hello " then "world", cursor after it.
         let c = comp("hello world");
-        let (_cells, pos) = drawn(&c, 7, 8);
-        assert_eq!(pos, Position::new(2, 3));
+        let (cells, pos) = drawn(&c, 10, 8);
+        assert_eq!(pos, Position::new(6, 2));
+        let row: String = cells[21..26].iter().map(|c| c.symbol()).collect();
+        assert_eq!(row, "world");
     }
 
     #[test]
@@ -1238,5 +1352,233 @@ mod tests {
         // One paste = one undo step back to empty.
         assert!(c.undo());
         assert!(c.is_empty());
+    }
+
+    fn press(c: &mut Composer, code: KeyCode, mods: KeyModifiers) -> bool {
+        c.key(KeyEvent::new(code, mods))
+    }
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+
+    #[test]
+    fn whole_clusters_move_and_delete() {
+        // Skin tone, ZWJ family, flag, combining accent.
+        for g in [
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f1fa}\u{1f1f8}",
+            "e\u{301}",
+        ] {
+            let n = g.chars().count();
+            let mut c = comp(&format!("a{g}b"));
+            c.move_left(false);
+            c.move_left(false);
+            assert_eq!(c.cursor(), 1, "{g}");
+            c.move_right(true);
+            assert_eq!(c.selected_text().as_deref(), Some(g));
+            c.set_cursor(2, false); // inside the cluster snaps to its start
+            assert_eq!(c.cursor(), 1, "{g}");
+            c.delete();
+            assert_eq!(c.text(), "ab", "{g}");
+            assert!(c.undo());
+            c.set_cursor(1 + n, false);
+            c.backspace();
+            assert_eq!(c.text(), "ab", "{g}");
+        }
+    }
+
+    #[test]
+    fn keys_table() {
+        // (start text, key, mods, used, text, cursor)
+        let t = "one two\nthree";
+        for (start, code, mods, used, text, cursor) in [
+            (t, KeyCode::Char('x'), NONE, true, "one two\nthreex", 14),
+            (
+                t,
+                KeyCode::Char('@'),
+                CTRL | ALT,
+                true,
+                "one two\nthree@",
+                14,
+            ),
+            (t, KeyCode::Enter, NONE, false, t, 13),
+            (t, KeyCode::Enter, SHIFT, true, "one two\nthree\n", 14),
+            (t, KeyCode::Enter, ALT, true, "one two\nthree\n", 14),
+            (t, KeyCode::Char('j'), CTRL, true, "one two\nthree\n", 14),
+            (t, KeyCode::Char('u'), CTRL, true, "one two\n", 8),
+            (t, KeyCode::Char('h'), CTRL, true, "one two\n", 8),
+            (t, KeyCode::Backspace, CTRL, true, "one two\n", 8),
+            (t, KeyCode::Backspace, ALT, true, "one two\n", 8),
+            (t, KeyCode::Left, CTRL, true, t, 8),
+            (t, KeyCode::Left, ALT, false, t, 13),
+            (t, KeyCode::Right, ALT, false, t, 13),
+            (t, KeyCode::Home, NONE, true, t, 8),
+            (t, KeyCode::Home, CTRL, false, t, 13),
+            (t, KeyCode::Up, NONE, true, t, 5),
+            (t, KeyCode::Up, CTRL, false, t, 13),
+            (t, KeyCode::Down, NONE, false, t, 13),
+            ("ab", KeyCode::Up, NONE, false, "ab", 2),
+            ("ab", KeyCode::Up, SHIFT, true, "ab", 0),
+            (t, KeyCode::Char('x'), CTRL, false, t, 13),
+            (t, KeyCode::Char('c'), CTRL, false, t, 13),
+            (t, KeyCode::Char('w'), CTRL, false, t, 13),
+            (t, KeyCode::Char('m'), ALT, false, t, 13),
+            (t, KeyCode::Tab, NONE, false, t, 13),
+            (t, KeyCode::Esc, NONE, false, t, 13),
+        ] {
+            let mut c = comp(start);
+            assert_eq!(press(&mut c, code, mods), used, "{code:?} {mods:?}");
+            assert_eq!((c.text(), c.cursor()), (text, cursor), "{code:?} {mods:?}");
+        }
+        let mut c = comp(t);
+        c.set_cursor(0, false);
+        press(&mut c, KeyCode::Delete, CTRL);
+        assert_eq!(c, " two\nthree");
+        press(&mut c, KeyCode::Char('z'), CTRL);
+        assert_eq!(c, t);
+        press(&mut c, KeyCode::Char('Z'), CTRL | SHIFT);
+        assert_eq!(c, " two\nthree");
+        press(&mut c, KeyCode::Char('z'), CTRL);
+        press(&mut c, KeyCode::Char('y'), CTRL);
+        assert_eq!(c, " two\nthree");
+        press(&mut c, KeyCode::Char('a'), CTRL);
+        assert_eq!(c.selection(), Some(0..10));
+    }
+
+    #[test]
+    fn up_down_walk_wrapped_rows() {
+        let mut c = comp("alpha beta gamma");
+        drawn(&c, 9, 8); // inner 7: "alpha " "beta " "gamma"
+        assert!(c.move_up(false));
+        assert_eq!(c.cursor(), 10); // past "beta " stays on that row
+        assert!(c.move_up(false));
+        assert_eq!(c.cursor(), 5);
+        assert!(!c.move_up(false));
+        assert!(c.move_down(false));
+        assert!(c.move_down(false));
+        assert_eq!(c.cursor(), 16);
+    }
+
+    #[test]
+    fn tabs_in_a_reloaded_draft_take_room() {
+        let c = comp("\tx");
+        let (cells, pos) = drawn(&c, 20, 5);
+        assert_eq!(cells[20 + 5].symbol(), "x");
+        assert_eq!(pos, Position::new(6, 1));
+    }
+
+    #[test]
+    fn clicking_does_not_scroll_the_view() {
+        let mut c = comp("l1\nl2\nl3\nl4\nl5");
+        let area = Rect::new(0, 0, 10, 5);
+        drawn(&c, 10, 5);
+        let at = c.char_at(area, Position::new(1, 1)).unwrap();
+        c.set_cursor(at, false);
+        let (_, pos) = drawn(&c, 10, 5);
+        assert_eq!(pos, Position::new(1, 1));
+    }
+
+    #[test]
+    fn placeholder_border_and_focus() {
+        let theme = Theme::new(true);
+        for (focused, border) in [
+            (true, theme.c(theme.purple)),
+            (false, theme.c(theme.border)),
+        ] {
+            let c = Composer::new();
+            let mut term = Terminal::new(TestBackend::new(20, 3)).unwrap();
+            let look = ComposerLook {
+                title: "",
+                placeholder: "ask",
+                focused,
+                accent: theme.purple(),
+            };
+            term.draw(|f| c.render(f, f.area(), &theme, &look)).unwrap();
+            let buf = term.backend().buffer();
+            assert_eq!(buf[(1, 1)].symbol(), "a");
+            assert_eq!(buf[(1, 1)].fg, theme.c(theme.dim));
+            assert_eq!(buf[(0, 0)].fg, border);
+            let cursor = term.backend_mut().get_cursor_position().unwrap();
+            assert_eq!(cursor == Position::new(1, 1), focused);
+        }
+    }
+
+    #[test]
+    fn tiny_areas_do_not_panic() {
+        let c = comp("a\tb \u{4e16}\ncd");
+        for w in 0..6 {
+            for h in 0..5 {
+                drawn(&c, w, h);
+                c.char_at(Rect::new(0, 0, w, h), Position::new(1, 1));
+                c.height_for(w);
+            }
+        }
+    }
+
+    #[test]
+    fn tokens() {
+        // Text with `|` at the cursor; want (kind, start, query).
+        for (marked, want) in [
+            ("/mo|", Some(('/', 0, "mo"))),
+            ("/mo|del x", Some(('/', 0, "model"))),
+            ("/|", Some(('/', 0, ""))),
+            ("|/model", None),
+            ("/model |", None),
+            ("say /mo|", None),
+            ("@src|", Some(('@', 0, "src"))),
+            ("see @a.rs| now", Some(('@', 4, "a.rs"))),
+            ("\u{e9}\n@|", Some(('@', 2, ""))),
+            ("me@host|", None),
+            ("@a |", None),
+            ("@\"my fi|", Some(('@', 0, "my fi"))),
+            ("@\"my @fi|", Some(('@', 0, "my @fi"))),
+            ("@\"my file\"|", None),
+            ("@\"my| file\"", Some(('@', 0, "my file"))),
+            ("/review @sr|", Some(('@', 8, "sr"))),
+        ] {
+            let (before, after) = marked.split_once('|').unwrap();
+            let mut c = comp(&format!("{before}{after}"));
+            c.set_cursor(before.chars().count(), false);
+            let got = c.token().map(|t| (t.kind, t.start, t.text));
+            assert_eq!(got, want.map(|(k, s, t)| (k, s, t.to_string())), "{marked}");
+        }
+    }
+
+    #[test]
+    fn replace_token_is_one_step() {
+        for (start, cursor, with, want) in [
+            ("see @fo now", 7, "@foo.rs ", "see @foo.rs now"),
+            ("@\"my f", 6, "@\"my file\" ", "@\"my file\" "),
+            ("/mo", 3, "/model ", "/model "),
+        ] {
+            let mut c = comp(start);
+            c.set_cursor(cursor, false);
+            let token = c.token().unwrap();
+            c.replace_token(&token, with);
+            assert_eq!(c, want);
+            assert!(c.undo());
+            assert_eq!(c, start);
+            assert!(!c.undo());
+        }
+    }
+
+    #[test]
+    fn a_large_text_stays_quick() {
+        // Quadratic work per key would take minutes here.
+        let mut c = comp(&"word \u{4e16} ".repeat(20_000));
+        let began = std::time::Instant::now();
+        for _ in 0..5 {
+            press(&mut c, KeyCode::Char('x'), NONE);
+            press(&mut c, KeyCode::Backspace, CTRL);
+            press(&mut c, KeyCode::Left, NONE);
+            press(&mut c, KeyCode::Up, NONE);
+            c.token();
+            c.height_for(80);
+            drawn(&c, 80, 10);
+        }
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
     }
 }

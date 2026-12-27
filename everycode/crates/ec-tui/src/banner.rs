@@ -2,6 +2,7 @@
 //! a cohesive violet -> indigo -> ice-blue brand gradient, plus a repo/branch
 //! subtitle line underneath.
 
+use crate::text::{Row, sanitize};
 use crate::theme::{Rgb, Theme};
 use ratatui::{
     style::{Modifier, Style},
@@ -61,10 +62,7 @@ fn art_lines(letters: &[&[&str]], theme: &Theme) -> Vec<Line<'static>> {
                 if li > 0 {
                     spans.push(Span::styled(" ", Style::new().bg(theme.c(theme.bg))));
                 }
-                let prefix: usize = letters[..li]
-                    .iter()
-                    .map(|l| l[0].chars().count() + 1)
-                    .sum();
+                let prefix: usize = letters[..li].iter().map(|l| l[0].chars().count() + 1).sum();
                 for (ci, ch) in letter[r].chars().enumerate() {
                     let col = prefix + ci;
                     let t = if total > 1 {
@@ -84,12 +82,12 @@ fn art_lines(letters: &[&[&str]], theme: &Theme) -> Vec<Line<'static>> {
 }
 
 /// Banner lines for a terminal `width` wide: wide art at >=54, compact art
-/// at >=34, else a plain bold brand wordmark. Always ends with the blue
+/// at >=35, else a plain bold brand wordmark. Always ends with the blue
 /// repo/branch line when `repo` is non-empty.
 pub fn banner_lines(width: u16, repo: &str, branch: &str, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = if width >= 54 {
         art_lines(WIDE, theme)
-    } else if width >= 34 {
+    } else if width >= 35 {
         art_lines(COMPACT, theme)
     } else {
         vec![Line::from(Span::styled(
@@ -100,15 +98,22 @@ pub fn banner_lines(width: u16, repo: &str, branch: &str, theme: &Theme) -> Vec<
     if !repo.is_empty() {
         let mut spans = vec![
             Span::styled("in ", theme.dim()),
-            Span::styled(repo.to_string(), theme.blue().add_modifier(Modifier::BOLD)),
+            Span::styled(sanitize(repo), theme.blue().add_modifier(Modifier::BOLD)),
         ];
         if !branch.is_empty() {
             spans.push(Span::styled(" · ", theme.dim()));
-            spans.push(Span::styled(branch.to_string(), theme.cyan()));
+            spans.push(Span::styled(sanitize(branch), theme.cyan()));
         }
         lines.push(Line::from(spans));
     }
     lines
+        .into_iter()
+        .map(|line| {
+            let mut row = Row::new(line.spans);
+            row.cut(width.into());
+            row.line
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -156,5 +161,10 @@ mod tests {
         assert!(compact.len() < wide.len());
         assert!(plain.len() <= compact.len());
         assert!(plain[0].spans[0].content.contains("everycode"));
+        for width in 0..60 {
+            for line in banner_lines(width, "a-long-repository-name", "feature/日本", &t) {
+                assert!(line.width() <= width.into(), "{width}: {line:?}");
+            }
+        }
     }
 }

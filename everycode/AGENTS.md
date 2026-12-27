@@ -1,79 +1,63 @@
-# AGENTS.md — `everycode` working rules & coding principles
+# AGENTS.md: everycode
 
-`everycode` is a thin Rust + Ratatui orchestration CLI/TUI for distributed coding
-harnesses (Claude Code, Codex, OpenCode, ACP agents). It lives inside
-`everyai-mono/everycode/` and inherits all repo-root rules from `../AGENTS.md`
-(especially commit hygiene: no AI identifiers in commits or PRs, and permissive
-MIT/Apache/BSD code only with entries in `THIRD_PARTY_NOTICES.md`).
+everycode is a terminal workspace for the coding agents you already run: Claude Code, Codex, OpenCode, Antigravity and
+any ACP agent. Rust and Ratatui, one binary. The rules of the repository's [AGENTS.md](../AGENTS.md) apply here too
+(commits, secrets, copying); this file adds what is particular to everycode.
 
-## Core Coding Principles (non-negotiable)
+## Rules
 
-1. **Use the `caveman-code` coding skill.**
-   Write direct, minimal, high-signal Rust. No speculative abstractions, no
-   boilerplate layers, no dead code, no bloat.
-2. **Port first — look at the reference code and follow its logic.**
-   Do not reinvent solved UI or orchestration mechanics from scratch. Inspect
-   the proven implementations first and port their logic cleanly into Rust:
-   - **Skink** (`/home/xuckl/Dev/skink`, MIT/Apache-2.0):
-     - Context-aware right-click menus (`crates/skink-ui/src/context.rs`, `menu.rs`)
-     - Tabs, splits, and pane management (`tabs.rs`, `splits.rs`, `panes.rs`)
-     - Top bar, menus, and chrome (`menu.rs`, `title.rs`, `screen.rs`)
-     - Inline diffs, review hunks, and code view (`aiview.rs`, `gitui.rs`, `review.rs`, `view.rs`)
-     - Pickers, themes, and OSC-52 SSH clipboard (`picker.rs`, `theme.rs`, `clip.rs`)
-     - Wire-agnostic `AgentController` vocabulary and ACP client (`crates/skink-ai/src/agent.rs`, `acp/`)
-   - **OpenCode** (MIT):
-     - Overall TUI layout (chat stream, composer, status bar, side drawer)
-     - Start-a-new-chat home screen
-     - The way a new tab/session starts (backed by Skink's tab bar)
-   - **T3 Code** (MIT):
-     - Thin orchestration wrappers around existing ADEs/harnesses (Claude Code, Codex, OpenCode, ACP)
-     - Normalized controls for `model`, `effort`, `mode`, `usage`, approvals, and session lifecycle
-3. **Keep it thin.**
-   - Do **not** build an agent loop, tool-execution engine, LSP, DAP, Lua
-     scripting, or full rope text editor.
-   - Wrap the harnesses you already run; unify only what actually matters:
-     1. One chat & control bar (`model`, `effort`, `mode`, `usage`, approvals).
-     2. One canonical store for **contexts, memories, skills, notes, plans, and
-        scratchpads**, projected into each harness via **shallow symlinks** (never
-        manual file copying; repo-local shims go into `.git/info/exclude`).
-     3. Read-only cross-harness **previous-chat recall** (search/handoff from
-        native transcript directories without converting session schemas).
-4. **Wire context-aware right-clicks everywhere.**
-   Right-clicking any region must open a focused, context-aware menu:
-   - Tab bar: new tab, duplicate/fork, close, close others, switch harness
-   - Chat message / code block: copy (OSC-52), copy code, open in diff/code view,
-     send to another harness, save to memory/scratchpad
-   - Tool / diff row: expand/collapse, view full diff, open file, approve/reject
-   - Context / memory / skill item: open, edit, reveal symlink target, toggle/resync
-   - Composer: paste, attach file/context, insert recall handoff, clear
-5. **Make a TUI that is in no way worse than a GUI (Skink's ideology).**
-   - First-class mouse support (click, scroll, drag selection, clickable top bar
-     and tabs, right-click menus).
-   - Zero modal friction: standard keys (`Ctrl+C`, `Ctrl+V`, `Ctrl+Z`, `Ctrl+W`,
-     `Ctrl+T`, `Ctrl+Q`).
-   - Crisp diffs and syntax-readable code views.
-   - Single fast native binary that works identically locally and over SSH.
-6. **Rust discipline (from Skink).**
-   - `unsafe_code = "forbid"` across the workspace.
-   - `cargo clippy --workspace --all-targets -- -D warnings` must stay clean.
-   - Keep binary size and startup latency small; avoid heavy transitive crates.
-7. **Commits: small, incremental, and clean.**
-   - Commit work incrementally — small commits are encouraged (one logical
-     change per commit).
-   - Commit messages must be small and functional (short, direct summary of
-     what changed; no filler).
-   - Never write session links, attributions, `Co-Authored-By`, "Generated
-     with", or any other AI identifiers or metadata in commits or PRs.
+- **Stay thin.** No agent loop, no provider client, no LSP, no text editor, no Gemini CLI. Harnesses do the work;
+  everycode shows it and steers it. Code and diffs are read-only here; editing opens `skink` or `$EDITOR`.
+- **Harnesses keep their own words.** Models, modes, efforts and commands pass through as the harness names them.
+  `None` means "its default". Never invent a list a harness could have told us.
+- **As good as a GUI.** Everything works by mouse and by keyboard, every area has a right-click menu, and it works the
+  same over SSH. Nothing slow runs on the interface thread (`jobs.rs`).
+- **Never lose the user's words.** A message that can't go out is back in the input. A stop or a failure holds the
+  queue; it doesn't drop it.
+- **Never touch real files silently.** Context links only point at things that exist and never replace a real file.
+  Transcripts of other programs are read, never written.
+- **Port before inventing.** [Skink](https://github.com/xuckless/skink) for terminal interface pieces, T3 Code for
+  adapter behaviour, OpenCode for layout. Permissive code only, credited in the file's header and in
+  `../THIRD_PARTY_NOTICES.md`.
+- **Code style:** the `caveman-code` skill. Tables over branches, one enum per lifecycle, no single-use helpers, no dead
+  code. `unsafe` is forbidden.
+- **Tests** never touch the real home folder, a real harness or the network. Extend a table before adding a test.
+- **Commits** are small, with a short message that says what changed.
 
-## Crate Map
+## Crates
 
-- `crates/ec-context`: canonical `~/.everycode/` + `.everycode/` store, shallow
-  symlink sync/status, `.git/info/exclude` management, read-only cross-harness
-  transcript recall.
-- `crates/ec-harness`: thin harness adapters (Claude Code, Codex, OpenCode, ACP)
-  behind one normalized controller/event interface (`model`, `effort`, `mode`,
-  `usage`, approvals).
-- `crates/ec-tui`: Ratatui UI combining Skink's GUI-grade terminal chrome
-  (tabs, top bar, menus, context-aware right-clicks, diffs/code view, pickers,
-  themes, SSH clipboard) with OpenCode's chat & new-chat layout.
-- `crates/ec-cli`: `everycode` binary (`everycode`, `sync`, `status`, `recall`).
+| Crate | What | Start at |
+|---|---|---|
+| `ec-context` | Harness files on disk: detection, the shared store and its links, past sessions, handoff briefs, preferences | `lib.rs` |
+| `ec-harness` | The contract every harness is driven through, and the adapters | `lib.rs`: its five rules are what the interface relies on |
+| `ec-tui` | The interface | `lib.rs`, then `app.rs` |
+| `ec-cli` | The `everycode` command | `args.rs` |
+
+In `ec-tui`, state and drawing are apart:
+
+- `session.rs` folds `HarnessEvent`s into one conversation: turn phase, queue, open requests, entries. No drawing.
+- `transcript.rs` lays entries out as `Row`s, caches them, and does scrolling, selection and clicks.
+- `tab.rs` is a session plus what is open around it. `app.rs` holds the tabs and performs `Action`s; `input.rs` decides
+  who gets a key or a click; `view.rs` draws and records each clickable area in `App::hits`.
+- `rail.rs` and `board.rs` show all agents; both are drawn from `App::cards()`.
+
+## Where to add things
+
+| To add | Edit |
+|---|---|
+| A command | A row in `COMMANDS` and an arm in `App::run`. The palette, completion, menus' key hints and help follow |
+| A key | A row in `BINDINGS` (`action.rs`) |
+| A menu entry | `menubar.rs` or `context_menu.rs`; it carries an `Action` |
+| A harness | An adapter that keeps the contract, a row in `adapter_for`, detection in `ec-context` |
+| A command-line flag | A row in `args.rs`; the help is made from it |
+
+## Check
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace     # or cargo test --workspace
+```
+
+To try it without touching your own setup, give it another home: `HOME=$(mktemp -d) cargo run -- --no-sync`. Harnesses
+won't be signed in there. A real prompt spends the user's quota, so ask first.

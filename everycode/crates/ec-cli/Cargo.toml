@@ -17,3 +17,9 @@ workspace = true
 ec-context = { workspace = true }
 ec-harness = { workspace = true }
 ec-tui = { workspace = true }
+serde_json = { workspace = true }
+signal-hook = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

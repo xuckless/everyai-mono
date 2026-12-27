@@ -1,34 +1,43 @@
-//! Thin multi-harness orchestration layer for `everycode`.
+//! The one contract every coding harness is driven through.
 //!
-//! Vocabulary (`SessionId`, `AgentId`, `TurnId`, `Effort`) follows Skink's
-//! wire-free agent vocabulary (`skink-ai/src/agent.rs`, MIT/Apache-2.0,
-//! Copyright the Skink authors), re-expressed for the unified harness
-//! contract. Adapter logic (Claude Code stream-json spawning/parsing, Codex
-//! app-server thread/turn lifecycle, generic ACP) follows the adapter
-//! designs described in T3 Code (`pingdotgg/t3code`, MIT) per
-//! `everycode/TODO.md` §3B — no local T3 Code checkout was available, so that
-//! logic is implemented from the spec, not ported line-by-line. The ACP
-//! framing (NDJSON JSON-RPC, `session/*` methods, permission outcome shape)
-//! follows Skink's `skink-ai/src/acp/{wire,client}.rs` (MIT/Apache-2.0).
+//! An adapter wraps a harness process behind [`HarnessAdapter`]: calls never
+//! block the UI (they queue or write a line), and everything the harness says
+//! comes back from `poll_events` as [`HarnessEvent`]s.
+//!
+//! The rules adapters keep, and the UI relies on:
+//!
+//! 1. **Turns are bracketed.** Every accepted `send_prompt` leads to
+//!    `TurnStarted` and then exactly one `TurnEnded`, whatever happens: the
+//!    harness finishing, an interrupt, an error, or the process dying.
+//! 2. **The process ending is an event.** `Exited` follows any open turn's
+//!    `TurnEnded`. The next `send_prompt` starts it again and resumes the
+//!    session.
+//! 3. **Tool updates merge.** Each [`ToolUpdate`] carries only what changed for
+//!    that tool id; `None` means "as before".
+//! 4. **Names are the harness's own.** Models, modes and efforts pass through
+//!    verbatim; `None` always means "leave the harness's default alone".
+//! 5. **Usage totals are for the session**, never per-turn deltas.
+//!
+//! Vocabulary follows Skink's agent types (MIT/Apache-2.0) and T3 Code's
+//! provider adapters (MIT); see `THIRD_PARTY_NOTICES.md`.
 
 pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod opencode;
 pub mod process;
+mod rpc;
+mod session;
+#[cfg(test)]
+mod tests;
+mod tools;
 
 use std::fmt;
 use std::path::PathBuf;
 
 pub use ec_context::HarnessId;
 
-/// Agent/process-assigned handle (Skink `AgentId` vocabulary).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AgentId(pub u64);
-
-/// Harness-assigned conversation id (ACP `sessionId`, Claude `--resume` id,
-/// Codex thread id). Before the harness assigns one, adapters use a
-/// `pending-…` placeholder.
+/// The harness's own id for a conversation, usable to resume it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub String);
 
@@ -38,175 +47,26 @@ impl fmt::Display for SessionId {
     }
 }
 
-/// One prompt turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TurnId(pub u64);
-
-/// How hard the model should think.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Effort {
-    Low,
+/// How a session begins.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Origin {
     #[default]
-    Medium,
-    High,
-    Max,
+    New,
+    Resume(SessionId),
+    /// A new session that starts with a copy of this one's history.
+    Fork(SessionId),
 }
 
-impl Effort {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
-    }
-
-    /// Accepts the canonical spellings plus `xhigh` (Claude Code's extra
-    /// tier, folded into `Max`).
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "low" | "minimal" | "min" => Some(Self::Low),
-            "medium" | "med" | "normal" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "max" | "xhigh" | "maximum" | "highest" => Some(Self::Max),
-            _ => None,
-        }
-    }
-}
-
-/// Native modes advertised by harnesses that don't send a dynamic mode list
-/// up front. ACP agents (`opencode`, `antigravity`, `acp`) advertise their
-/// own modes in `session/new` (`availableModes`) and are mirrored verbatim.
-pub fn native_modes_for(kind: HarnessId) -> &'static [&'static str] {
-    match kind {
-        HarnessId::Claude => &[
-            "default",
-            "acceptEdits",
-            "plan",
-            "auto",
-            "dontAsk",
-            "bypassPermissions",
-        ],
-        HarnessId::Codex => &["on-request", "untrusted", "never", "read-only"],
-        HarnessId::OpenCode | HarnessId::Antigravity | HarnessId::Acp => &[],
-    }
-}
-
-/// What a harness can be asked to do after a session starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capabilities {
-    pub supports_effort: bool,
-    pub supports_mode: bool,
-    pub supports_usage: bool,
-    pub supports_resume: bool,
-    pub supports_approvals: bool,
-    pub supports_compact: bool,
-    pub supports_fork: bool,
-    pub supports_rollback: bool,
-    pub supports_steer: bool,
-    pub supports_rate_limits: bool,
-    pub supports_user_input: bool,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for Capabilities {
-    fn default() -> Self {
-        Self {
-            supports_effort: false,
-            supports_mode: false,
-            supports_usage: false,
-            supports_resume: false,
-            supports_approvals: false,
-            supports_compact: false,
-            supports_fork: false,
-            supports_rollback: false,
-            supports_steer: false,
-            supports_rate_limits: false,
-            supports_user_input: false,
-        }
-    }
-}
-
-/// Token/cost totals reported by a harness (per turn, or cumulative where
-/// the harness only reports cumulative numbers).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct UsageSnapshot {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub cached_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub cost_usd: Option<f64>,
-    /// Point-in-time context window size (not summed by consumers).
-    pub context_window: Option<u64>,
-    /// Point-in-time context tokens in use (not summed by consumers).
-    pub context_used: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelInfo {
-    pub id: String,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandInfo {
-    pub name: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigOptionInfo {
-    pub id: String,
-    pub options: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RateWindow {
-    pub label: String,
-    pub used_percent: f64,
-    pub resets_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuestionInfo {
-    pub header: String,
-    pub question: String,
-    pub options: Vec<(String, String)>,
-    pub multi_select: bool,
-}
-
-/// How to open a session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionConfig {
     pub kind: HarnessId,
     pub cwd: PathBuf,
+    pub origin: Origin,
     pub model: Option<String>,
-    /// Effort override; `None` leaves the harness's own default untouched.
-    pub effort: Option<Effort>,
-    /// Native harness mode override; `None` leaves the harness's own default untouched.
+    pub effort: Option<String>,
     pub mode: Option<String>,
-    /// Resume this native session instead of starting a new one.
-    pub resume: Option<SessionId>,
-    /// Text prepended to the first prompt (e.g. a handoff packet).
-    pub seed_prompt: Option<String>,
-    /// Binary override (required for the generic `Acp` kind).
+    /// Program to run instead of the harness's usual one (required for `Acp`).
     pub binary: Option<String>,
-}
-
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            kind: HarnessId::Claude,
-            cwd: PathBuf::from("."),
-            model: None,
-            effort: None,
-            mode: None,
-            resume: None,
-            seed_prompt: None,
-            binary: None,
-        }
-    }
 }
 
 impl SessionConfig {
@@ -214,173 +74,331 @@ impl SessionConfig {
         Self {
             kind,
             cwd: cwd.into(),
-            ..Self::default()
+            origin: Origin::New,
+            model: None,
+            effort: None,
+            mode: None,
+            binary: None,
         }
     }
 }
 
-/// Handle returned by `start_session`. `id` is the harness's native session
-/// id once known (adapters emit `SessionStarted` when it arrives and may
-/// update their internal id; callers should re-read it from that event).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SessionHandle {
-    pub id: SessionId,
+/// What a harness can do beyond prompting, interrupting and resuming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    pub model: bool,
+    pub effort: bool,
+    pub mode: bool,
+    pub compact: bool,
+    pub fork: bool,
+    pub rollback: bool,
+    /// A prompt sent during a turn reaches that turn.
+    pub steer: bool,
 }
 
-/// One normalized thing a harness told us.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    /// Efforts this model takes; empty when the harness doesn't say.
+    pub efforts: Vec<String>,
+}
+
+/// A mode, or any other named choice a harness advertises.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// What the harness offers. Empty lists mean "not known yet".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Catalog {
+    pub models: Vec<ModelInfo>,
+    pub modes: Vec<Choice>,
+    pub efforts: Vec<String>,
+    /// Slash commands, ids without the leading `/`.
+    pub commands: Vec<Choice>,
+}
+
+/// Session totals so far, plus the current state of the context window.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub context_window: Option<u64>,
+    pub context_used: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateWindow {
+    pub label: String,
+    pub used_percent: f64,
+    /// Unix seconds.
+    pub resets_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Shell,
+    Search,
+    Web,
+    Agent,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolStatus {
+    #[default]
+    Running,
+    Done,
+    Failed,
+    /// Refused by the user, or cut off by an interrupt.
+    Cancelled,
+}
+
+/// One file's change, as whole hunks of old and new text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    /// `old` was replaced by `new` (empty `old` = created or appended).
+    Replace {
+        path: String,
+        old: String,
+        new: String,
+    },
+    /// The harness only gave a unified diff.
+    Patch { path: String, diff: String },
+}
+
+impl FileChange {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Replace { path, .. } | Self::Patch { path, .. } => path,
+        }
+    }
+}
+
+/// What a tool was asked to do, in the shape the UI draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolInput {
+    Command(String),
+    /// A file read or listed.
+    Path(String),
+    Changes(Vec<FileChange>),
+    /// Anything else worth showing: a query, a URL, a subagent's task.
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutput {
+    /// More of a streaming output.
+    Append(String),
+    /// The whole output so far.
+    Replace(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolUpdate {
+    pub id: String,
+    /// The harness's tool name ("Bash", "Edit", "mcp__github__search").
+    pub name: Option<String>,
+    pub kind: Option<ToolKind>,
+    pub input: Option<ToolInput>,
+    pub status: Option<ToolStatus>,
+    pub output: Option<ToolOutput>,
+    /// The subagent tool call this one runs inside.
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    /// Allow, and don't ask for the like again (session or longer).
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOption {
+    /// Handed back to `respond_approval`.
+    pub id: String,
+    pub label: String,
+    pub decision: Decision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub id: String,
+    /// The tool call being asked about, when it has one in the transcript.
+    pub tool_id: Option<String>,
+    /// "Run a command", "Edit src/main.rs".
+    pub title: String,
+    pub input: Option<ToolInput>,
+    pub reason: Option<String>,
+    pub options: Vec<ApprovalOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<Choice>,
+    pub multi_select: bool,
+}
+
+/// The answer to one [`Question`], in the order asked.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Answer {
+    /// Labels of the chosen options.
+    pub selected: Vec<String>,
+    /// Free text, when the user wrote their own.
+    pub other: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoStatus {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Todo {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    /// Ended early for a reason that isn't a fault (token limit, refusal).
+    Stopped(String),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarnessEvent {
+    /// The native session id is known (again after a fork or a new session).
+    SessionStarted(SessionId),
+    TurnStarted,
+    TurnEnded(TurnOutcome),
+    /// The process ended. Text says why, empty when it was asked to.
+    Exited(String),
+    /// More assistant text. A new `block` starts a new paragraph group.
     Text {
+        block: String,
         text: String,
     },
     Reasoning {
+        block: String,
         text: String,
     },
-    ToolCall {
+    Tool(ToolUpdate),
+    /// The agent's whole to-do list, replacing the last one.
+    Todos(Vec<Todo>),
+    ApprovalRequest(Approval),
+    /// The harness no longer waits for this approval or question.
+    RequestClosed(String),
+    QuestionRequest {
         id: String,
-        title: String,
-        kind: String,
-        status: String,
+        questions: Vec<Question>,
     },
-    ToolResult {
-        id: String,
-        output: String,
-    },
-    Usage(UsageSnapshot),
-    ApprovalRequest {
-        id: String,
-        title: String,
-        options: Vec<String>,
-    },
-    Done {
-        stop: String,
-    },
-    Error {
-        message: String,
-    },
-    Notice {
-        message: String,
-    },
-    SessionStarted {
-        id: SessionId,
-    },
-    Catalog {
-        models: Vec<ModelInfo>,
-        modes: Vec<String>,
-        commands: Vec<CommandInfo>,
-        config_options: Vec<ConfigOptionInfo>,
-    },
-    RateLimits {
-        windows: Vec<RateWindow>,
-    },
-    UserInputRequest {
-        id: String,
-        questions: Vec<QuestionInfo>,
-    },
-    Compacted {},
+    Usage(Usage),
+    RateLimits(Vec<RateWindow>),
+    /// Non-empty lists replace the ones known so far.
+    Catalog(Catalog),
+    ModelChanged(String),
+    ModeChanged(String),
+    EffortChanged(String),
+    Compacted,
+    /// The last `turns` turns are gone from the harness's history.
     Rewound {
         turns: u32,
     },
-    /// Harness reported its active native mode (e.g. ACP `currentModeId`).
-    ModeChanged {
-        mode: String,
-    },
-    /// Harness reported its active native model (e.g. ACP `currentModelId`).
-    ModelChanged {
-        model: String,
-    },
-}
-
-/// The user's answer to an `ApprovalRequest`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Approval {
-    Once,
-    Always,
-    Reject,
-}
-
-impl Approval {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Once => "once",
-            Self::Always => "always",
-            Self::Reject => "reject",
-        }
-    }
+    /// Worth a line in the transcript; the turn goes on.
+    Notice(String),
+    /// A passing hiccup the harness handles itself ("retrying in 4 s").
+    Retrying(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessError {
+    /// The program could not be started; the text says what to do about it.
     Spawn(String),
-    Unsupported(String),
+    Unsupported(&'static str),
     NotStarted,
-    Closed(String),
     Other(String),
 }
 
 impl fmt::Display for HarnessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(m) => write!(f, "spawn failed: {m}"),
-            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
-            Self::NotStarted => write!(f, "session not started"),
-            Self::Closed(m) => write!(f, "closed: {m}"),
-            Self::Other(m) => write!(f, "error: {m}"),
+            Self::Spawn(m) | Self::Other(m) => f.write_str(m),
+            Self::Unsupported(what) => write!(f, "this harness can't {what}"),
+            Self::NotStarted => f.write_str("the session hasn't started"),
         }
     }
 }
 
 impl std::error::Error for HarnessError {}
 
-/// One native harness session behind a normalized control surface.
-///
-/// `poll_events` is non-blocking (Skink's poll seam): drain it after each
-/// UI tick; an empty vec means "nothing new".
+/// One harness session. See the module docs for the rules.
 pub trait HarnessAdapter: Send {
     fn kind(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
-    fn start_session(&mut self, cfg: SessionConfig) -> Result<SessionHandle, HarnessError>;
-    fn send_prompt(&mut self, id: &SessionId, text: &str) -> Result<(), HarnessError>;
-    fn set_model(&mut self, id: &SessionId, model: &str) -> Result<(), HarnessError>;
-    fn set_effort(&mut self, id: &SessionId, effort: Option<Effort>) -> Result<(), HarnessError>;
-    fn set_mode(&mut self, id: &SessionId, mode: Option<&str>) -> Result<(), HarnessError>;
-    fn respond_approval(
-        &mut self,
-        id: &SessionId,
-        req_id: &str,
-        decision: Approval,
-    ) -> Result<(), HarnessError>;
-    fn interrupt(&mut self, id: &SessionId) -> Result<(), HarnessError>;
+
+    /// Spawn the process and begin (or resume, or fork) the session.
+    /// Prompts sent before it is ready are queued, in order.
+    fn start(&mut self, cfg: SessionConfig) -> Result<(), HarnessError>;
+    /// Learn the catalog without starting a conversation or spending
+    /// anything. Ends in a `Catalog` event, or in `Exited`.
+    fn probe(&mut self, cfg: SessionConfig) -> Result<(), HarnessError>;
     fn poll_events(&mut self) -> Vec<HarnessEvent>;
 
-    fn compact(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported("compact not supported".into()))
+    fn send_prompt(&mut self, text: &str) -> Result<(), HarnessError>;
+    /// Add to the running turn; only with `Capabilities::steer`.
+    fn steer(&mut self, _text: &str) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("take a message mid-turn"))
     }
-    fn fork(&mut self, _id: &SessionId) -> Result<SessionId, HarnessError> {
-        Err(HarnessError::Unsupported("fork not supported".into()))
-    }
-    fn rollback(&mut self, _id: &SessionId, _turns: u32) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported("rollback not supported".into()))
-    }
-    fn steer(&mut self, id: &SessionId, text: &str) -> Result<(), HarnessError> {
-        self.send_prompt(id, text)
-    }
-    fn read_rate_limits(&mut self, _id: &SessionId) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported(
-            "rate limits not supported".into(),
-        ))
-    }
-    fn respond_user_input(
+    /// Ask the running turn to stop; it answers with `TurnEnded`.
+    fn interrupt(&mut self) -> Result<(), HarnessError>;
+    fn respond_approval(&mut self, req: &str, option: &str) -> Result<(), HarnessError>;
+    /// `None` declines to answer.
+    fn respond_question(
         &mut self,
-        _id: &SessionId,
-        _req_id: &str,
-        _answers: &str,
-    ) -> Result<(), HarnessError> {
-        Err(HarnessError::Unsupported("user input not supported".into()))
+        req: &str,
+        answers: Option<&[Answer]>,
+    ) -> Result<(), HarnessError>;
+
+    fn set_model(&mut self, _model: Option<&str>) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("switch models"))
     }
-    fn stop(&mut self, id: &SessionId) -> Result<(), HarnessError> {
-        self.interrupt(id)
+    fn set_effort(&mut self, _effort: Option<&str>) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("change effort"))
     }
+    fn set_mode(&mut self, _mode: Option<&str>) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("switch modes"))
+    }
+    fn compact(&mut self) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("compact its context"))
+    }
+    fn rollback(&mut self, _turns: u32) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported("rewind turns"))
+    }
+
+    /// End the process and everything it started. May take up to a second;
+    /// callers closing several sessions do it on threads.
+    fn stop(&mut self);
 }
 
 /// Maximum bytes kept in a single `ToolResult.output` (T3 `#12758`).
@@ -400,62 +418,7 @@ pub fn cap_tool_output(s: String) -> String {
     format!("{}\n… [truncated {dropped} bytes]", &s[..end])
 }
 
-/// Extract a clean rate-limit / 429 cooldown message when structured fields
-/// (`resetAt`/`reset_at`/`retry_after`) or error text carry one (T3 `#39691`).
-pub fn format_rate_limit_notice(v: &serde_json::Value, msg: &str) -> Option<String> {
-    let ty = v
-        .get("error_type")
-        .or_else(|| v.pointer("/error/type"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let lower = msg.to_ascii_lowercase();
-    let is_rl = ty.eq_ignore_ascii_case("rate_limit")
-        || ty.eq_ignore_ascii_case("rate_limit_error")
-        || lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests");
-    if !is_rl {
-        return None;
-    }
-    let reset = v
-        .get("resetAt")
-        .or_else(|| v.get("reset_at"))
-        .or_else(|| v.pointer("/error/resetAt"))
-        .or_else(|| v.pointer("/error/reset_at"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            v.get("retry_after")
-                .or_else(|| v.pointer("/error/retry_after"))
-                .and_then(serde_json::Value::as_u64)
-                .map(|secs| format!("{secs}s"))
-        })
-        .or_else(|| {
-            // Fallback: parse "try again in <token>" or "retry after <token>"
-            for marker in ["try again in ", "retry after ", "resets in "] {
-                if let Some(pos) = lower.find(marker) {
-                    let rest = &msg[pos + marker.len()..];
-                    let tok: String = rest
-                        .split(['.', ',', ';', '\n', ')'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    if !tok.is_empty() && tok.len() <= 32 {
-                        return Some(tok);
-                    }
-                }
-            }
-            None
-        });
-    Some(match reset {
-        Some(r) => format!("rate limited (resets {r}): {msg}"),
-        None => format!("rate limited: {msg}"),
-    })
-}
-
-/// Build the adapter for `kind`. `binary` overrides the program for the
-/// generic ACP kind (and the named ones, when a nonstandard path is needed).
+/// Build the adapter for `kind`. `binary` replaces its usual program.
 pub fn adapter_for(kind: HarnessId, binary: Option<&str>) -> Box<dyn HarnessAdapter> {
     match kind {
         HarnessId::Claude => Box::new(claude::ClaudeAdapter::new(binary)),
@@ -471,201 +434,5 @@ pub fn adapter_for(kind: HarnessId, binary: Option<&str>) -> Box<dyn HarnessAdap
             binary.unwrap_or(""),
             &[],
         )),
-    }
-}
-
-/// Known ACP agents as `(kind, program, args)` — the same short list Skink
-/// ships (Zed's list), narrowed to the harnesses everycode supports.
-pub fn known_acp_agents() -> Vec<(HarnessId, &'static str, Vec<&'static str>)> {
-    vec![
-        (HarnessId::OpenCode, "opencode", vec!["acp"]),
-        (HarnessId::Antigravity, "agy", vec!["acp"]),
-        (HarnessId::Acp, "acp", vec![]),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effort_parse_table() {
-        for (s, want) in [
-            ("low", Effort::Low),
-            ("medium", Effort::Medium),
-            ("high", Effort::High),
-            ("max", Effort::Max),
-            (" xhigh ", Effort::Max),
-            ("LOW", Effort::Low),
-        ] {
-            assert_eq!(Effort::parse(s), Some(want), "{s}");
-        }
-        assert_eq!(Effort::parse("turbo"), None);
-        assert_eq!(Effort::Low.as_str(), "low");
-        assert_eq!(Effort::Max.as_str(), "max");
-    }
-
-    #[test]
-    fn native_modes_per_harness() {
-        assert!(native_modes_for(HarnessId::Claude).contains(&"plan"));
-        assert!(!native_modes_for(HarnessId::Claude).contains(&"ask"));
-        assert!(native_modes_for(HarnessId::Codex).contains(&"on-request"));
-        assert!(native_modes_for(HarnessId::OpenCode).is_empty());
-        assert!(native_modes_for(HarnessId::Antigravity).is_empty());
-    }
-
-    #[test]
-    fn approval_and_ids() {
-        assert_eq!(Approval::Once.as_str(), "once");
-        assert_eq!(Approval::Always.as_str(), "always");
-        assert_eq!(Approval::Reject.as_str(), "reject");
-        assert_eq!(SessionId("abc".into()).to_string(), "abc");
-        let _ = (AgentId(1), TurnId(2));
-    }
-
-    #[test]
-    fn factory_kinds_and_trait_object() {
-        for kind in [
-            HarnessId::Claude,
-            HarnessId::Codex,
-            HarnessId::OpenCode,
-            HarnessId::Antigravity,
-            HarnessId::Acp,
-        ] {
-            let mut a: Box<dyn HarnessAdapter> = adapter_for(kind, None);
-            assert_eq!(a.kind(), kind);
-            let _ = a.capabilities();
-            assert!(a.poll_events().is_empty());
-        }
-        let agents = known_acp_agents();
-        assert_eq!(agents.len(), 3);
-        assert_eq!(agents[0].1, "opencode");
-        assert_eq!(agents[1].1, "agy");
-    }
-
-    #[test]
-    fn generic_acp_without_binary_is_unsupported() {
-        let mut a = adapter_for(HarnessId::Acp, None);
-        let cfg = SessionConfig::new(HarnessId::Acp, ".");
-        match a.start_session(cfg) {
-            Err(HarnessError::Unsupported(_)) => {}
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn capabilities_default_all_false() {
-        let c = Capabilities::default();
-        assert!(!c.supports_effort);
-        assert!(!c.supports_mode);
-        assert!(!c.supports_usage);
-        assert!(!c.supports_resume);
-        assert!(!c.supports_approvals);
-        assert!(!c.supports_compact);
-        assert!(!c.supports_fork);
-        assert!(!c.supports_rollback);
-        assert!(!c.supports_steer);
-        assert!(!c.supports_rate_limits);
-        assert!(!c.supports_user_input);
-    }
-
-    #[test]
-    fn usage_snapshot_default_new_fields() {
-        let u = UsageSnapshot::default();
-        assert_eq!(u.cache_write_tokens, 0);
-        assert_eq!(u.context_window, None);
-        assert_eq!(u.context_used, None);
-    }
-
-    struct StubAdapter {
-        sent: Vec<String>,
-        interrupted: Vec<SessionId>,
-    }
-
-    impl HarnessAdapter for StubAdapter {
-        fn kind(&self) -> HarnessId {
-            HarnessId::Claude
-        }
-        fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
-        }
-        fn start_session(&mut self, _cfg: SessionConfig) -> Result<SessionHandle, HarnessError> {
-            Ok(SessionHandle {
-                id: SessionId("stub".into()),
-            })
-        }
-        fn send_prompt(&mut self, _id: &SessionId, text: &str) -> Result<(), HarnessError> {
-            self.sent.push(text.to_string());
-            Ok(())
-        }
-        fn set_model(&mut self, _id: &SessionId, _model: &str) -> Result<(), HarnessError> {
-            Ok(())
-        }
-        fn set_effort(&mut self, _id: &SessionId, _effort: Option<Effort>) -> Result<(), HarnessError> {
-            Ok(())
-        }
-        fn set_mode(&mut self, _id: &SessionId, _mode: Option<&str>) -> Result<(), HarnessError> {
-            Ok(())
-        }
-        fn respond_approval(
-            &mut self,
-            _id: &SessionId,
-            _req_id: &str,
-            _decision: Approval,
-        ) -> Result<(), HarnessError> {
-            Ok(())
-        }
-        fn interrupt(&mut self, id: &SessionId) -> Result<(), HarnessError> {
-            self.interrupted.push(id.clone());
-            Ok(())
-        }
-        fn poll_events(&mut self) -> Vec<HarnessEvent> {
-            Vec::new()
-        }
-    }
-
-    #[test]
-    fn trait_default_methods_unsupported() {
-        let mut a = StubAdapter {
-            sent: Vec::new(),
-            interrupted: Vec::new(),
-        };
-        let id = SessionId("s1".into());
-        assert!(matches!(a.compact(&id), Err(HarnessError::Unsupported(_))));
-        assert!(matches!(a.fork(&id), Err(HarnessError::Unsupported(_))));
-        assert!(matches!(
-            a.rollback(&id, 1),
-            Err(HarnessError::Unsupported(_))
-        ));
-        assert!(matches!(
-            a.read_rate_limits(&id),
-            Err(HarnessError::Unsupported(_))
-        ));
-        assert!(matches!(
-            a.respond_user_input(&id, "r1", "{}"),
-            Err(HarnessError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn trait_default_steer_and_stop_delegate() {
-        let mut a = StubAdapter {
-            sent: Vec::new(),
-            interrupted: Vec::new(),
-        };
-        let id = SessionId("s1".into());
-        a.steer(&id, "hello").unwrap();
-        assert_eq!(a.sent, vec!["hello".to_string()]);
-        a.stop(&id).unwrap();
-        assert_eq!(a.interrupted, vec![id]);
-    }
-
-    #[test]
-    fn session_config_default() {
-        let c = SessionConfig::default();
-        assert_eq!(c.kind, HarnessId::Claude);
-        assert_eq!(c.effort, None);
-        assert_eq!(c.mode, None);
-        assert!(c.resume.is_none() && c.model.is_none());
     }
 }

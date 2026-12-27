@@ -1,13 +1,8 @@
-//! Canonical store paths, manifest, git-root and slug helpers.
-//!
-//! Attribution: logic written fresh from the everycode spec (TODO §4.1);
-//! symlink policy is adopt-first per TODO §4.1 — never clobber a real file.
+//! Harness ids, store paths, and git-root and slug helpers.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
 
 /// One of the coding harnesses everycode can project context into / recall from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +44,17 @@ impl HarnessId {
         }
     }
 
+    /// The name shown to the user.
+    pub fn label(&self) -> &'static str {
+        match self {
+            HarnessId::Claude => "Claude Code",
+            HarnessId::Codex => "Codex",
+            HarnessId::OpenCode => "OpenCode",
+            HarnessId::Antigravity => "Antigravity",
+            HarnessId::Acp => "ACP agent",
+        }
+    }
+
     /// Executable names probed on `PATH`. Antigravity ships as `agy`
     /// (explicitly *not* the Gemini CLI).
     pub fn binary_names(&self) -> &'static [&'static str] {
@@ -72,9 +78,9 @@ impl HarnessId {
 pub struct Store {
     /// `~/.everycode`
     pub global: PathBuf,
-    /// Git worktree root containing `.everycode`, if any.
+    /// The git worktree root around the working directory, if any.
     pub repo_root: Option<PathBuf>,
-    /// `<repo_root>/.everycode`, if inside a repo.
+    /// `<repo_root>/.everycode`, if inside a repo (it may not exist).
     pub repo: Option<PathBuf>,
 }
 
@@ -97,70 +103,57 @@ impl Store {
             .unwrap_or_else(|| PathBuf::from("/"))
     }
 
-    /// Create the canonical directories (and a default `manifest.toml` in
-    /// each store that lacks one). Never overwrites existing files.
-    pub fn ensure(&self) -> io::Result<()> {
-        for sub in ["memory", "skills", "scratch"] {
-            fs::create_dir_all(self.global.join(sub))?;
+    /// The directory for `kind`: the repo store inside a repo, else the
+    /// global one. Nothing is created; see [`Store::ensure_dir`].
+    pub fn dir(&self, kind: StoreDir) -> PathBuf {
+        self.repo.as_ref().unwrap_or(&self.global).join(kind.name())
+    }
+
+    /// Create [`Store::dir`] at the first write into it, and keep a repo's
+    /// scratch folder out of git.
+    pub fn ensure_dir(&self, kind: StoreDir) -> io::Result<PathBuf> {
+        let dir = self.dir(kind);
+        fs::create_dir_all(&dir)?;
+        if let Some(root) = &self.repo_root {
+            crate::links::update_exclude(root, &[])?;
         }
-        Manifest::init(&self.global.join("manifest.toml"))?;
-        if let Some(repo) = &self.repo {
-            for sub in ["memory", "skills", "plans", "scratch"] {
-                fs::create_dir_all(repo.join(sub))?;
-            }
-            Manifest::init(&repo.join("manifest.toml"))?;
-        }
-        Ok(())
+        Ok(dir)
     }
 }
 
-/// `manifest.toml` in each canonical store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Manifest {
-    pub version: u32,
-    #[serde(default)]
-    pub ignore: Vec<String>,
+/// Folders of a store. They exist only once something was written to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreDir {
+    Memory,
+    Skills,
+    Plans,
+    Scratch,
 }
 
-impl Default for Manifest {
-    fn default() -> Self {
-        Manifest {
-            version: 1,
-            ignore: Vec::new(),
+impl StoreDir {
+    pub fn name(self) -> &'static str {
+        match self {
+            StoreDir::Memory => "memory",
+            StoreDir::Skills => "skills",
+            StoreDir::Plans => "plans",
+            StoreDir::Scratch => "scratch",
         }
     }
 }
 
-impl Manifest {
-    /// Missing file is a default manifest; malformed TOML is an error.
-    pub fn load(path: &Path) -> io::Result<Manifest> {
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Manifest::default()),
-            Err(e) => Err(e),
-        }
+/// Replace a file in one step: readers see the old text or the new one.
+/// A symlinked file is replaced where it really lives.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let text =
-            toml::to_string(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, text)
-    }
-
-    /// Write a default manifest iff none exists yet.
-    pub fn init(path: &Path) -> io::Result<()> {
-        if path.exists() {
-            return Ok(());
-        }
-        Manifest::default().save(path)
-    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temp, text)
+        .and_then(|()| fs::rename(&temp, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
 }
 
 pub const STORE_DIR_NAME: &str = ".everycode";
@@ -183,9 +176,13 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Claude Code's project slug style: path separators and dots become `-`.
-pub fn project_slug(repo: &Path) -> String {
-    repo.to_string_lossy().replace(['/', '.'], "-")
+/// Claude Code's project folder name: everything but ASCII letters and
+/// digits becomes `-`.
+pub fn project_slug(dir: &Path) -> String {
+    dir.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// Resolve Claude Code's config directory (`CLAUDE_CONFIG_DIR`, else `<home>/.claude`).
@@ -198,100 +195,11 @@ pub fn codex_home(home: &Path) -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
 }
 
+/// Unset in this crate's tests, so none of them can reach a real config dir.
 fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && !cfg!(test))
         .map(PathBuf::from)
-}
-
-/// Persisted user preferences (`~/.everycode/state.toml`): last chosen
-/// harness and per-harness mode/model/effort overrides. Absent keys mean
-/// "use the harness's own default; do not override".
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Prefs {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_harness: Option<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub modes: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub models: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub efforts: std::collections::BTreeMap<String, String>,
-}
-
-impl Prefs {
-    pub fn state_path(global_store: &Path) -> PathBuf {
-        global_store.join("state.toml")
-    }
-
-    /// Load prefs from `state.toml`; missing or unreadable files return defaults.
-    pub fn load(global_store: &Path) -> Self {
-        let path = Self::state_path(global_store);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        toml::from_str(&raw).unwrap_or_default()
-    }
-
-    /// Best-effort atomic-ish write of `state.toml`.
-    pub fn save(&self, global_store: &Path) -> io::Result<()> {
-        fs::create_dir_all(global_store)?;
-        let body = toml::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(Self::state_path(global_store), body)
-    }
-
-    pub fn last_harness_id(&self) -> Option<HarnessId> {
-        self.last_harness.as_deref().and_then(HarnessId::parse)
-    }
-
-    pub fn set_harness(&mut self, id: HarnessId) {
-        self.last_harness = Some(id.as_str().to_owned());
-    }
-
-    pub fn mode_for(&self, id: HarnessId) -> Option<&str> {
-        self.modes.get(id.as_str()).map(String::as_str)
-    }
-
-    pub fn set_mode_for(&mut self, id: HarnessId, mode: Option<&str>) {
-        match mode.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(m) => {
-                self.modes.insert(id.as_str().to_owned(), m.to_owned());
-            }
-            None => {
-                self.modes.remove(id.as_str());
-            }
-        }
-    }
-
-    pub fn model_for(&self, id: HarnessId) -> Option<&str> {
-        self.models.get(id.as_str()).map(String::as_str)
-    }
-
-    pub fn set_model_for(&mut self, id: HarnessId, model: Option<&str>) {
-        match model.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(m) => {
-                self.models.insert(id.as_str().to_owned(), m.to_owned());
-            }
-            None => {
-                self.models.remove(id.as_str());
-            }
-        }
-    }
-
-    pub fn effort_for(&self, id: HarnessId) -> Option<&str> {
-        self.efforts.get(id.as_str()).map(String::as_str)
-    }
-
-    pub fn set_effort_for(&mut self, id: HarnessId, effort: Option<&str>) {
-        match effort.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(e) => {
-                self.efforts.insert(id.as_str().to_owned(), e.to_owned());
-            }
-            None => {
-                self.efforts.remove(id.as_str());
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -300,18 +208,20 @@ mod tests {
 
     #[test]
     fn harness_id_names_and_parse() {
-        let cases: [(HarnessId, &str, &[&str]); 5] = [
-            (HarnessId::Claude, "claude", &["claude"]),
-            (HarnessId::Codex, "codex", &["codex"]),
-            (HarnessId::OpenCode, "opencode", &["opencode"]),
+        let cases: [(HarnessId, &str, &str, &[&str]); 5] = [
+            (HarnessId::Claude, "claude", "Claude Code", &["claude"]),
+            (HarnessId::Codex, "codex", "Codex", &["codex"]),
+            (HarnessId::OpenCode, "opencode", "OpenCode", &["opencode"]),
             (
                 HarnessId::Antigravity,
                 "antigravity",
+                "Antigravity",
                 &["agy", "antigravity"],
             ),
-            (HarnessId::Acp, "acp", &["acp"]),
+            (HarnessId::Acp, "acp", "ACP agent", &["acp"]),
         ];
-        for (id, name, bins) in cases {
+        for (id, name, label, bins) in cases {
+            assert_eq!(id.label(), label);
             assert_eq!(id.as_str(), name);
             assert_eq!(id.slug(), name);
             assert_eq!(HarnessId::parse(name), Some(id));
@@ -339,38 +249,15 @@ mod tests {
         assert_eq!(git_root(&wt), Some(wt.clone()));
 
         assert_eq!(
-            project_slug(Path::new("/home/x/my.repo")),
-            "-home-x-my-repo"
-        );
-        assert_eq!(project_slug(Path::new("/tmp/repo")), "-tmp-repo");
-    }
-
-    #[test]
-    fn manifest_round_trip_and_init() {
-        let dir = crate::test_support::temp_dir("manifest");
-        let path = dir.join("sub/manifest.toml");
-        assert_eq!(Manifest::load(&path).unwrap(), Manifest::default());
-
-        let m = Manifest {
-            version: 1,
-            ignore: vec!["*.log".into()],
-        };
-        m.save(&path).unwrap();
-        assert_eq!(Manifest::load(&path).unwrap(), m);
-
-        // init must not clobber an existing manifest.
-        Manifest::init(&path).unwrap();
-        assert_eq!(
-            Manifest::load(&path).unwrap().ignore,
-            vec!["*.log".to_string()]
+            project_slug(Path::new("/home/x/my.repo_2")),
+            "-home-x-my-repo-2"
         );
     }
 
     #[test]
-    fn ensure_creates_store_dirs_and_manifests() {
+    fn store_dirs_are_created_at_the_first_write() {
         let root = crate::test_support::temp_dir("ensure");
-        let home = root.join("home");
-        let repo = root.join("repo");
+        let (home, repo) = (root.join("home"), root.join("repo"));
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
 
@@ -378,24 +265,22 @@ mod tests {
         assert_eq!(store.global, home.join(".everycode"));
         assert_eq!(store.repo_root.as_deref(), Some(repo.as_path()));
         assert_eq!(
-            store.repo.as_deref(),
-            Some(repo.join(".everycode").as_path())
+            store.dir(StoreDir::Plans),
+            repo.join(".everycode").join("plans")
         );
+        assert!(!repo.join(".everycode").exists() && !home.exists());
 
-        store.ensure().unwrap();
-        for sub in ["memory", "skills", "scratch"] {
-            assert!(store.global.join(sub).is_dir(), "global/{sub}");
-        }
-        assert!(store.global.join("manifest.toml").is_file());
-        let repo_store = store.repo.unwrap();
-        for sub in ["memory", "skills", "plans", "scratch"] {
-            assert!(repo_store.join(sub).is_dir(), "repo/{sub}");
-        }
-        assert!(repo_store.join("manifest.toml").is_file());
+        let scratch = store.ensure_dir(StoreDir::Scratch).unwrap();
+        assert!(scratch.is_dir());
+        assert_eq!(fs::read_dir(repo.join(".everycode")).unwrap().count(), 1);
+        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.everycode/scratch\n"), "{exclude}");
 
-        // Outside a repo: only the global store.
-        let plain = Store::resolve(&home, &home);
-        assert_eq!(plain.repo_root, None);
-        assert_eq!(plain.repo, None);
+        let outside = Store::resolve(&home, &home);
+        assert_eq!((&outside.repo_root, &outside.repo), (&None, &None));
+        assert_eq!(
+            outside.dir(StoreDir::Memory),
+            home.join(".everycode/memory")
+        );
     }
 }

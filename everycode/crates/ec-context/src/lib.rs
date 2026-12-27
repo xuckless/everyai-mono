@@ -1,55 +1,87 @@
-//! Canonical context store, shallow symlink projection, and cross-harness
-//! session recall for `everycode`.
+//! The part of `everycode` that knows the harnesses' files: which harnesses
+//! are here, the shared context store and its links into each of them, and
+//! their earlier sessions.
 //!
-//! Attribution: logic written fresh from the everycode spec (TODO §4.1/§4.2);
-//! the symlink policy is adopt-first per §4.1 — a real file is never
-//! clobbered without explicit adoption.
-//!
-//! Responsibilities:
-//! - Manage canonical `~/.everycode/` (global) and `.everycode/` (repo) trees
-//!   for instructions, memory, skills, plans, and scratchpads.
-//! - Project shallow symlinks into each harness's native discovery paths
-//!   (`CLAUDE.md`, `AGENTS.md`, `~/.claude/skills`, etc.) and record
-//!   repo-local links in `.git/info/exclude`.
-//! - Read-only indexing and handoff recall across native transcript
-//!   directories (Claude Code, Codex, OpenCode, Antigravity) without
-//!   converting formats.
+//! Transcripts are only ever read. Paths come from the caller's home or
+//! [`Store`]; only `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are taken from the
+//! environment, as the harnesses do.
 
-pub mod detect;
-pub mod links;
-pub mod recall;
-pub mod store;
+mod detect;
+mod handoff;
+mod history;
+mod links;
+mod prefs;
+mod project;
+mod recall;
+mod store;
 
 pub use detect::{DetectedHarness, detect_harnesses, detect_skink};
-pub use links::{ApplyReport, LinkAction, LinkPlan, apply_links, git_exclude, plan_links};
-pub use recall::{
-    SessionSummary, SessionTurn, handoff_packet, read_session_turns, read_sessions,
-    read_sessions_recent, search_sessions,
-};
+pub use handoff::{Handoff, handoff_packet};
+pub use history::{HistoryItem, read_history};
+pub use links::{SyncAction, SyncEntry, SyncOptions, SyncReport, sync};
+pub use prefs::{HarnessPrefs, Prefs};
+pub use project::{Skill, project_files, skills};
+pub use recall::{RecallQuery, SessionSummary, recall};
 pub use store::{
-    HarnessId, Manifest, Prefs, STORE_DIR_NAME, Store, claude_home, codex_home, git_root,
-    project_slug,
+    HarnessId, STORE_DIR_NAME, Store, StoreDir, claude_home, codex_home, git_root, project_slug,
 };
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::path::PathBuf;
+mod test_support {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    /// Unique empty directory under the OS temp dir (no tempfile dep).
+    /// A new empty directory under the system's temporary one.
     pub fn temp_dir(tag: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "everycode-ec-context-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let dir = std::env::temp_dir().join(format!("ec-context-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(dir).unwrap()
+    }
+
+    pub fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Everything under `root`: folders end in `/`, links read `-> target`.
+    pub fn tree(root: &Path) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                if let Ok(to) = fs::read_link(&path) {
+                    found.insert(name, format!("-> {}", to.display()));
+                } else if path.is_dir() {
+                    found.insert(name + "/", String::new());
+                    dirs.push(path);
+                } else {
+                    found.insert(name, fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    /// Git without the user's own settings.
+    pub fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 }

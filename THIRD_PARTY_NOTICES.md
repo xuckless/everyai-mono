@@ -359,8 +359,11 @@ SOFTWARE.
   Source:
   https://github.com/pingdotgg/t3code at commit
   8b44f42b14c8e273156474a924ccf29680dd7857.
+- **Also:** everycode's adapters (Rust) follow the same adapters' protocol
+  knowledge (read at commit 2807a095): the messages, settings and ordering
+  each CLI expects, and Claude Code's task-list folding and result outcomes.
 - **Where:** `frontend/lib/features/code/drivers/` (the parts marked "Ported
-  from T3 Code", and `drivers/registry_install/`)
+  from T3 Code", and `drivers/registry_install/`), `everycode/crates/ec-harness/src/`
 - **License:** MIT
 
 ```
@@ -679,18 +682,15 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## Skink (patterns ported into everycode)
 
-- **What:** design patterns and logic ported into the `everycode` crates — the
-  data-driven context-menu and menubar tables (`Entry`/`When`/`Dropdown`, `≡`
-  fold, F10), tab pinned-prefix and closed-tab ring, the binary split-pane tree
-  (per-mille shares, divider drag), filename-first fuzzy picker scoring, the
-  OSC-52 clipboard format, the editor suspend/resume pattern, `pulldown-cmark`
-  rich Markdown rendering, raster image decoding/downscaling/half-block
-  rendering, and the wire-agnostic ACP agent vocabulary with its non-blocking
-  poll seam (`AgentEvent`, NDJSON JSON-RPC framing). Each ported module carries
-  its own header attribution.
+- **What:** design patterns and logic ported into the `everycode` crates: the
+  data-driven menu bar and context menus (`Entry`, `Dropdown`, the `≡` fold,
+  F10), the filename-first fuzzy picker scoring, the text editing model of the
+  input box, the OSC 52 clipboard format, the editor suspend and resume
+  pattern, the palette, Markdown rendering over `pulldown-cmark`, picture
+  decoding, downscaling and half-block drawing, and the vocabulary of the
+  harness contract. The ported modules say so in their headers.
 - **Where:** `everycode/crates/ec-tui/src/` (`context_menu.rs`, `menubar.rs`,
-  `tabs.rs`, `splits.rs`, `picker.rs`, `clip.rs`, `theme.rs`, `editor_exec.rs`,
-  `markdown.rs`, `picture.rs`) and `everycode/crates/ec-harness/src/`
-  (`lib.rs`, `acp.rs`, `process.rs`, `opencode.rs`).
+  `picker.rs`, `composer.rs`, `clip.rs`, `theme.rs`, `editor_exec.rs`,
+  `markdown.rs`, `picture.rs`) and `everycode/crates/ec-harness/src/lib.rs`.
 - **License:** MIT OR Apache-2.0 (Skink workspace license). Upstream:
   <https://github.com/xuckless/skink>

@@ -1,398 +1,498 @@
-//! Adopt-first shallow symlink planner/applier and `.git/info/exclude`
-//! management. Logic written fresh from the spec (TODO §4.1): a plan entry
-//! is `Adopt` only when adopting would actually import the target into the
-//! canonical store; real files with different content are `Conflict` and
-//! are never overwritten.
+//! One set of skills, instructions and project memory for every harness, by
+//! shallow symlinks.
+//!
+//! Rules: a link is made only to something that exists, a real file or folder
+//! is never replaced, a dangling link is removed only when it points into an
+//! everycode store, and only adoption moves content.
+//!
+//! What each harness reads (checked against Claude Code 2.1.358, Codex 0.174,
+//! OpenCode 2.5.1 and Antigravity, 2026-12) decides where links go:
+//!
+//! | | instructions | repo skills | global skills |
+//! |---|---|---|---|
+//! | Claude Code | `CLAUDE.md` | `.claude/skills` | `~/.claude/skills` |
+//! | Codex | `AGENTS.md` | `.agents/skills` | `~/.agents/skills`, `~/.codex/skills` |
+//! | OpenCode | `AGENTS.md` | `.agents`, `.claude`, `.opencode` | `~/.agents`, `~/.claude`, its config |
+//! | Antigravity | `AGENTS.md` | `.agents/skills` | `~/.agents/skills`, `~/.gemini` |
+//!
+//! So a Claude folder plus an `.agents` folder reach all four.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use crate::store::{Store, project_slug};
+use crate::store::{
+    STORE_DIR_NAME, Store, StoreDir, claude_home, codex_home, project_slug, write_atomic,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkAction {
-    /// Target already symlinks to the canonical source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncOptions {
+    /// Report what would happen and change nothing.
+    pub dry_run: bool,
+    /// Move real skills, project memory and a lone `CLAUDE.md` into the
+    /// store, and link back.
+    pub adopt: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncAction {
+    /// The link was already right.
     Ok,
-    /// Target absent: create the symlink.
-    Create,
-    /// Target is a real file/dir adoptable into the canonical source.
-    Adopt,
-    /// Target is a dangling symlink: replace it.
-    Broken,
-    /// Target is a real file/dir (or foreign symlink) we must not clobber.
+    Created,
+    /// A dangling link into an everycode store was removed.
+    StaleRemoved,
+    /// Content moved into the store, with a link left in its place.
+    Adopted,
+    /// A real file or folder of the harness's own stays as it is.
+    Kept,
+    /// Somebody else's link is in the way; it stays as it is.
     Conflict,
+    /// The step failed; `detail` says why.
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkPlan {
-    pub source: PathBuf,
-    pub target: PathBuf,
-    pub action: LinkAction,
-    pub category: &'static str,
+pub struct SyncEntry {
+    /// The file or folder the entry is about.
+    pub path: PathBuf,
+    /// What it links to (or would).
+    pub target: Option<PathBuf>,
+    pub action: SyncAction,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ApplyReport {
-    pub created: usize,
-    pub adopted: usize,
-    pub fixed_broken: usize,
-    pub skipped_conflict: usize,
-    pub entries: Vec<LinkPlan>,
+pub struct SyncReport {
+    pub entries: Vec<SyncEntry>,
 }
 
-/// Compute the full projection plan for a store. Pure-ish: only metadata
-/// reads (symlink targets, existence, empty-dir checks).
-pub fn plan_links(store: &Store) -> Vec<LinkPlan> {
-    let mut plans = Vec::new();
+impl SyncReport {
+    pub fn count(&self, action: SyncAction) -> usize {
+        self.entries.iter().filter(|e| e.action == action).count()
+    }
+}
+
+/// Plan and apply in one pass.
+pub fn sync(store: &Store, opts: SyncOptions) -> SyncReport {
+    let mut run = Run {
+        store,
+        opts,
+        report: SyncReport::default(),
+        gone: BTreeSet::new(),
+    };
     let home = store.home();
+    let claude = claude_home(&home);
 
     if let (Some(root), Some(repo)) = (&store.repo_root, &store.repo) {
-        // Project instructions: canonical is a real repo `AGENTS.md` if
-        // present, else `.everycode/instructions.md`.
-        let agents = root.join("AGENTS.md");
-        let canonical = if is_real_file(&agents) {
-            agents.clone()
-        } else {
-            repo.join("instructions.md")
-        };
-        let mut targets = vec![root.join("CLAUDE.md")];
-        if canonical != agents {
-            targets.push(agents.clone());
-        }
-        targets.push(root.join(".opencode").join("instructions.md"));
-        for target in targets {
-            plans.push(classify(&canonical, target, "instructions"));
-        }
-
-        // Repo skills (adopt real dirs from harness skill folders).
-        let canonical_skills = repo.join("skills");
-        let mut names = dir_names(&canonical_skills);
-        names.extend(dir_names(&root.join(".claude").join("skills")));
-        names.extend(dir_names(&root.join(".opencode").join("skill")));
-        let names: BTreeSet<String> = names.into_iter().collect();
-        for name in &names {
-            let source = canonical_skills.join(name);
-            for target in [
-                root.join(".claude").join("skills").join(name),
-                root.join(".opencode").join("skill").join(name),
-                root.join(".agents").join("skills").join(name),
-            ] {
-                plans.push(classify(&source, target, "repo-skills"));
-            }
-        }
-
-        // Project memory → Claude's per-project memory dir.
-        let memory_target = crate::store::claude_home(&home)
-            .join("projects")
-            .join(project_slug(root))
-            .join("memory");
-        plans.push(classify(
-            &repo.join("memory"),
-            memory_target,
-            "project-memory",
-        ));
+        run.sweep_link(&root.join(".opencode/instructions.md"));
+        run.instructions(root, repo);
+        let found = [
+            repo.join("skills"),
+            root.join(".claude/skills"),
+            root.join(".agents/skills"),
+            root.join(".opencode/skill"),
+            root.join(".opencode/skills"),
+        ];
+        run.skills(&found, &[&found[1], &found[2]]);
+        run.memory(root, repo, &claude);
     }
 
-    // Global skills (adopt real dirs from harness skill folders).
-    let global_skills = store.global.join("skills");
-    let mut names = dir_names(&global_skills);
-    let claude_skills = crate::store::claude_home(&home).join("skills");
-    let codex_skills = crate::store::codex_home(&home).join("skills");
-    names.extend(dir_names(&claude_skills));
-    names.extend(dir_names(&home.join(".agents").join("skills")));
-    names.extend(dir_names(&codex_skills));
-    let names: BTreeSet<String> = names.into_iter().collect();
-    for name in &names {
-        let source = global_skills.join(name);
-        for target in [
-            claude_skills.join(name),
-            home.join(".agents").join("skills").join(name),
-            codex_skills.join(name),
-        ] {
-            plans.push(classify(&source, target, "global-skills"));
-        }
-    }
-
-    plans
-}
-
-fn classify(source: &Path, target: PathBuf, category: &'static str) -> LinkPlan {
-    let action = LinkAction::classify(source, &target);
-    LinkPlan {
-        source: source.to_path_buf(),
-        target,
-        action,
-        category,
-    }
-}
-
-impl LinkAction {
-    fn classify(source: &Path, target: &Path) -> LinkAction {
-        let meta = match fs::symlink_metadata(target) {
-            Ok(m) => m,
-            Err(_) => return LinkAction::Create,
-        };
-        if meta.file_type().is_symlink() {
-            let dest = resolve_link(target);
-            if normalize(&dest) == normalize(source) {
-                // Points at the source; Ok only if it actually resolves.
-                if fs::metadata(target).is_ok() {
-                    return LinkAction::Ok;
-                }
-                return LinkAction::Broken;
-            }
-            if fs::metadata(target).is_err() {
-                return LinkAction::Broken;
-            }
-            return LinkAction::Conflict;
-        }
-        // Real file/dir at target.
-        if importable(source, target, &meta) {
-            LinkAction::Adopt
-        } else {
-            LinkAction::Conflict
-        }
-    }
-}
-
-/// Adopt would succeed without destroying anything: the source is missing,
-/// or is an empty placeholder (dir or 0-byte file) while the target holds
-/// the real content.
-fn importable(source: &Path, target: &Path, target_meta: &fs::Metadata) -> bool {
-    if normalize(source) == normalize(target) {
-        return false;
-    }
-    match fs::symlink_metadata(source) {
-        Err(_) => true,
-        Ok(sm) => {
-            if sm.is_dir() && target_meta.is_dir() {
-                is_empty_dir(source)
-            } else if sm.is_file() && target_meta.is_file() {
-                sm.len() == 0
-            } else {
-                false
-            }
-        }
-    }
-}
-
-fn is_real_file(p: &Path) -> bool {
-    fs::symlink_metadata(p)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-pub(crate) fn is_empty_dir(p: &Path) -> bool {
-    match fs::read_dir(p) {
-        Ok(mut it) => it.next().is_none(),
-        Err(_) => false,
-    }
-}
-
-/// Names of subdirectories (following symlinks) under `dir`, sorted.
-fn dir_names(dir: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir()
-                && let Some(name) = entry.file_name().to_str()
-            {
-                names.push(name.to_string());
-            }
-        }
-    }
-    names.sort();
-    names
-}
-
-/// Absolute, lexically-normalized form (no fs access): resolves `.`/`..`
-/// components against the parent of a relative link.
-fn normalize(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
+    let found = [
+        store.global.join("skills"),
+        claude.join("skills"),
+        home.join(".agents/skills"),
+        codex_home(&home).join("skills"),
+    ];
+    let targets = if claude.is_dir() {
+        vec![&found[1], &found[2]]
     } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(p)
+        vec![&found[2]]
     };
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
-}
+    run.skills(&found, &targets);
 
-fn resolve_link(target: &Path) -> PathBuf {
-    match fs::read_link(target) {
-        Ok(dest) if dest.is_absolute() => dest,
-        Ok(dest) => target.parent().map(|p| p.join(&dest)).unwrap_or(dest),
-        Err(_) => target.to_path_buf(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Applying
-
-/// Apply a plan. `Create`/`Broken` link immediately; `Adopt` only when
-/// `adopt` is true (move/copy target content into the canonical source,
-/// then symlink back — never overwriting an occupied source); `Conflict`
-/// entries are skipped. Afterwards repo-local links are recorded in
-/// `<repo>/.git/info/exclude`.
-pub fn apply_links(store: &Store, plans: &[LinkPlan], adopt: bool) -> io::Result<ApplyReport> {
-    let mut report = ApplyReport {
-        entries: plans.to_vec(),
-        ..ApplyReport::default()
-    };
-    let mut exclude_targets: Vec<PathBuf> = Vec::new();
-
-    for plan in plans {
-        let acted = match plan.action {
-            LinkAction::Ok => {
-                exclude_targets.push(plan.target.clone());
-                false
-            }
-            LinkAction::Create => match make_link(&plan.source, &plan.target) {
-                Ok(()) => {
-                    report.created += 1;
-                    exclude_targets.push(plan.target.clone());
-                    true
-                }
-                Err(_) => {
-                    report.skipped_conflict += 1;
-                    false
-                }
-            },
-            LinkAction::Broken => match make_link(&plan.source, &plan.target) {
-                Ok(()) => {
-                    report.fixed_broken += 1;
-                    exclude_targets.push(plan.target.clone());
-                    true
-                }
-                Err(_) => {
-                    report.skipped_conflict += 1;
-                    false
-                }
-            },
-            LinkAction::Adopt => {
-                if !adopt {
-                    report.skipped_conflict += 1;
-                    false
-                } else {
-                    match adopt_into(&plan.source, &plan.target) {
-                        Ok(true) => {
-                            report.adopted += 1;
-                            exclude_targets.push(plan.target.clone());
-                            true
-                        }
-                        _ => {
-                            report.skipped_conflict += 1;
-                            false
-                        }
-                    }
-                }
-            }
-            LinkAction::Conflict => {
-                report.skipped_conflict += 1;
-                false
-            }
-        };
-        let _ = acted;
-    }
-
-    if let Some(root) = &store.repo_root {
-        let repo_targets: Vec<PathBuf> = exclude_targets
-            .into_iter()
-            .filter(|t| t.starts_with(root))
+    if let (Some(root), false) = (&store.repo_root, opts.dry_run) {
+        let made: Vec<PathBuf> = run
+            .report
+            .entries
+            .iter()
+            .filter(|e| matches!(e.action, SyncAction::Created | SyncAction::Adopted))
+            .map(|e| e.path.clone())
             .collect();
-        git_exclude(root, &repo_targets)?;
+        if let Err(e) = update_exclude(root, &made) {
+            run.push(&exclude_path(root), None, SyncAction::Error, e.to_string());
+        }
     }
-    Ok(report)
+    run.report
 }
 
-/// Create `target` as a symlink to `source`, replacing a dangling symlink
-/// or absent target. Non-unix platforms cannot link: the caller counts
-/// those entries as skipped.
-fn make_link(source: &Path, target: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
+struct Run<'a> {
+    store: &'a Store,
+    opts: SyncOptions,
+    report: SyncReport,
+    /// Stale links already removed, or that a dry run would have removed.
+    gone: BTreeSet<PathBuf>,
+}
+
+impl Run<'_> {
+    fn push(
+        &mut self,
+        path: &Path,
+        target: Option<&Path>,
+        action: SyncAction,
+        detail: impl Into<String>,
+    ) {
+        self.report.entries.push(SyncEntry {
+            path: path.to_path_buf(),
+            target: target.map(Path::to_path_buf),
+            action,
+            detail: detail.into(),
+        });
+    }
+
+    fn instructions(&mut self, root: &Path, repo: &Path) {
+        let names = [root.join("CLAUDE.md"), root.join("AGENTS.md")];
+        for path in &names {
+            self.sweep_link(path);
+        }
+        let [claude, agents] = &names;
+        let stored = repo.join("instructions.md");
+        let is_real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        let Some(mut canonical) = [agents, claude, &stored]
+            .into_iter()
+            .find(|p| is_real(p))
+            .cloned()
+        else {
+            return;
+        };
+        if self.opts.adopt && canonical == *claude && self.adopt(claude, &stored) {
+            canonical = stored;
+        }
+        for path in &names {
+            self.link(path, &canonical);
+        }
+    }
+
+    /// Make every skill in `found` (store first, then by preference) visible
+    /// in `targets`.
+    fn skills(&mut self, found: &[PathBuf], targets: &[&PathBuf]) {
+        for dir in found {
+            for path in read_dir_sorted(dir) {
+                self.sweep_link(&path);
+            }
+        }
+        let names: BTreeSet<String> = found.iter().flat_map(|d| skill_names(d)).collect();
+        for name in names {
+            let copies: Vec<PathBuf> = found
+                .iter()
+                .map(|d| d.join(&name))
+                .filter(|p| is_skill(p))
+                .collect();
+            let real = copies.iter().find(|p| !p.is_symlink());
+            let Some(mut canonical) = real.or(copies.first()).cloned() else {
+                continue;
+            };
+            let stored = found[0].join(&name);
+            if self.opts.adopt
+                && real.is_some()
+                && canonical != stored
+                && self.adopt(&canonical, &stored)
+            {
+                canonical = stored;
+            }
+            for dir in targets {
+                self.link(&dir.join(&name), &canonical);
+            }
+        }
+    }
+
+    /// Claude Code keeps one memory folder per repository, named after its
+    /// main checkout.
+    fn memory(&mut self, root: &Path, repo: &Path, claude: &Path) {
+        let common = git_common_dir(root);
+        let main = match common.parent() {
+            Some(dir) if common.ends_with(".git") => dir.to_path_buf(),
+            _ => root.to_path_buf(),
+        };
+        let native = claude
+            .join("projects")
+            .join(project_slug(&main))
+            .join("memory");
+        self.sweep_link(&native);
+        let stored = repo.join(StoreDir::Memory.name());
+        if !is_empty(&stored) {
+            if claude.is_dir() {
+                self.link(&native, &stored);
+            }
+        } else if self.opts.adopt && !native.is_symlink() && !is_empty(&native) {
+            self.adopt(&native, &stored);
+        }
+    }
+
+    /// Remove `path` if it is a dangling link into an everycode store, and
+    /// report any other dangling link.
+    fn sweep_link(&mut self, path: &Path) {
+        let Ok(dest) = fs::read_link(path) else {
+            return;
+        };
+        let dangling = fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if !dangling || self.gone.contains(path) {
+            return;
+        }
+        if !dest.components().any(|c| c.as_os_str() == STORE_DIR_NAME) {
+            let detail = "dangling link that everycode did not make";
+            return self.push(path, Some(&dest), SyncAction::Conflict, detail);
+        }
+        if !self.opts.dry_run
+            && let Err(e) = fs::remove_file(path)
         {
-            fs::create_dir_all(parent)?;
+            return self.push(path, Some(&dest), SyncAction::Error, e.to_string());
         }
-        match fs::symlink_metadata(target) {
-            Ok(m) if m.file_type().is_symlink() => fs::remove_file(target)?,
-            Ok(m) if m.is_dir() => fs::remove_dir_all(target)?,
-            Ok(_) => fs::remove_file(target)?,
-            Err(_) => {}
+        self.gone.insert(path.to_path_buf());
+        self.push(
+            path,
+            Some(&dest),
+            SyncAction::StaleRemoved,
+            "its target does not exist",
+        );
+        // Folders an earlier version made only to hold the link.
+        if let (Some(root), false) = (&self.store.repo_root, self.opts.dry_run) {
+            path.ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != root && dir.starts_with(root))
+                .all(|dir| fs::remove_dir(dir).is_ok());
         }
-        std::os::unix::fs::symlink(source, target)
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (source, target);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "symlinks need unix",
-        ))
+
+    /// Make `path` a link to `source` if nothing else is there.
+    fn link(&mut self, path: &Path, source: &Path) {
+        let adopted = |e: &SyncEntry| e.action == SyncAction::Adopted && e.path == path;
+        if path == source || self.report.entries.iter().any(adopted) {
+            return;
+        }
+        if let (Ok(a), Ok(b)) = (fs::canonicalize(path), fs::canonicalize(source))
+            && a == b
+        {
+            return self.push(path, Some(source), SyncAction::Ok, "");
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !self.gone.contains(path)
+        {
+            if meta.is_symlink() {
+                // A dangling one was reported by the sweep.
+                if let (Ok(dest), true) = (fs::read_link(path), path.exists()) {
+                    self.push(path, Some(&dest), SyncAction::Conflict, "links elsewhere");
+                }
+                return;
+            }
+            if !(meta.is_dir() && source.is_dir() && is_empty(path)) {
+                return self.push(path, None, SyncAction::Kept, "has its own copy");
+            }
+            if !self.opts.dry_run
+                && let Err(e) = fs::remove_dir(path)
+            {
+                return self.push(path, Some(source), SyncAction::Error, e.to_string());
+            }
+        }
+        let made = if self.opts.dry_run {
+            Ok(())
+        } else {
+            self.symlink(source, path)
+        };
+        match made {
+            Ok(()) => self.push(path, Some(source), SyncAction::Created, ""),
+            Err(e) => self.push(path, Some(source), SyncAction::Error, e.to_string()),
+        }
+    }
+
+    /// Links inside the repo are relative, so they survive moving it.
+    fn symlink(&self, source: &Path, path: &Path) -> io::Result<()> {
+        fs::metadata(source)?;
+        let parent = path.parent().unwrap_or(Path::new("/"));
+        fs::create_dir_all(parent)?;
+        let inside = |p: &Path| {
+            self.store
+                .repo_root
+                .as_ref()
+                .is_some_and(|r| p.starts_with(r))
+        };
+        let (Some(dir), Some(name)) = (source.parent(), source.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if inside(source) && inside(path) {
+            // Real folders: `..` is resolved physically.
+            let to = fs::canonicalize(dir)?.join(name);
+            make_symlink(&relative(&fs::canonicalize(parent)?, &to), path)
+        } else {
+            make_symlink(source, path)
+        }
+    }
+
+    /// Move `from` into the store at `to` and link back. Returns whether `to`
+    /// now holds the content.
+    fn adopt(&mut self, from: &Path, to: &Path) -> bool {
+        if !is_empty(to) {
+            self.push(from, None, SyncAction::Kept, "the store has its own copy");
+            return false;
+        }
+        let done = if self.opts.dry_run {
+            Ok(())
+        } else {
+            self.move_into_store(from, to)
+        };
+        match done {
+            Ok(()) => self.push(from, Some(to), SyncAction::Adopted, "moved into the store"),
+            Err(e) => self.push(from, Some(to), SyncAction::Error, e.to_string()),
+        }
+        self.report
+            .entries
+            .last()
+            .is_some_and(|e| e.action == SyncAction::Adopted)
+    }
+
+    /// At every step the content is whole in `from`, its `old` name, or `to`.
+    fn move_into_store(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let staged = sibling(to, "new");
+        let old = sibling(from, "old");
+        fs::create_dir_all(to.parent().unwrap_or(Path::new("/")))?;
+        remove_any(&staged)?;
+        if fs::symlink_metadata(&old).is_ok() {
+            return Err(io::Error::other(format!(
+                "{} is left from an interrupted move; check it and remove it",
+                old.display()
+            )));
+        }
+        let copied = copy_any(from, &staged)
+            .and_then(|()| check_links(from, &staged))
+            // Replaces an empty placeholder, nothing else.
+            .and_then(|()| fs::rename(&staged, to));
+        if let Err(e) = copied {
+            let _ = remove_any(&staged);
+            return Err(e);
+        }
+        fs::rename(from, &old)
+            .and_then(|()| {
+                self.symlink(to, from).inspect_err(|_| {
+                    let _ = fs::rename(&old, from);
+                })
+            })
+            .inspect_err(|_| {
+                let _ = remove_any(to);
+            })?;
+        remove_any(&old)
     }
 }
 
-/// Move (rename, falling back to copy) `target` into `source`, then link
-/// `target -> source`. Returns `Ok(false)` without touching anything when
-/// the source is already occupied by real content.
-fn adopt_into(source: &Path, target: &Path) -> io::Result<bool> {
-    if let Ok(sm) = fs::symlink_metadata(source) {
-        let placeholder = (sm.is_dir() && is_empty_dir(source)) || (sm.is_file() && sm.len() == 0);
-        if !placeholder {
-            return Ok(false);
-        }
-        if sm.is_dir() {
-            fs::remove_dir(source)?;
-        } else {
-            fs::remove_file(source)?;
-        }
+/// `.name.everycode-tag` beside `path`: hidden, so never taken for a skill.
+fn sibling(path: &Path, tag: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.everycode-{tag}"))
+}
+
+fn remove_any(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => Ok(()),
     }
-    if let Some(parent) = source.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::rename(target, source).is_err() {
-        copy_any(target, source)?;
-        if target.is_dir() {
-            fs::remove_dir_all(target)?;
-        } else {
-            fs::remove_file(target)?;
-        }
-    }
-    make_link(source, target)?;
-    Ok(true)
 }
 
 fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
-    if from.is_dir() {
-        fs::create_dir_all(to)?;
+    let kind = fs::symlink_metadata(from)?.file_type();
+    if kind.is_symlink() {
+        make_symlink(&fs::read_link(from)?, to)
+    } else if kind.is_dir() {
+        fs::create_dir(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             copy_any(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
-    } else {
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
+    } else if kind.is_file() {
         fs::copy(from, to)?;
-        Ok(())
+        fs::File::open(to)?.sync_all()
+    } else {
+        let what = format!("{} is not a file or folder", from.display());
+        Err(io::Error::other(what))
     }
+}
+
+/// Refuse a move that would break a relative link inside the folder.
+fn check_links(from: &Path, copy: &Path) -> io::Result<()> {
+    if copy.is_symlink() {
+        if from.exists() && !copy.exists() {
+            let what = format!("{} is a link that moving would break", from.display());
+            return Err(io::Error::other(what));
+        }
+    } else if copy.is_dir() {
+        for entry in fs::read_dir(copy)? {
+            let entry = entry?;
+            check_links(&from.join(entry.file_name()), &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_symlink(to: &Path, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(to, path)
+}
+
+#[cfg(not(unix))]
+fn make_symlink(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "links need a Unix system",
+    ))
+}
+
+/// `to` as seen from the folder `from` (both absolute).
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let shared = from
+        .components()
+        .zip(to.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    from.components()
+        .skip(shared)
+        .map(|_| std::path::Component::ParentDir)
+        .chain(to.components().skip(shared))
+        .collect()
+}
+
+/// Missing, a folder without entries, or a file without content.
+fn is_empty(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => fs::read_dir(path).is_ok_and(|mut d| d.next().is_none()),
+        Ok(m) => m.len() == 0,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn is_skill(dir: &Path) -> bool {
+    dir.join("SKILL.md").is_file()
+}
+
+/// Folders with a `SKILL.md`; hidden ones (`.system`, `.trash`) are the
+/// harness's own.
+pub(crate) fn skill_names(dir: &Path) -> Vec<String> {
+    read_dir_sorted(dir)
+        .iter()
+        .filter(|p| is_skill(p))
+        .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+        .filter(|name| !name.starts_with('.'))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -401,329 +501,602 @@ fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
 const EXCLUDE_HEADER: &str = "# everycode-managed";
 const EXCLUDE_FOOTER: &str = "# end everycode-managed";
 
-/// Maintain the `# everycode-managed` block in `.git/info/exclude` listing
-/// the given repo-relative target paths. Idempotent; lines outside the
-/// block are preserved verbatim. Replaces any previous managed block.
-pub fn git_exclude(repo_root: &Path, targets: &[PathBuf]) -> io::Result<()> {
-    let exclude = exclude_path(repo_root);
-    if let Some(parent) = exclude.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
+/// The git directory shared by all checkouts of a repository: `.git` itself,
+/// the module folder of a submodule, or the main `.git` of a linked worktree.
+fn git_common_dir(root: &Path) -> PathBuf {
+    let dot_git = root.join(".git");
+    let Ok(text) = fs::read_to_string(&dot_git) else {
+        return dot_git;
+    };
+    let git_dir = root.join(text.trim().trim_start_matches("gitdir:").trim());
+    let common = match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(rel) => git_dir.join(rel.trim()),
+        Err(_) => git_dir,
+    };
+    fs::canonicalize(&common).unwrap_or(common)
+}
 
-    let mut kept: Vec<&str> = Vec::new();
-    let mut in_block = false;
-    for line in existing.lines() {
-        if line.trim() == EXCLUDE_HEADER {
-            in_block = true;
-            continue;
-        }
-        if line.trim() == EXCLUDE_FOOTER {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            kept.push(line);
-        }
-    }
-    while matches!(kept.last(), Some(l) if l.is_empty()) {
-        kept.pop();
+fn exclude_path(root: &Path) -> PathBuf {
+    git_common_dir(root).join("info/exclude")
+}
+
+/// Every checkout that shares `root`'s exclude file.
+fn checkouts(root: &Path) -> Vec<PathBuf> {
+    let common = git_common_dir(root);
+    let linked = read_dir_sorted(&common.join("worktrees"))
+        .into_iter()
+        .filter_map(|dir| fs::read_to_string(dir.join("gitdir")).ok())
+        .filter_map(|text| Path::new(text.trim()).parent().map(Path::to_path_buf));
+    let main = common.parent().filter(|_| common.ends_with(".git"));
+    [root.to_path_buf()]
+        .into_iter()
+        .chain(main.map(Path::to_path_buf))
+        .chain(linked)
+        .collect()
+}
+
+/// Bring everycode's block in the exclude file up to date: the links just
+/// made, those listed before that some checkout still has, and the scratch
+/// folder where there is a store. Lines outside the block stay as they are.
+pub(crate) fn update_exclude(root: &Path, made: &[PathBuf]) -> io::Result<()> {
+    let path = exclude_path(root);
+    let text = match fs::read_to_string(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        read => read?,
+    };
+    let (mut kept, listed) = split_block(&text);
+    let checkouts = checkouts(root);
+
+    let mut entries: BTreeSet<String> = made
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok())
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .collect();
+    entries.extend(
+        listed
+            .iter()
+            .map(|line| unescape(line.trim_start_matches('/')))
+            .filter(|rel| checkouts.iter().any(|c| c.join(rel).is_symlink())),
+    );
+    if checkouts.iter().any(|c| c.join(STORE_DIR_NAME).is_dir()) {
+        entries.insert(format!("{STORE_DIR_NAME}/{}", StoreDir::Scratch.name()));
     }
 
-    let mut rels: Vec<String> = Vec::new();
-    for t in targets {
-        let rel = t.strip_prefix(repo_root).unwrap_or(t);
-        let s = rel.to_string_lossy().replace('\\', "/");
-        if !s.is_empty() && s != "." && !rels.contains(&s) {
-            rels.push(s);
+    if !entries.is_empty() {
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(EXCLUDE_HEADER);
+        for rel in &entries {
+            kept.push_str("\n/");
+            kept.push_str(&escape(rel));
+        }
+        kept.push('\n');
+        kept.push_str(EXCLUDE_FOOTER);
+        kept.push('\n');
+    }
+    if kept.trim_end() == text.trim_end() {
+        return Ok(());
+    }
+    write_atomic(&path, &kept)
+}
+
+/// The user's lines, and the entries of everycode's block. A header without
+/// a footer lists nothing, so no line of the user's is lost.
+fn split_block(text: &str) -> (String, Vec<&str>) {
+    let mut kept = Vec::new();
+    let mut listed = Vec::new();
+    let mut open: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        match (line.trim(), &mut open) {
+            (EXCLUDE_HEADER, _) => kept.extend(open.replace(Vec::new()).into_iter().flatten()),
+            (EXCLUDE_FOOTER, _) => listed.extend(open.take().into_iter().flatten()),
+            (_, Some(block)) => block.push(line),
+            (_, None) => kept.push(line),
         }
     }
+    kept.extend(open.into_iter().flatten());
+    let mut kept = kept.join("\n").trim_end().to_owned();
+    if !kept.is_empty() {
+        kept.push('\n');
+    }
+    (kept, listed)
+}
 
+fn escape(rel: &str) -> String {
     let mut out = String::new();
-    for line in &kept {
-        out.push_str(line);
-        out.push('\n');
-    }
-    if !rels.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
+    for c in rel.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ' ') {
+            out.push('\\');
         }
-        out.push_str(EXCLUDE_HEADER);
-        out.push('\n');
-        for rel in &rels {
-            out.push_str(rel);
-            out.push('\n');
-        }
-        out.push_str(EXCLUDE_FOOTER);
-        out.push('\n');
+        out.push(c);
     }
-    fs::write(&exclude, out)
+    out
 }
 
-/// `<repo>/.git/info/exclude`, honoring `gitdir:` files for worktrees.
-fn exclude_path(repo_root: &Path) -> PathBuf {
-    let dot_git = repo_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(text) = fs::read_to_string(&dot_git)
-        && let Some(dir) = text.trim().strip_prefix("gitdir:")
-    {
-        let dir = PathBuf::from(dir.trim());
-        let base = if dir.is_absolute() {
-            dir
-        } else {
-            repo_root.join(dir)
-        };
-        return base.join("info").join("exclude");
+fn unescape(pattern: &str) -> String {
+    let mut chars = pattern.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
     }
-    dot_git.join("info").join("exclude")
+    out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use super::SyncAction::*;
     use super::*;
-    use std::os::unix::fs::symlink;
+    use crate::test_support::{git, temp_dir, tree, write};
 
-    struct Fixture {
-        home: PathBuf,
-        repo: PathBuf,
-        store: Store,
+    /// Paths start with `home/` or `repo/`. A setup text of `-> x` makes a
+    /// link, and a path ending in `/` a folder. `@` stands for the test's root.
+    struct Case {
+        name: &'static str,
+        setup: &'static [(&'static str, &'static str)],
+        adopt: bool,
+        report: &'static [(&'static str, SyncAction)],
+        /// Links and files that must exist afterwards.
+        after: &'static [(&'static str, &'static str)],
+        gone: &'static [&'static str],
     }
 
-    impl Fixture {
-        fn new(tag: &str) -> Fixture {
-            let root = crate::test_support::temp_dir(tag);
-            let home = root.join("home");
-            let repo = root.join("repo");
-            fs::create_dir_all(repo.join(".git")).unwrap();
-            fs::create_dir_all(&home).unwrap();
-            let store = Store::resolve(&home, &repo);
-            store.ensure().unwrap();
-            Fixture { home, repo, store }
+    const CASE: Case = Case {
+        name: "",
+        setup: &[],
+        adopt: false,
+        report: &[],
+        after: &[],
+        gone: &[],
+    };
+
+    const CASES: &[Case] = &[
+        Case {
+            name: "a fresh repo and home stay untouched",
+            setup: &[("repo/src/", ""), ("home/.claude/", "")],
+            ..CASE
+        },
+        Case {
+            name: "AGENTS.md is canonical",
+            setup: &[("repo/AGENTS.md", "rules")],
+            report: &[("repo/CLAUDE.md", Created)],
+            after: &[("repo/CLAUDE.md", "-> AGENTS.md")],
+            gone: &["repo/.everycode/", "repo/.opencode/"],
+            ..CASE
+        },
+        Case {
+            name: "a lone CLAUDE.md is canonical",
+            setup: &[("repo/CLAUDE.md", "rules")],
+            report: &[("repo/AGENTS.md", Created)],
+            after: &[("repo/AGENTS.md", "-> CLAUDE.md")],
+            ..CASE
+        },
+        Case {
+            name: "stored instructions reach both names",
+            setup: &[("repo/.everycode/instructions.md", "rules")],
+            report: &[("repo/CLAUDE.md", Created), ("repo/AGENTS.md", Created)],
+            after: &[
+                ("repo/CLAUDE.md", "-> .everycode/instructions.md"),
+                ("repo/AGENTS.md", "-> .everycode/instructions.md"),
+            ],
+            ..CASE
+        },
+        Case {
+            name: "two real instruction files are both kept",
+            setup: &[("repo/AGENTS.md", "a"), ("repo/CLAUDE.md", "c")],
+            report: &[("repo/CLAUDE.md", Kept)],
+            after: &[("repo/AGENTS.md", "a"), ("repo/CLAUDE.md", "c")],
+            ..CASE
+        },
+        Case {
+            name: "links of an earlier version are cleaned up",
+            setup: &[
+                ("repo/AGENTS.md", "-> @/repo/.everycode/instructions.md"),
+                ("repo/CLAUDE.md", "-> @/repo/.everycode/instructions.md"),
+                (
+                    "repo/.opencode/instructions.md",
+                    "-> @/repo/.everycode/instructions.md",
+                ),
+                (
+                    "home/.claude/skills/.trash",
+                    "-> @/home/.everycode/skills/.trash",
+                ),
+                (
+                    "home/.agents/skills/gone",
+                    "-> @/home/.everycode/skills/gone",
+                ),
+                ("home/.codex/skills/.system/SKILL.md", "own"),
+            ],
+            report: &[
+                ("repo/.opencode/instructions.md", StaleRemoved),
+                ("repo/CLAUDE.md", StaleRemoved),
+                ("repo/AGENTS.md", StaleRemoved),
+                ("home/.claude/skills/.trash", StaleRemoved),
+                ("home/.agents/skills/gone", StaleRemoved),
+            ],
+            after: &[("home/.codex/skills/.system/SKILL.md", "own")],
+            gone: &[
+                "repo/AGENTS.md",
+                "repo/CLAUDE.md",
+                "repo/.opencode/",
+                "home/.claude/skills/.trash",
+                "home/.agents/skills/gone",
+            ],
+            ..CASE
+        },
+        Case {
+            name: "a stale link is replaced when there is content now",
+            setup: &[
+                ("repo/AGENTS.md", "rules"),
+                ("repo/CLAUDE.md", "-> @/repo/.everycode/instructions.md"),
+            ],
+            report: &[
+                ("repo/CLAUDE.md", StaleRemoved),
+                ("repo/CLAUDE.md", Created),
+            ],
+            after: &[("repo/CLAUDE.md", "-> AGENTS.md")],
+            ..CASE
+        },
+        Case {
+            name: "other people's links are reported and left",
+            setup: &[
+                ("repo/AGENTS.md", "rules"),
+                ("repo/CLAUDE.md", "-> docs/missing.md"),
+                ("home/elsewhere/x/SKILL.md", "theirs"),
+                ("home/.claude/skills/x/SKILL.md", "mine"),
+                ("home/.agents/skills/x", "-> @/home/elsewhere/x"),
+            ],
+            report: &[
+                ("repo/CLAUDE.md", Conflict),
+                ("home/.agents/skills/x", Conflict),
+            ],
+            after: &[
+                ("repo/CLAUDE.md", "-> docs/missing.md"),
+                ("home/.agents/skills/x", "-> @/home/elsewhere/x"),
+            ],
+            ..CASE
+        },
+        Case {
+            name: "skills are linked from where they live",
+            setup: &[
+                ("home/.claude/skills/a/SKILL.md", "a"),
+                ("home/.claude/skills/not-a-skill/readme", ""),
+                ("home/.claude/skills/.hidden/SKILL.md", ""),
+                ("home/.codex/skills/b/SKILL.md", "b"),
+                ("home/.agents/skills/c/SKILL.md", "one"),
+                ("home/.claude/skills/c/SKILL.md", "two"),
+                ("repo/.opencode/skill/d/SKILL.md", "d"),
+            ],
+            report: &[
+                ("repo/.claude/skills/d", Created),
+                ("repo/.agents/skills/d", Created),
+                ("home/.agents/skills/a", Created),
+                ("home/.claude/skills/b", Created),
+                ("home/.agents/skills/b", Created),
+                ("home/.agents/skills/c", Kept),
+            ],
+            after: &[
+                ("repo/.claude/skills/d", "-> ../../.opencode/skill/d"),
+                ("home/.agents/skills/a", "-> @/home/.claude/skills/a"),
+                ("home/.claude/skills/b", "-> @/home/.codex/skills/b"),
+                ("home/.agents/skills/c/SKILL.md", "one"),
+            ],
+            gone: &[
+                "repo/.everycode/",
+                "home/.everycode/",
+                "home/.codex/skills/a",
+            ],
+            ..CASE
+        },
+        Case {
+            name: "a skills folder shared by a link needs nothing",
+            setup: &[
+                ("repo/.agents/skills/a/SKILL.md", "a"),
+                ("repo/.claude/skills", "-> ../.agents/skills"),
+            ],
+            report: &[("repo/.agents/skills/a", Ok)],
+            ..CASE
+        },
+        Case {
+            name: "no Claude folder is made for someone without Claude Code",
+            setup: &[("home/.everycode/skills/a/SKILL.md", "a")],
+            report: &[("home/.agents/skills/a", Created)],
+            gone: &["home/.claude/"],
+            ..CASE
+        },
+        Case {
+            name: "stored memory replaces an empty native folder",
+            setup: &[
+                ("repo/.everycode/memory/m.md", "m"),
+                ("home/.claude/projects/@slug/memory/", ""),
+            ],
+            report: &[("home/.claude/projects/@slug/memory", Created)],
+            after: &[(
+                "home/.claude/projects/@slug/memory",
+                "-> @/repo/.everycode/memory",
+            )],
+            ..CASE
+        },
+        Case {
+            name: "an empty store does not touch native memory",
+            setup: &[
+                ("repo/.everycode/memory/", ""),
+                ("home/.claude/projects/@slug/memory/m.md", "m"),
+            ],
+            after: &[("home/.claude/projects/@slug/memory/m.md", "m")],
+            ..CASE
+        },
+        Case {
+            name: "adopting moves content into the store",
+            adopt: true,
+            setup: &[
+                ("repo/CLAUDE.md", "rules"),
+                ("repo/.claude/skills/a/SKILL.md", "a"),
+                ("repo/.claude/skills/a/run", "-> SKILL.md"),
+                ("home/.claude/projects/@slug/memory/m.md", "m"),
+                ("home/.codex/skills/b/SKILL.md", "b"),
+            ],
+            report: &[
+                ("repo/CLAUDE.md", Adopted),
+                ("repo/AGENTS.md", Created),
+                ("repo/.claude/skills/a", Adopted),
+                ("repo/.agents/skills/a", Created),
+                ("home/.claude/projects/@slug/memory", Adopted),
+                ("home/.codex/skills/b", Adopted),
+                ("home/.claude/skills/b", Created),
+                ("home/.agents/skills/b", Created),
+            ],
+            after: &[
+                ("repo/.everycode/instructions.md", "rules"),
+                ("repo/CLAUDE.md", "-> .everycode/instructions.md"),
+                ("repo/AGENTS.md", "-> .everycode/instructions.md"),
+                ("repo/.everycode/skills/a/SKILL.md", "a"),
+                ("repo/.everycode/skills/a/run", "-> SKILL.md"),
+                ("repo/.claude/skills/a", "-> ../../.everycode/skills/a"),
+                ("repo/.agents/skills/a", "-> ../../.everycode/skills/a"),
+                ("repo/.everycode/memory/m.md", "m"),
+                ("home/.codex/skills/b", "-> @/home/.everycode/skills/b"),
+            ],
+            ..CASE
+        },
+        Case {
+            name: "adopting never overwrites the store or breaks a link",
+            adopt: true,
+            setup: &[
+                ("home/.everycode/skills/a/SKILL.md", "stored"),
+                ("home/.claude/skills/a/SKILL.md", "own"),
+                ("home/.agents/skills/b/SKILL.md", "b"),
+                ("home/.agents/skills/b/up", "-> ../../notes"),
+                ("home/.agents/notes", "n"),
+            ],
+            report: &[
+                ("home/.claude/skills/a", Kept),
+                ("home/.agents/skills/a", Created),
+                ("home/.agents/skills/b", Error),
+                ("home/.claude/skills/b", Created),
+            ],
+            after: &[
+                ("home/.everycode/skills/a/SKILL.md", "stored"),
+                ("home/.claude/skills/a/SKILL.md", "own"),
+                ("home/.agents/skills/b/SKILL.md", "b"),
+            ],
+            gone: &[
+                "home/.everycode/skills/b/",
+                "home/.everycode/skills/.b.everycode-new/",
+            ],
+        },
+    ];
+
+    #[test]
+    fn sync_rules() {
+        for case in CASES {
+            let root = temp_dir("sync");
+            let slug = project_slug(&root.join("repo"));
+            let fill = |s: &str| {
+                s.replace("@slug", &slug)
+                    .replace('@', &root.display().to_string())
+            };
+            fs::create_dir_all(root.join("repo/.git")).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            for (path, text) in case.setup {
+                let path = root.join(fill(path));
+                if let Some(to) = text.strip_prefix("-> ") {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    make_symlink(Path::new(&fill(to)), &path).unwrap();
+                } else if path.to_string_lossy().ends_with('/') {
+                    fs::create_dir_all(path).unwrap();
+                } else {
+                    write(&path, text);
+                }
+            }
+            let store = Store::resolve(&root.join("home"), &root.join("repo"));
+            let opts = SyncOptions {
+                adopt: case.adopt,
+                dry_run: false,
+            };
+            let actions = |report: &SyncReport| {
+                let mut list: Vec<(PathBuf, String)> = report
+                    .entries
+                    .iter()
+                    .map(|e| (e.path.clone(), format!("{:?}", e.action)))
+                    .collect();
+                list.sort();
+                list
+            };
+
+            let before = tree(&root);
+            let dry = sync(
+                &store,
+                SyncOptions {
+                    dry_run: true,
+                    ..opts
+                },
+            );
+            assert_eq!(tree(&root), before, "{}: a dry run wrote", case.name);
+
+            let report = sync(&store, opts);
+            let mut expected: Vec<(PathBuf, String)> = case
+                .report
+                .iter()
+                .map(|(p, a)| (root.join(fill(p)), format!("{a:?}")))
+                .collect();
+            expected.sort();
+            assert_eq!(actions(&report), expected, "{}: {report:#?}", case.name);
+            if report.count(Error) == 0 {
+                assert_eq!(actions(&dry), expected, "{}: dry run", case.name);
+            }
+
+            let after = tree(&root);
+            for (path, text) in case.after {
+                assert_eq!(
+                    after.get(&fill(path)),
+                    Some(&fill(text)),
+                    "{}: {path}",
+                    case.name
+                );
+            }
+            for path in case.gone {
+                assert_eq!(after.get(*path), None, "{}: {path}", case.name);
+            }
+            if case.report.is_empty() {
+                assert!(
+                    !root.join("repo/.git/info").exists() || root.join("repo/.everycode").exists()
+                );
+            }
+
+            let again = sync(&store, opts);
+            let settled = [Created, StaleRemoved, Adopted];
+            assert!(
+                settled.iter().all(|a| again.count(*a) == 0),
+                "{}: not settled: {again:#?}",
+                case.name
+            );
+            assert_eq!(tree(&root), after, "{}: second run wrote", case.name);
         }
-
-        fn plan_for(&self, target: &Path) -> LinkPlan {
-            plan_links(&self.store)
-                .into_iter()
-                .find(|p| p.target == target)
-                .unwrap_or_else(|| panic!("no plan for {}", target.display()))
-        }
-
-        fn canonical_instructions(&self) -> PathBuf {
-            self.store.repo.clone().unwrap().join("instructions.md")
-        }
     }
 
     #[test]
-    fn create_then_ok_then_broken() {
-        let fx = Fixture::new("links-create");
-        let claude_md = fx.repo.join("CLAUDE.md");
-
-        let plan = fx.plan_for(&claude_md);
-        assert_eq!(plan.action, LinkAction::Create);
-        assert_eq!(plan.category, "instructions");
-
-        let report = apply_links(&fx.store, &[plan], false).unwrap();
-        assert_eq!(report.created, 1);
+    fn a_move_cut_off_halfway_loses_nothing() {
+        let home = temp_dir("cut-off");
+        let store = Store::resolve(&home, &home);
+        let adopt = SyncOptions {
+            adopt: true,
+            ..SyncOptions::default()
+        };
+        // Stopped after the original was set aside, before the link was made.
+        write(&home.join(".everycode/skills/a/SKILL.md"), "a");
+        write(&home.join(".agents/skills/.a.everycode-old/SKILL.md"), "a");
+        assert_eq!(sync(&store, adopt).count(SyncAction::Created), 1);
         assert_eq!(
-            fs::read_link(&claude_md).unwrap(),
-            fx.canonical_instructions()
+            fs::read_to_string(home.join(".agents/skills/a/SKILL.md")).unwrap(),
+            "a"
+        );
+        assert!(
+            home.join(".agents/skills/.a.everycode-old/SKILL.md")
+                .exists()
         );
 
-        // Re-planning a healthy projection is Ok (source file now exists
-        // via ensure? instructions.md is absent, so it is Broken—create it).
-        fs::write(fx.canonical_instructions(), "rules\n").unwrap();
-        assert_eq!(fx.plan_for(&claude_md).action, LinkAction::Ok);
-
-        // Dangling symlink elsewhere is Broken and gets replaced.
-        let agents = fx.repo.join("AGENTS.md");
-        let _ = fs::remove_file(&agents);
-        symlink("/nonexistent/elsewhere", &agents).unwrap();
-        assert_eq!(fx.plan_for(&agents).action, LinkAction::Broken);
-        let report = apply_links(&fx.store, &plan_links(&fx.store), false).unwrap();
-        assert!(report.fixed_broken >= 1, "{report:?}");
-        assert_eq!(fs::read_link(&agents).unwrap(), fx.canonical_instructions());
-    }
-
-    #[test]
-    fn conflict_is_never_overwritten() {
-        let fx = Fixture::new("links-conflict");
-        fs::write(fx.canonical_instructions(), "canonical\n").unwrap();
-        let claude_md = fx.repo.join("CLAUDE.md");
-        fs::write(&claude_md, "hand edited\n").unwrap();
-
-        let plan = fx.plan_for(&claude_md);
-        assert_eq!(plan.action, LinkAction::Conflict);
-
-        let report = apply_links(&fx.store, &[plan], true).unwrap();
-        assert_eq!(report.skipped_conflict, 1);
-        assert_eq!(report.adopted, 0);
-        assert_eq!(fs::read_to_string(&claude_md).unwrap(), "hand edited\n");
+        // The leftover blocks another move of the same skill, and says so.
+        fs::remove_file(home.join(".agents/skills/a")).unwrap();
+        fs::remove_dir_all(home.join(".everycode")).unwrap();
+        write(&home.join(".agents/skills/a/SKILL.md"), "newer");
+        let report = sync(&store, adopt);
+        assert_eq!(report.count(SyncAction::Error), 1);
+        assert!(report.entries[0].detail.contains(".a.everycode-old"));
         assert_eq!(
-            fs::read_to_string(fx.canonical_instructions()).unwrap(),
-            "canonical\n"
+            fs::read_to_string(home.join(".agents/skills/a/SKILL.md")).unwrap(),
+            "newer"
         );
     }
 
     #[test]
-    fn adopt_moves_real_claude_md_into_canonical() {
-        let fx = Fixture::new("links-adopt-claude");
-        // No AGENTS.md, no canonical instructions: real CLAUDE.md is adoptable.
-        let claude_md = fx.repo.join("CLAUDE.md");
-        fs::write(&claude_md, "my project rules\n").unwrap();
-
-        let plan = fx.plan_for(&claude_md);
-        assert_eq!(plan.action, LinkAction::Adopt);
-        assert_eq!(plan.source, fx.canonical_instructions());
-
-        // Without --adopt nothing moves.
-        let report = apply_links(&fx.store, std::slice::from_ref(&plan), false).unwrap();
-        assert_eq!(report.adopted, 0);
-        assert_eq!(
-            fs::read_to_string(&claude_md).unwrap(),
-            "my project rules\n"
-        );
-        assert!(!fx.canonical_instructions().exists());
-
-        let report = apply_links(&fx.store, &plan_links(&fx.store), true).unwrap();
-        assert_eq!(report.adopted, 1);
-        assert_eq!(
-            fs::read_to_string(fx.canonical_instructions()).unwrap(),
-            "my project rules\n"
-        );
-        assert_eq!(
-            fs::read_link(&claude_md).unwrap(),
-            fx.canonical_instructions()
-        );
-        // AGENTS.md now projects to the same canonical file.
-        assert_eq!(
-            fs::read_link(fx.repo.join("AGENTS.md")).unwrap(),
-            fx.canonical_instructions()
-        );
-    }
-
-    #[test]
-    fn agents_md_is_canonical_when_present() {
-        let fx = Fixture::new("links-agents-canonical");
-        let agents = fx.repo.join("AGENTS.md");
-        fs::write(&agents, "agents rules\n").unwrap();
-
-        let plans = plan_links(&fx.store);
-        // No plan targets the source itself…
-        assert!(!plans.iter().any(|p| p.target == agents));
-        // …and CLAUDE.md projects onto AGENTS.md.
-        let plan = fx.plan_for(&fx.repo.join("CLAUDE.md"));
-        assert_eq!(plan.source, agents);
-        assert_eq!(plan.action, LinkAction::Create);
-
-        let report = apply_links(&fx.store, &[plan], false).unwrap();
-        assert_eq!(report.created, 1);
-        assert_eq!(fs::read_link(fx.repo.join("CLAUDE.md")).unwrap(), agents);
-        assert_eq!(
-            fs::read_to_string(fx.repo.join("CLAUDE.md")).unwrap(),
-            "agents rules\n"
-        );
-    }
-
-    #[test]
-    fn adopt_repo_skill_from_claude_dir() {
-        let fx = Fixture::new("links-adopt-skill");
-        let skill = fx.repo.join(".claude/skills/demo");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), "# demo\n").unwrap();
-
-        let plan = fx.plan_for(&skill);
-        assert_eq!(plan.action, LinkAction::Adopt);
-        assert_eq!(plan.category, "repo-skills");
-        assert_eq!(
-            plan.source,
-            fx.store.repo.clone().unwrap().join("skills/demo")
-        );
-
-        apply_links(&fx.store, &plan_links(&fx.store), true).unwrap();
-        let canonical = fx.store.repo.clone().unwrap().join("skills/demo/SKILL.md");
-        assert_eq!(fs::read_to_string(&canonical).unwrap(), "# demo\n");
-        assert_eq!(
-            fs::read_link(&skill).unwrap(),
-            fx.store.repo.clone().unwrap().join("skills/demo")
-        );
-        // Other projections are now symlinks too.
-        assert!(fx.repo.join(".opencode/skill/demo").is_symlink());
-        assert!(fx.repo.join(".agents/skills/demo").is_symlink());
-    }
-
-    #[test]
-    fn adopt_project_memory_into_empty_canonical() {
-        let fx = Fixture::new("links-memory");
-        let slug = project_slug(&fx.repo);
-        let target = fx.home.join(".claude/projects").join(&slug).join("memory");
-        fs::create_dir_all(&target).unwrap();
-        fs::write(target.join("notes.md"), "remember this\n").unwrap();
-
-        // Canonical `.everycode/memory` exists but is empty (from ensure()).
-        let plan = fx.plan_for(&target);
-        assert_eq!(plan.action, LinkAction::Adopt);
-        assert_eq!(plan.category, "project-memory");
-
-        apply_links(&fx.store, &[plan], true).unwrap();
-        let canonical = fx.store.repo.clone().unwrap().join("memory/notes.md");
-        assert_eq!(fs::read_to_string(&canonical).unwrap(), "remember this\n");
-        assert!(target.is_symlink());
-    }
-
-    #[test]
-    fn git_exclude_block_is_idempotent_and_preserves_lines() {
-        let fx = Fixture::new("links-exclude");
-        let exclude = fx.repo.join(".git/info/exclude");
-        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-        fs::write(&exclude, "*.log\n# mine\n").unwrap();
-
-        let targets = vec![
-            fx.repo.join("CLAUDE.md"),
-            fx.repo.join(".claude/skills/demo"),
+    fn exclude_block_rules() {
+        const BLOCK: &str = "# everycode-managed\n/CLAUDE.md\n# end everycode-managed\n";
+        // (name, file before, CLAUDE.md is a link, file after)
+        let cases = [
+            ("made from nothing", "", true, BLOCK.to_owned()),
+            (
+                "the user's lines stay",
+                "*.log\n\n# mine\n",
+                true,
+                format!("*.log\n\n# mine\n\n{BLOCK}"),
+            ),
+            (
+                "an older block is rewritten",
+                "a\n# everycode-managed\nCLAUDE.md\n.opencode/instructions.md\n# end everycode-managed\nb\n",
+                true,
+                format!("a\nb\n\n{BLOCK}"),
+            ),
+            (
+                "removed when no longer needed",
+                "a\n\n# everycode-managed\n/CLAUDE.md\n# end everycode-managed\n",
+                false,
+                "a\n".to_owned(),
+            ),
+            (
+                "a block without its end loses no lines",
+                "# everycode-managed\nmine\n",
+                true,
+                format!("mine\n\n{BLOCK}"),
+            ),
         ];
-        git_exclude(&fx.repo, &targets).unwrap();
-        let once = fs::read_to_string(&exclude).unwrap();
-        git_exclude(&fx.repo, &targets).unwrap();
-        let twice = fs::read_to_string(&exclude).unwrap();
-
-        assert_eq!(once, twice);
-        assert_eq!(once.matches(EXCLUDE_HEADER).count(), 1);
-        assert!(once.contains("*.log\n"));
-        assert!(once.contains("# mine\n"));
-        assert!(once.contains("CLAUDE.md\n"));
-        assert!(once.contains(".claude/skills/demo\n"));
-        assert!(once.trim_end().ends_with(EXCLUDE_FOOTER));
+        for (name, before, linked, after) in cases {
+            let repo = temp_dir("exclude");
+            write(&repo.join(".git/info/exclude"), before);
+            write(&repo.join("AGENTS.md"), "rules");
+            let link = repo.join("CLAUDE.md");
+            let mut made = Vec::new();
+            if linked {
+                make_symlink(Path::new("AGENTS.md"), &link).unwrap();
+                made.push(link);
+            }
+            for _ in 0..2 {
+                update_exclude(&repo, &made).unwrap();
+                let text = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+                assert_eq!(text, after, "{name}");
+            }
+        }
     }
 
     #[test]
-    fn apply_writes_git_exclude_for_created_links() {
-        let fx = Fixture::new("links-apply-exclude");
-        apply_links(&fx.store, &plan_links(&fx.store), false).unwrap();
-        let exclude = fs::read_to_string(fx.repo.join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains("CLAUDE.md"), "{exclude}");
-        assert!(exclude.contains(".opencode/instructions.md"), "{exclude}");
+    fn git_ignores_links_in_every_checkout() {
+        let root = temp_dir("checkouts");
+        let main = root.join("main");
+        fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        write(&main.join("AGENTS.md"), "rules");
+        write(&main.join(".claude/skills/odd [x]/SKILL.md"), "s");
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "one"]);
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+        let linked = root.join("linked");
+        git(
+            &main,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                "../linked",
+                "sub",
+            ],
+        );
+        git(&main, &["commit", "-qm", "two"]);
 
-        // Applying again (now Ok/Create mix) never duplicates the block.
-        apply_links(&fx.store, &plan_links(&fx.store), false).unwrap();
-        let again = fs::read_to_string(fx.repo.join(".git/info/exclude")).unwrap();
-        assert_eq!(again.matches(EXCLUDE_HEADER).count(), 1);
-    }
-
-    #[test]
-    fn global_skill_projection_targets_all_harnesses() {
-        let fx = Fixture::new("links-global-skill");
-        let skill = fx.store.global.join("skills/shared");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), "# shared\n").unwrap();
-
-        for target in [
-            fx.home.join(".claude/skills/shared"),
-            fx.home.join(".agents/skills/shared"),
-            fx.home.join(".codex/skills/shared"),
-        ] {
-            let plan = fx.plan_for(&target);
-            assert_eq!(plan.action, LinkAction::Create, "{}", target.display());
-            assert_eq!(plan.category, "global-skills");
+        let home = root.join("home");
+        for repo in [&linked, &main, &main.join("sub")] {
+            let store = Store::resolve(&home, repo);
+            let report = sync(&store, SyncOptions::default());
+            assert_eq!(report.count(SyncAction::Created), 2, "{report:#?}");
+            store.ensure_dir(StoreDir::Scratch).unwrap();
+            write(&store.dir(StoreDir::Scratch).join("note.md"), "n");
+        }
+        // The main checkout dropping its link leaves the worktree's hidden.
+        fs::remove_file(main.join("CLAUDE.md")).unwrap();
+        update_exclude(&main, &[]).unwrap();
+        for repo in [&linked, &main.join("sub"), &main] {
+            assert_eq!(git(repo, &["status", "--short"]), "", "{}", repo.display());
         }
     }
 }

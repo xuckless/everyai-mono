@@ -1,66 +1,69 @@
 # everycode
 
-**A thin Rust + Ratatui orchestration layer for every coding harness you use.**
+**One terminal for all your coding agents.** Claude Code, Codex, OpenCode, Antigravity and any ACP agent, side by side,
+with your own accounts and their own models, modes and commands.
 
-Instead of building another heavy ADE or maintaining separate setups for Claude
-Code, Codex, OpenCode, and ACP agents, `everycode` wraps the harnesses you
-already run into one fast terminal workspace:
+- **All agents in one place.** A list on the left shows who needs you, who is working and who is done. Approve from the
+  list, or open the board (`Ctrl+B`) for all of them at once.
+- **One task, several agents.** Pick two or more harnesses on the start screen and send. Each works in its own git
+  worktree; `/land` brings the one you like back into your checkout, uncommitted, for you to review.
+- **Move work between them.** `/handoff codex` carries a session over with a summary. `/review claude` has another agent
+  check the work.
+- **Pick up any session.** `Ctrl+R` searches past sessions of every harness, with their conversation, and goes on where
+  they stopped.
+- **Keep typing.** Messages line up while an agent works; `Ctrl+S` sends one into the running turn.
+- **One set of instructions, skills and memory** for every harness, through links that never replace a real file.
+- **Mouse and keyboard**, right-click menus, diffs with highlighting, and a clipboard that works over SSH.
 
-- **One chat, every harness:** switch harnesses or run them side by side in tabs
-  with unified controls for `model`, `effort`, `mode`, `usage`, and approvals.
-- **One context hub via shallow symlinks:** keep your project instructions,
-  memories, skills, notes, plans, and scratchpads in one place (`~/.everycode/`
-  and `.everycode/`) and project shallow symlinks into each harness's native
-  paths automatically — no manual copying, and no dirty `.gitignore` files.
-- **Cross-harness session recall:** search and pull handoff context from past
-  Claude Code, Codex, OpenCode, and Antigravity sessions without converting
-  their native formats.
-- **A TUI in no way worse than a GUI:** full mouse support, clickable top bar
-  and tabs, context-aware right-click menus, inline diffs/code view, pickers,
-  and OSC-52 SSH clipboard — built on ideas and primitives ported from
-  [Skink](https://github.com/xuckless/skink), OpenCode, and T3 Code.
-
-## Workspace Layout
-
-```text
-everycode/
-  Cargo.toml
-  crates/
-    ec-context/   # Canonical store, shallow symlink sync, cross-harness recall
-    ec-harness/   # Thin adapters for Claude Code, Codex, OpenCode, and ACP
-    ec-tui/       # Ratatui UI (Skink chrome + OpenCode chat layout)
-    ec-cli/       # `everycode` CLI binary
-```
-
-## Commands
-
-```sh
-everycode            # Sync context links (create-only) and open the unified TUI
-everycode sync [--dry-run] [--adopt]   # Plan/apply shallow symlinks for context, memory, skills, scratchpads
-everycode status     # Show store paths, detected harnesses, skink, and symlink health
-everycode recall [query] [--harness H] [--handoff] [--recent N]
-                     # Search past sessions across harnesses; --handoff prints a seed packet
-everycode --headless [--prompt "..."] [--harness H] [--model M] [--effort E] [--mode M]
-                     # No-spend smoke test: sync + detect (with --prompt, one real turn)
-```
-
-The TUI home screen opens with the EVERYCODE banner (purple gradient on
-black, parent repo and branch in blue), harness/model/effort/mode chips,
-and recent sessions across all harnesses. Keys: `Ctrl+T` new tab,
-`Ctrl+W` close, `Ctrl+K` commands, `Ctrl+G` draft in `skink`/`$EDITOR`,
-`Ctrl+\` diff split, `F10` menu bar, `Ctrl+Q` quit; right-click anywhere
-for context actions (including *Hand off to another harness…*).
-
-## Build & Check
+## Install
 
 ```sh
 cd everycode
-cargo check --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo install --path crates/ec-cli
 ```
+
+You need at least one harness installed and signed in. `everycode doctor` shows what was found.
+
+## Use
+
+```sh
+everycode                              # open it here
+everycode fix the failing tests        # open it and send this
+everycode -H codex -m <model>          # start with a harness and model
+everycode run "summarise this diff"    # one prompt, no interface; for scripts
+everycode sessions auth bug            # find past sessions
+everycode sync --dry-run               # what would be linked
+everycode doctor                       # harnesses, links, terminal
+```
+
+`everycode run` writes the answer to stdout and everything else to stderr. It refuses what the harness asks permission for
+unless you pass `--yes`.
+
+| Key | |
+|---|---|
+| `Enter` / `Shift+Enter`, `Ctrl+J` | Send / new line |
+| `Ctrl+S` | Send into the running turn |
+| `Esc` | Stop the agent |
+| `Ctrl+T`, `Ctrl+W` | New agent, close |
+| `Ctrl+N` | Next agent that needs you |
+| `Alt+1`…`9` | Go to an agent |
+| `Ctrl+B` | Board |
+| `Ctrl+K` | Everything it can do |
+| `Ctrl+R` | Past sessions |
+| `Ctrl+D` | Changed files |
+| `Ctrl+F` | Find in the conversation |
+| `Shift+Tab` | Next permission mode |
+| `F1` | All keys and commands |
+
+## Where things are kept
+
+| | |
+|---|---|
+| `~/.everycode/` | Your skills and instructions, preferences (`state.toml`), worktrees |
+| `<repo>/.everycode/` | This project's skills, memory and scratch files; made when first used |
+
+Conversations stay where each harness keeps them.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0. Any ported MIT/Apache code is attributed
-in source headers and `../THIRD_PARTY_NOTICES.md`.
+MIT or Apache-2.0. Ported code is credited in file headers and in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).

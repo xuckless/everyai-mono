@@ -1,14 +1,18 @@
 //! Fuzzy modal picker. Pattern ported from skink-ui (MIT/Apache-2.0),
 //! simplified: filename match beats whole-label match; rerank on input change.
+//! The ranking and the list row are shared with the completion popup.
 
+use crate::composer::{next_boundary, prev_boundary};
 use crate::theme::Theme;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear},
 };
+use std::cmp::Reverse;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,60 +49,36 @@ pub struct Picker {
     pub items: Vec<PickerItem>,
     pub selected: usize,
     pub ranked: Vec<usize>,
-    /// Matched-char positions per ranked item (aligned with `ranked`);
-    /// label positions, empty when the match came from the detail.
-    ranked_pos: Vec<Vec<usize>>,
-    /// Cursor as a char index into `input`; see `cursor()`.
+    /// Shown when nothing is listed.
+    pub empty: String,
+    /// Byte offset into `input`, on a grapheme boundary.
     cursor: usize,
+    /// First listed row, kept between renders.
+    scroll: usize,
     /// List rows visible at the last render (page size); 0 = never rendered.
     visible_rows: usize,
+    /// Where the popup was last drawn.
+    area: Rect,
     /// (row rect, ranked index) per visible row, filled by `render`.
     hits: Vec<(Rect, usize)>,
 }
 
-fn prepare(query: &str) -> Vec<char> {
-    query
-        .to_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
-}
-
-/// Score + matched char positions of `query` in `text` (lower-cased).
-/// A hit in the file name scores 10000+; a whole-label hit scores that
-/// alignment alone. Alignment: +1/char, +6 at position 0, +3 at a word
-/// start, +4 for a contiguous run.
-pub fn rank_positions(query: &str, text: &str) -> Option<(i64, Vec<usize>)> {
-    let q = prepare(query);
-    if q.is_empty() {
-        return Some((0, Vec::new()));
+/// Matching ignores case one char at a time, so positions line up with the
+/// original text even where lower-casing would change the char count.
+fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let name_start = t
-        .iter()
-        .rposition(|c| *c == '/' || *c == '\\')
-        .map_or(0, |i| i + 1);
-    if let Some((s, pos)) = best_alignment(&q, &t[name_start..]) {
-        let pos = pos.into_iter().map(|i| i + name_start).collect();
-        return Some((10_000 + s, pos));
+    match c.to_lowercase().next() {
+        Some('ς') => 'σ',
+        other => other.unwrap_or(c),
     }
-    best_alignment(&q, &t)
 }
 
-pub fn rank(query: &str, text: &str) -> Option<i64> {
-    rank_positions(query, text).map(|(s, _)| s)
-}
-
-fn best_alignment(q: &[char], t: &[char]) -> Option<(i64, Vec<usize>)> {
-    (0..t.len())
-        .filter(|&s| t[s] == q[0])
-        .filter_map(|s| align_from(q, t, s))
-        .max_by_key(|(s, _)| *s)
-}
-
-fn align_from(q: &[char], t: &[char], start: usize) -> Option<(i64, Vec<usize>)> {
+/// Alignment of `q` in `t` from `start`: +1/char, +6 at position 0, +3 at a
+/// word start, +4 for a contiguous run.
+fn align(q: &[char], t: &[char], start: usize, mut hit: impl FnMut(usize)) -> Option<i64> {
     let (mut qi, mut score, mut prev) = (0usize, 0i64, None::<usize>);
-    let mut pos = Vec::with_capacity(q.len());
     for (i, &c) in t.iter().enumerate().skip(start) {
         if qi == q.len() {
             break;
@@ -116,98 +96,287 @@ fn align_from(q: &[char], t: &[char], start: usize) -> Option<(i64, Vec<usize>)>
             score += 4;
         }
         prev = Some(i);
-        pos.push(i);
+        hit(i);
         qi += 1;
     }
-    (qi == q.len()).then_some((score, pos))
+    (qi == q.len()).then_some(score)
 }
 
-/// Truncate `s` to at most `max` columns, ending in `…` when cut.
-/// Returns the display string and how many of its leading chars are
-/// real (not the trailing `…`), so match positions map onto the prefix.
-fn ellipsize_cut(s: &str, max: usize) -> (String, usize) {
-    if max == 0 {
-        return (String::new(), 0);
-    }
-    if s.width() <= max {
-        return (s.to_string(), s.chars().count());
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for c in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if w + cw + 1 > max {
+/// (score, start) of the best alignment; the later one wins a tie.
+fn best(q: &[char], t: &[char]) -> Option<(i64, usize)> {
+    let mut best = None;
+    let starts = t.iter().enumerate().filter(|&(_, &c)| c == q[0]);
+    // Bounded so one very long text can't go quadratic.
+    for (start, _) in starts.take(64) {
+        let Some(score) = align(q, t, start, |_| {}) else {
             break;
+        };
+        if best.is_none_or(|(b, _)| score >= b) {
+            best = Some((score, start));
         }
-        out.push(c);
-        w += cw;
     }
-    let kept = out.chars().count();
-    out.push('…');
-    (out, kept)
+    best
 }
 
-fn ellipsize(s: &str, max: usize) -> String {
-    ellipsize_cut(s, max).0
+/// One query matched against many texts without allocating for each.
+struct Matcher {
+    q: Vec<char>,
+    t: Vec<char>,
 }
 
-/// Byte index of char `char_idx` in `s` (`s.len()` past the end).
-fn char_to_byte(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+impl Matcher {
+    fn new(query: &str) -> Self {
+        Self {
+            q: query
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(fold)
+                .collect(),
+            t: Vec::new(),
+        }
+    }
+
+    /// (score, where the name part begins, alignment start inside it).
+    fn find(&mut self, text: &str) -> Option<(i64, usize, usize)> {
+        if self.q.is_empty() {
+            return Some((0, 0, 0));
+        }
+        self.t.clear();
+        self.t.extend(text.chars().map(fold));
+        let name = self
+            .t
+            .iter()
+            .rposition(|c| *c == '/' || *c == '\\')
+            .map_or(0, |i| i + 1);
+        match best(&self.q, &self.t[name..]) {
+            Some((score, start)) => Some((10_000 + score, name, start)),
+            None => best(&self.q, &self.t).map(|(score, start)| (score, 0, start)),
+        }
+    }
+}
+
+/// Score + matched char positions of `query` in `text`, ignoring case. A hit
+/// in the file name scores 10000+.
+pub fn rank_positions(query: &str, text: &str) -> Option<(i64, Vec<usize>)> {
+    let mut m = Matcher::new(query);
+    let (score, base, start) = m.find(text)?;
+    let mut pos = Vec::with_capacity(m.q.len());
+    if !m.q.is_empty() {
+        align(&m.q, &m.t[base..], start, |i| pos.push(base + i));
+    }
+    Some((score, pos))
+}
+
+pub fn rank(query: &str, text: &str) -> Option<i64> {
+    Matcher::new(query).find(text).map(|f| f.0)
+}
+
+/// Indices of the (label, detail) pairs that match, best first: label hits
+/// before detail hits, then by score, then in the given order.
+pub(crate) fn rank_all<'a>(
+    query: &str,
+    items: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<usize> {
+    let mut m = Matcher::new(query);
+    let mut scored: Vec<(Reverse<(bool, i64)>, usize)> = items
+        .enumerate()
+        .filter_map(|(i, (label, detail))| {
+            let key = match m.find(label) {
+                Some(f) => (true, f.0),
+                None => (false, m.find(detail)?.0),
+            };
+            Some((Reverse(key), i))
+        })
+        .collect();
+    scored.sort_unstable();
+    scored.into_iter().map(|s| s.1).collect()
+}
+
+/// The first of `rows` visible lines: `scroll`, moved as little as needed to
+/// show `selected` and not to leave blank rows at the end.
+pub(crate) fn follow(scroll: usize, selected: usize, rows: usize, len: usize) -> usize {
+    scroll
+        .min(selected)
+        .max((selected + 1).saturating_sub(rows.max(1)))
+        .min(len.saturating_sub(rows))
+}
+
+/// Longer lists scroll; they are searched rather than read through.
+const MAX_HEIGHT: u16 = 22;
+
+/// `text` in at most `max` columns as (grapheme, matched). A cut path keeps
+/// its end, anything else its start.
+fn clipped(text: &str, matched: &[usize], max: usize) -> Vec<(String, bool)> {
+    let mut at = 0;
+    let mut all: Vec<(String, bool)> = text
+        .graphemes(true)
+        .map(|g| {
+            let n = g.chars().count();
+            let hit = matched.iter().any(|&p| p >= at && p < at + n);
+            at += n;
+            let g = if g.contains(char::is_control) { " " } else { g };
+            (g.to_string(), hit)
+        })
+        .collect();
+    if all.iter().map(|c| c.0.width()).sum::<usize>() <= max {
+        return all;
+    }
+    if max == 0 {
+        return Vec::new();
+    }
+    let tail = text.contains('/') && !text.contains(' ');
+    if tail {
+        all.reverse();
+    }
+    let mut used = 1;
+    let keep = all
+        .iter()
+        .take_while(|c| {
+            used += c.0.width();
+            used <= max
+        })
+        .count();
+    all.truncate(keep);
+    all.push(("…".to_string(), false));
+    if tail {
+        all.reverse();
+    }
+    all
+}
+
+/// One list row, `width` columns: marker, label with the matched chars marked,
+/// and the detail dim at the right.
+pub(crate) fn row_line(
+    query: &str,
+    label: &str,
+    detail: &str,
+    selected: bool,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let row = if selected {
+        theme.selected()
+    } else {
+        Style::new().bg(theme.c(theme.bg_popup))
+    };
+    let bg = row.bg.unwrap_or_default();
+    let base = if selected {
+        theme.fg().add_modifier(Modifier::BOLD)
+    } else {
+        theme.muted()
+    }
+    .bg(bg);
+    let hit = theme.cyan().bg(bg).add_modifier(Modifier::BOLD);
+    let dim = theme.dim().bg(bg);
+    let matched = |text| rank_positions(query, text).map_or_else(Vec::new, |m| m.1);
+    let marker = if selected { "▸ " } else { "  " };
+    let in_label = matched(label);
+    // A long label leaves the detail up to a third of a wide row.
+    let kept = match detail.width() {
+        n if n > 0 && width >= 30 => (n + 3).min(width / 3),
+        _ => 0,
+    };
+    let label_cells = clipped(label, &in_label, width.saturating_sub(2 + kept));
+    let used = 2 + label_cells.iter().map(|c| c.0.width()).sum::<usize>();
+    let mut spans = vec![Span::styled(marker, theme.purple().bg(bg))];
+    spans.extend(
+        label_cells
+            .into_iter()
+            .map(|(g, m)| Span::styled(g, if m { hit } else { base })),
+    );
+    // Two columns apart from the label and one from the edge.
+    let room = width.saturating_sub(used + 3);
+    let detail_cells = if room < 4 || detail.is_empty() {
+        Vec::new()
+    } else {
+        let in_detail = if rank(query, label).is_none() {
+            matched(detail)
+        } else {
+            Vec::new()
+        };
+        clipped(detail, &in_detail, room)
+    };
+    let detail_width: usize = detail_cells.iter().map(|c| c.0.width()).sum();
+    if detail_width > 0 {
+        let pad = width - used - detail_width - 1;
+        spans.push(Span::styled(" ".repeat(pad), base));
+        spans.extend(
+            detail_cells
+                .into_iter()
+                .map(|(g, m)| Span::styled(g, if m { hit } else { dim })),
+        );
+    }
+    Line::from(spans).style(row)
 }
 
 impl Picker {
     pub fn new(title: impl Into<String>, items: Vec<PickerItem>) -> Self {
-        let ranked: Vec<usize> = (0..items.len()).collect();
-        let ranked_pos = vec![Vec::new(); items.len()];
+        let ranked = (0..items.len()).collect();
         Self {
             title: title.into(),
             input: String::new(),
             items,
             selected: 0,
             ranked,
-            ranked_pos,
+            empty: "no matches".to_string(),
             cursor: 0,
+            scroll: 0,
             visible_rows: 0,
+            area: Rect::default(),
             hits: Vec::new(),
         }
     }
 
     pub fn rerank(&mut self) {
-        let mut scored: Vec<(i64, usize, Vec<usize>)> = self
+        let pairs = self
             .items
             .iter()
-            .enumerate()
-            .filter_map(|(i, it)| {
-                if let Some((s, pos)) = rank_positions(&self.input, &it.label) {
-                    Some((s, i, pos))
-                } else {
-                    rank(&self.input, &it.detail).map(|s| (s, i, Vec::new()))
-                }
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let (ranked, ranked_pos): (Vec<_>, Vec<_>) =
-            scored.into_iter().map(|(_, i, p)| (i, p)).unzip();
-        self.ranked = ranked;
-        self.ranked_pos = ranked_pos;
+            .map(|it| (it.label.as_str(), it.detail.as_str()));
+        self.ranked = rank_all(&self.input, pairs);
         self.selected = 0;
+    }
+
+    /// Swap the list, keeping the typed text and the selected value.
+    pub fn set_items(&mut self, items: Vec<PickerItem>) {
+        let value = self.selected_item().map(|it| it.value.clone());
+        self.items = items;
+        self.rerank();
+        self.selected = self
+            .ranked
+            .iter()
+            .position(|&i| Some(&self.items[i].value) == value.as_ref())
+            .unwrap_or(0);
+    }
+
+    /// `input` is public, so the cursor is checked against it before use.
+    fn byte_cursor(&mut self) -> usize {
+        self.cursor = self.cursor.min(self.input.len());
+        while !self.input.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        self.cursor
     }
 
     /// Cursor position as a char index into `input`.
     pub fn cursor(&self) -> usize {
-        self.cursor.min(self.input.chars().count())
+        self.input
+            .char_indices()
+            .take_while(|c| c.0 < self.cursor)
+            .count()
     }
 
-    fn clamp_cursor(&mut self) -> usize {
-        self.cursor = self.cursor();
-        self.cursor
-    }
-
-    /// Move the cursor by `delta` chars, clamped to the input.
+    /// Move the cursor by `delta` graphemes, clamped to the input.
     pub fn move_cursor(&mut self, delta: isize) {
-        let n = self.input.chars().count() as isize;
-        self.cursor = (self.clamp_cursor() as isize + delta).clamp(0, n) as usize;
+        let mut at = self.byte_cursor();
+        let step = if delta < 0 {
+            prev_boundary
+        } else {
+            next_boundary
+        };
+        for _ in 0..delta.unsigned_abs().min(self.input.len()) {
+            at = step(&self.input, at);
+        }
+        self.cursor = at;
     }
 
     pub fn cursor_home(&mut self) {
@@ -215,7 +384,7 @@ impl Picker {
     }
 
     pub fn cursor_end(&mut self) {
-        self.cursor = self.input.chars().count();
+        self.cursor = self.input.len();
     }
 
     /// Insert printable text (control chars filtered) at the cursor
@@ -225,33 +394,31 @@ impl Picker {
         if ins.is_empty() {
             return;
         }
-        let cur = self.clamp_cursor();
-        let at = char_to_byte(&self.input, cur);
+        let at = self.byte_cursor();
         self.input.insert_str(at, &ins);
-        self.cursor += ins.chars().count();
+        self.cursor += ins.len();
         self.rerank();
     }
 
-    /// Delete the char before the cursor, then rerank.
+    /// Delete the grapheme before the cursor, then rerank.
     pub fn backspace(&mut self) {
-        let cur = self.clamp_cursor();
-        if cur == 0 {
+        let end = self.byte_cursor();
+        if end == 0 {
             return;
         }
-        let at = char_to_byte(&self.input, cur - 1);
-        self.input.remove(at);
-        self.cursor = cur - 1;
+        self.cursor = prev_boundary(&self.input, end);
+        self.input.replace_range(self.cursor..end, "");
         self.rerank();
     }
 
-    /// Delete the char at the cursor, then rerank.
+    /// Delete the grapheme at the cursor, then rerank.
     pub fn delete(&mut self) {
-        let cur = self.clamp_cursor();
-        if cur >= self.input.chars().count() {
+        let at = self.byte_cursor();
+        if at == self.input.len() {
             return;
         }
-        let at = char_to_byte(&self.input, cur);
-        self.input.remove(at);
+        let end = next_boundary(&self.input, at);
+        self.input.replace_range(at..end, "");
         self.rerank();
     }
 
@@ -284,6 +451,11 @@ impl Picker {
         self.selected = ranked_idx.min(self.ranked.len().saturating_sub(1));
     }
 
+    /// Whether `pos` is anywhere on the popup.
+    pub fn contains(&self, pos: Position) -> bool {
+        self.area.contains(pos)
+    }
+
     /// Ranked index whose rendered row contains `pos`, if any.
     pub fn item_at(&self, pos: Position) -> Option<usize> {
         self.hits
@@ -297,180 +469,98 @@ impl Picker {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Centered modal: at most 72 wide, at least 2 cols of margin.
-        let width = 72u16
-            .min(area.width.saturating_sub(4).max(area.width.min(4)))
-            .min(area.width.max(1));
-        let height = (self.ranked.len() as u16 + 5).min(area.height.saturating_sub(2).max(5));
-        let height = height.min(area.height.max(1));
+        self.hits.clear();
+        // Centered modal: at most 72 wide, at least 2 cols of margin. Sized by
+        // all items, so it doesn't jump while the list is filtered.
+        let width = area.width.saturating_sub(4).max(area.width.min(4)).min(72);
+        let height = u16::try_from(self.items.len().max(1))
+            .unwrap_or(u16::MAX)
+            .saturating_add(5)
+            .min(area.height.saturating_sub(2).clamp(5, MAX_HEIGHT))
+            .min(area.height);
         let rect = Rect {
-            x: area.x + (area.width.saturating_sub(width)) / 2,
-            y: area.y + (area.height.saturating_sub(height)) / 2,
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
             width,
             height,
         };
+        self.area = rect;
+        if rect.is_empty() {
+            return;
+        }
         frame.render_widget(Clear, rect);
-        let block = Block::new()
+        let inner = Block::bordered().inner(rect);
+        // A separator and a footer only when there are rows to spare.
+        let chrome = u16::from(inner.height >= 4);
+        let list_rows = usize::from(inner.height.saturating_sub(1 + 2 * chrome));
+        self.visible_rows = list_rows;
+        let len = self.ranked.len();
+        self.scroll = follow(self.scroll, self.selected, list_rows, len);
+        let mut block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme.purple())
+            .border_style(theme.border())
             .style(Style::new().bg(theme.c(theme.bg_popup)))
             .title(Line::from(Span::styled(
                 format!(" {} ", self.title),
-                theme.purple(),
+                theme.purple().add_modifier(Modifier::BOLD),
             )));
-        let inner = block.inner(rect);
+        if len > list_rows && len > 0 {
+            let count = format!(" {}/{len} ", self.selected + 1);
+            block = block.title_bottom(Line::styled(count, theme.dim()).right_aligned());
+        }
         frame.render_widget(block, rect);
-        self.hits.clear();
-        if inner.height == 0 || inner.width == 0 {
+        if inner.is_empty() {
             return;
         }
-        let input_row = Rect { height: 1, ..inner };
-        // Horizontal window around the cursor: the slice of input that
-        // fits after "> ", never clipping the cursor cell itself.
-        let cur = self.clamp_cursor();
-        let chars: Vec<char> = self.input.chars().collect();
-        let cw = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        let budget = (inner.width as usize).saturating_sub(2);
-        let mut start = 0usize;
-        while start < cur
-            && chars[start..cur].iter().map(|&c| cw(c)).sum::<usize>() > budget.saturating_sub(1)
-        {
-            start += 1;
+        let width = usize::from(inner.width);
+        let cur = self.byte_cursor();
+        // Scroll the input so the cursor cell stays inside.
+        let room = width.saturating_sub(2);
+        let mut start = 0;
+        while start < cur && self.input[start..cur].width() > room.saturating_sub(1) {
+            start = next_boundary(&self.input, start);
         }
-        let mut end = cur;
-        let mut w: usize = chars[start..cur].iter().map(|&c| cw(c)).sum();
-        while end < chars.len() {
-            let cwc = cw(chars[end]);
-            if w + cwc > budget {
-                break;
-            }
-            w += cwc;
-            end += 1;
+        let buf = frame.buffer_mut();
+        buf.set_stringn(inner.x, inner.y, "> ", width, theme.purple());
+        if room > 0 {
+            let x = inner.x + 2;
+            buf.set_stringn(x, inner.y, &self.input[start..], room, theme.fg());
         }
-        let shown: String = chars[start..end].iter().collect();
-        let before: usize = chars[start..cur].iter().map(|&c| cw(c)).sum();
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("> ", theme.purple()),
-                Span::styled(shown, theme.fg()),
-            ])),
-            input_row,
-        );
-        let cx = (inner.x + 2 + before as u16).min(inner.right().saturating_sub(1));
-        frame.set_cursor_position(Position { x: cx, y: inner.y });
-        // Footer only when there is a row to spare for it.
-        let footer = inner.height >= 3;
-        let list_rows = inner.height - 1 - if footer { 1 } else { 0 };
-        self.visible_rows = list_rows as usize;
-        // Keep the selection visible without extra scroll state.
-        let show = (list_rows as usize).min(self.ranked.len());
-        let start = if self.selected >= show && show > 0 {
-            self.selected + 1 - show
-        } else {
-            0
-        };
-        let start = start.min(self.ranked.len().saturating_sub(show));
-        let avail = inner.width as usize;
-        if self.ranked.is_empty() && list_rows >= 1 {
+        if chrome == 1 {
+            let rule = "─".repeat(width);
+            buf.set_stringn(inner.x, inner.y + 1, rule, width, theme.border());
+            let hint = clipped("↑↓ move · enter pick · esc close", &[], width);
+            let hint: String = hint.into_iter().map(|c| c.0).collect();
+            buf.set_stringn(inner.x, inner.bottom() - 1, hint, width, theme.dim());
+        }
+        let top = inner.y + 1 + chrome;
+        if len == 0 && list_rows > 0 {
+            buf.set_stringn(inner.x + 2, top, &self.empty, room, theme.dim());
+        }
+        let visible = self.ranked.iter().enumerate().skip(self.scroll);
+        for (y, (i, &item)) in (top..top + list_rows as u16).zip(visible) {
             let row = Rect {
-                y: inner.y + 1,
-                height: 1,
-                ..inner
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "no matches",
-                    Style::new()
-                        .fg(theme.c(theme.dim))
-                        .bg(theme.c(theme.bg_popup)),
-                ))),
-                row,
-            );
-        }
-        for a in 0..show {
-            let i = start + a;
-            let row = Rect {
-                y: inner.y + 1 + a as u16,
+                y,
                 height: 1,
                 ..inner
             };
             self.hits.push((row, i));
-            let item = &self.items[self.ranked[i]];
-            let selected = i == self.selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let marker_chars = marker.chars().count();
-            let (label, kept) = ellipsize_cut(&format!("{marker}{}", item.label), avail);
-            let used = label.width();
-            let detail = if item.detail.is_empty() || used >= avail {
-                String::new()
-            } else {
-                ellipsize(&format!("  {}", item.detail), avail - used)
-            };
-            let bg = theme.c(if selected {
-                theme.bg_sel
-            } else {
-                theme.bg_popup
-            });
-            let mut label_style = Style::new()
-                .fg(theme.c(if selected { theme.fg } else { theme.dim }))
-                .bg(bg);
-            if selected {
-                label_style = label_style.add_modifier(Modifier::BOLD);
-            }
-            let hit_style = label_style.add_modifier(Modifier::BOLD);
-            // Matched chars (from rerank) in bold; positions are label
-            // char indices, shifted by the marker, valid up to the
-            // ellipsization cut (the prefix is never reordered).
-            let positions: &[usize] = self.ranked_pos.get(i).map_or(&[], Vec::as_slice);
-            let mut spans: Vec<Span> = Vec::new();
-            let mut run = String::new();
-            let mut run_hit: Option<bool> = None;
-            for (ci, c) in label.chars().enumerate() {
-                let hit = ci >= marker_chars
-                    && ci - marker_chars < kept.saturating_sub(marker_chars)
-                    && positions.contains(&(ci - marker_chars));
-                match run_hit {
-                    Some(h) if h == hit => run.push(c),
-                    _ => {
-                        if let Some(h) = run_hit.take() {
-                            spans.push(Span::styled(
-                                std::mem::take(&mut run),
-                                if h { hit_style } else { label_style },
-                            ));
-                        }
-                        run.push(c);
-                        run_hit = Some(hit);
-                    }
-                }
-            }
-            if let Some(h) = run_hit {
-                spans.push(Span::styled(run, if h { hit_style } else { label_style }));
-            }
-            let detail_style = Style::new().fg(theme.c(theme.dim)).bg(bg);
-            spans.push(Span::styled(detail, detail_style));
-            frame.render_widget(
-                Paragraph::new(Line::from(spans)).style(Style::new().bg(bg)),
-                row,
+            let item = &self.items[item];
+            let line = row_line(
+                &self.input,
+                &item.label,
+                &item.detail,
+                i == self.selected,
+                width,
+                theme,
             );
+            buf.set_style(row, line.style);
+            buf.set_line(row.x, row.y, &line, row.width);
         }
-        if footer {
-            let foot = Rect {
-                y: inner.y + inner.height - 1,
-                height: 1,
-                ..inner
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    ellipsize("↑↓ move · enter pick · esc close", avail),
-                    Style::new()
-                        .fg(theme.c(theme.dim))
-                        .bg(theme.c(theme.bg_popup)),
-                )))
-                .style(Style::new().bg(theme.c(theme.bg_popup))),
-                foot,
-            );
-        }
+        let before = self.input[start..cur].width();
+        let cx = (inner.x + 2 + before as u16).min(inner.right() - 1);
+        frame.set_cursor_position(Position { x: cx, y: inner.y });
     }
 }
 
@@ -534,6 +624,8 @@ mod tests {
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("move"), "footer hint missing:\n{text}");
         // select clamps to the ranked list.
+        assert!(p.contains(Position { x: 4, y: 8 }));
+        assert!(!p.contains(Position { x: 0, y: 0 }));
         p.select(999);
         assert_eq!(p.selected, p.ranked.len() - 1);
         p.select(0);
@@ -568,14 +660,14 @@ mod tests {
         assert_eq!(p.selected, 0);
         p.page(-1);
         assert_eq!(p.selected, 0);
-        // After a render the page is the visible row count (6 at h=12:
-        // picker height 10, inner 8, minus input and footer rows).
+        // After a render the page is the visible row count (5 at h=12:
+        // picker height 10, inner 8, minus input, rule and footer rows).
         let mut p = Picker::new("t", many(20));
         render_picker(&mut p, 80, 12);
         p.page(1);
-        assert_eq!(p.selected, 6);
+        assert_eq!(p.selected, 5);
         p.page(1);
-        assert_eq!(p.selected, 12);
+        assert_eq!(p.selected, 10);
         p.page(2);
         assert_eq!(p.selected, 19); // clamped
         // move_sel still wraps for Up/Down.
@@ -747,5 +839,119 @@ mod tests {
         p.backspace();
         p.backspace();
         assert_eq!(p.ranked.len(), 3);
+    }
+
+    fn screen(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        buf.content()
+            .chunks(usize::from(buf.area().width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn positions_are_char_positions_of_the_original_text() {
+        for (query, text, want) in [
+            ("b", "\u{130}b", vec![1]), // lower-casing U+130 gives two chars
+            ("\u{c9}t", "\u{e9}T", vec![0, 1]),
+            ("σ", "οδος Σ", vec![5]),
+            ("ς", "Σ", vec![0]),
+        ] {
+            assert_eq!(
+                rank_positions(query, text).unwrap().1,
+                want,
+                "{query} {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn label_hits_come_before_detail_hits() {
+        let mut p = Picker::new(
+            "t",
+            vec![
+                PickerItem::with_detail("zzz", "src/model.rs", "1"),
+                PickerItem::new("a model", "2"),
+            ],
+        );
+        p.type_str("model");
+        assert_eq!(p.ranked, [1, 0]);
+    }
+
+    #[test]
+    fn scrolling_keeps_its_place() {
+        let mut p = Picker::new("t", many(20));
+        let first = |p: &mut Picker| {
+            let rows = screen(&render_picker(p, 40, 12));
+            let row = rows.iter().find(|r| r.contains("item")).unwrap().clone();
+            row[row.find("item").unwrap()..][..6].to_string()
+        };
+        p.select(12);
+        assert_eq!(first(&mut p), "item08");
+        p.move_sel(-1); // moves inside the window
+        assert_eq!(first(&mut p), "item08");
+        p.select(2);
+        assert_eq!(first(&mut p), "item02");
+        let rows = screen(&render_picker(&mut p, 40, 12)).join("\n");
+        assert!(rows.contains("3/20"), "{rows}");
+    }
+
+    #[test]
+    fn set_items_keeps_text_and_selected_value() {
+        let mut p = Picker::new("t", many(5));
+        p.type_str("item");
+        p.select(3);
+        p.set_items(many(9).into_iter().rev().collect());
+        assert_eq!(p.input, "item");
+        assert_eq!(p.selected_item().unwrap().value, "v3");
+        p.set_items(many(2));
+        assert_eq!(p.selected, 0);
+        p.empty = "nothing yet".to_string();
+        p.set_items(Vec::new());
+        let text = screen(&render_picker(&mut p, 60, 20)).join("\n");
+        assert!(text.contains("nothing yet"), "{text}");
+    }
+
+    #[test]
+    fn rows_fit_their_width() {
+        let theme = Theme::new(true);
+        for (label, detail, width, want) in [
+            (
+                "a title that goes on and on",
+                "Codex · 2m",
+                32,
+                "  a title that goes o…  Codex …",
+            ),
+            ("open", "a file", 20, "  open       a file"),
+            ("crates/ui/src/editor.rs", "", 14, "  …c/editor.rs"),
+            ("a long session title", "x", 10, "  a long …"),
+            (
+                "\u{4e16}\u{754c}\u{4e16}\u{754c}",
+                "",
+                7,
+                "  \u{4e16}\u{754c}…",
+            ),
+            ("two\nlines", "", 20, "  two lines"),
+            ("x", "y", 0, "  "),
+        ] {
+            let line = row_line("", label, detail, false, width, &theme);
+            assert_eq!(line.to_string(), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn wide_input_and_tiny_areas() {
+        let mut p = Picker::new("t", many(70_000));
+        p.type_str("\u{4e16}\u{754c}e\u{301}");
+        p.backspace();
+        assert_eq!(p.input, "\u{4e16}\u{754c}");
+        let (_, cur) = render_with_cursor(&mut p, 80, 24);
+        assert_eq!(cur.x, 11);
+        p.backspace();
+        p.backspace();
+        for w in 0..8 {
+            for h in 0..8 {
+                render_picker(&mut p, w, h);
+            }
+        }
     }
 }

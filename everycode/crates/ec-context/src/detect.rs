@@ -1,6 +1,6 @@
 //! Harness detection: probe `PATH` for binaries and check for the
-//! conventional config directory under `$HOME`. Written fresh from the
-//! spec (TODO §1.3 / §4.2); Antigravity is `agy`, never the Gemini CLI.
+//! conventional config directory under the given home. Antigravity is
+//! `agy`, never the Gemini CLI.
 
 use std::env;
 use std::ffi::OsStr;
@@ -14,8 +14,10 @@ pub struct DetectedHarness {
     pub id: HarnessId,
     /// First matching executable found on `PATH`, if any.
     pub binary: Option<PathBuf>,
-    /// True when a binary was found or the config dir exists.
+    /// A binary was found: the harness can run.
     pub present: bool,
+    /// Only its config directory is there (uninstalled, or not on `PATH`).
+    pub config_only: bool,
     pub config_dir: PathBuf,
 }
 
@@ -66,11 +68,12 @@ pub fn detect_harnesses(home: &Path, path_env: Option<&OsStr>) -> Vec<DetectedHa
         .map(|id| {
             let binary = find_in_path(id.binary_names(), path_env);
             let config_dir = config_dir_for(home, id);
-            let present = binary.is_some() || fs::symlink_metadata(&config_dir).is_ok();
+            let present = binary.is_some();
             DetectedHarness {
                 id,
                 binary,
                 present,
+                config_only: !present && config_dir.is_dir(),
                 config_dir,
             }
         })
@@ -115,7 +118,7 @@ mod tests {
 
         let claude_hit = detected.iter().find(|d| d.id == HarnessId::Claude).unwrap();
         assert_eq!(claude_hit.binary.as_deref(), Some(claude.as_path()));
-        assert!(claude_hit.present);
+        assert!(claude_hit.present && !claude_hit.config_only);
         assert_eq!(claude_hit.config_dir, home.join(".claude"));
 
         let codex = detected.iter().find(|d| d.id == HarnessId::Codex).unwrap();
@@ -137,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn config_dir_alone_counts_as_present() {
+    fn config_dir_alone_is_not_present() {
         let root = crate::test_support::temp_dir("detect-config");
         let home = root.join("home");
         let bin = root.join("empty-bin");
@@ -151,7 +154,7 @@ mod tests {
             .find(|d| d.id == HarnessId::OpenCode)
             .unwrap();
         assert_eq!(oc.binary, None);
-        assert!(oc.present);
+        assert!(!oc.present && oc.config_only);
         assert_eq!(oc.config_dir, home.join(".config/opencode"));
     }
 }

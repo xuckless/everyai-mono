@@ -1,14 +1,22 @@
 //! Cohesive EveryCode brand palette. Pattern ported from skink-ui
 //! (MIT/Apache-2.0): named RGB roles, `c()` maps to truecolor or the
-//! xterm-256 cube by `COLORTERM`.
+//! xterm-256 cube by `COLORTERM`, or to no colour at all under `NO_COLOR`.
 
 use ratatui::style::{Color, Modifier, Style};
 
 pub type Rgb = (u8, u8, u8);
 
+/// How much colour the terminal gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depth {
+    True,
+    Indexed,
+    Mono,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
-    pub true_color: bool,
+    pub depth: Depth,
     /// Deep obsidian canvas.
     pub bg: Rgb,
     /// Elevated chrome surface (menubar, tab bar, status bar, code panels).
@@ -40,12 +48,22 @@ pub struct Theme {
     pub green: Rgb,
     pub red: Rgb,
     pub yellow: Rgb,
+    /// Behind added and removed diff lines.
+    pub bg_added: Rgb,
+    pub bg_removed: Rgb,
+    /// Behind the words that changed within those lines.
+    pub bg_added_word: Rgb,
+    pub bg_removed_word: Rgb,
 }
 
 impl Theme {
     pub fn new(true_color: bool) -> Self {
         Self {
-            true_color,
+            depth: if true_color {
+                Depth::True
+            } else {
+                Depth::Indexed
+            },
             bg: (0, 0, 0),
             bg_surface: (16, 16, 16),
             bg_card: (22, 22, 22),
@@ -55,7 +73,7 @@ impl Theme {
             border_focus: (155, 114, 255),
             fg: (238, 238, 238),
             fg_muted: (168, 168, 168),
-            dim: (108, 108, 108),
+            dim: (138, 138, 138),
             purple: (167, 139, 250),
             brand_deep: (124, 58, 237),
             blue: (96, 165, 250),
@@ -63,21 +81,63 @@ impl Theme {
             green: (74, 222, 128),
             red: (248, 113, 113),
             yellow: (251, 191, 36),
+            bg_added: (13, 36, 22),
+            bg_removed: (44, 18, 20),
+            bg_added_word: (24, 68, 40),
+            bg_removed_word: (94, 32, 36),
         }
     }
 
-    /// Truecolor theme iff the terminal advertises it (`COLORTERM`).
+    /// What the environment asks for: `NO_COLOR`, then `COLORTERM`.
     pub fn detect() -> Self {
-        let tc = std::env::var("COLORTERM")
-            .is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"));
-        Self::new(tc)
+        let var = |name| std::env::var(name).unwrap_or_default();
+        Self::for_env(&var("NO_COLOR"), &var("COLORTERM"))
+    }
+
+    pub fn for_env(no_color: &str, colorterm: &str) -> Self {
+        let theme = Self::new(colorterm.contains("truecolor") || colorterm.contains("24bit"));
+        match no_color {
+            "" => theme,
+            _ => Self {
+                depth: Depth::Mono,
+                ..theme
+            },
+        }
     }
 
     pub fn c(&self, rgb: Rgb) -> Color {
-        if self.true_color {
-            Color::Rgb(rgb.0, rgb.1, rgb.2)
-        } else {
-            Color::Indexed(to_256(rgb))
+        match self.depth {
+            Depth::True => Color::Rgb(rgb.0, rgb.1, rgb.2),
+            Depth::Mono => Color::Reset,
+            // The nearest entry to a dark tint is black or gray; keep the hue.
+            Depth::Indexed => Color::Indexed(
+                [
+                    (self.bg_added, 22),
+                    (self.bg_removed, 52),
+                    (self.bg_added_word, 28),
+                    (self.bg_removed_word, 88),
+                ]
+                .iter()
+                .find(|(tint, _)| *tint == rgb)
+                .map_or_else(|| to_256(rgb), |(_, index)| *index),
+            ),
+        }
+    }
+
+    /// The highlight of a selection, still visible without colour.
+    pub fn selected(&self) -> Style {
+        match self.depth {
+            Depth::Mono => Style::new().add_modifier(Modifier::REVERSED),
+            _ => Style::new().bg(self.c(self.bg_sel)),
+        }
+    }
+
+    /// Quiet text (line numbers, comments) on a diff tint, where the usual
+    /// dim would be hard to read.
+    pub fn on_tint(&self) -> Style {
+        match self.depth {
+            Depth::Indexed => self.fg(),
+            _ => self.muted(),
         }
     }
 
@@ -108,6 +168,9 @@ impl Theme {
     pub fn yellow(&self) -> Style {
         Style::new().fg(self.c(self.yellow))
     }
+    pub fn border(&self) -> Style {
+        Style::new().fg(self.c(self.border))
+    }
     pub fn surface(&self) -> Style {
         Style::new().bg(self.c(self.bg_surface)).fg(self.c(self.fg))
     }
@@ -115,9 +178,7 @@ impl Theme {
         Style::new().bg(self.c(self.bg_card)).fg(self.c(self.fg))
     }
     pub fn code_inline(&self) -> Style {
-        Style::new()
-            .bg(self.c(self.bg_card))
-            .fg(self.c(self.cyan))
+        Style::new().bg(self.c(self.bg_card)).fg(self.c(self.cyan))
     }
     pub fn heading(&self, level: u8) -> Style {
         let color = match level {
@@ -151,26 +212,16 @@ pub fn to_256((r, g, b): Rgb) -> u8 {
     let (r6, g6, b6) = (pick(r), pick(g), pick(b));
     let cube = 16 + 36 * r6 + 6 * g6 + b6;
     let gray = ((r as u16 + g as u16 + b as u16) / 3).clamp(8, 238);
-    let gray_idx = 232 + ((gray - 8) / 10) as u8;
-    let level = |i: u8| -> i32 {
-        if i < 232 {
-            [0, 95, 135, 175, 215, 255][(i - 16) as usize % 6]
-        } else {
-            (8 + 10 * (i - 232)) as i32
-        }
-    };
+    let gray_idx = 232 + ((gray - 3) / 10) as u8;
     let dist = |i: u8| -> i32 {
+        const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
         let (cr, cg, cb) = match i {
             16..=231 => {
-                let n = i - 16;
-                (
-                    [0, 95, 135, 175, 215, 255][(n / 36) as usize],
-                    [0, 95, 135, 175, 215, 255][(n % 36 / 6) as usize],
-                    [0, 95, 135, 175, 215, 255][(n % 6) as usize],
-                )
+                let n = usize::from(i - 16);
+                (LEVELS[n / 36], LEVELS[n % 36 / 6], LEVELS[n % 6])
             }
             _ => {
-                let v = level(i);
+                let v = 8 + 10 * i32::from(i - 232);
                 (v, v, v)
             }
         };
@@ -195,5 +246,57 @@ mod tests {
         assert!(matches!(t.c((167, 139, 250)), Color::Indexed(_)));
         assert_eq!(to_256((0, 0, 0)), 16);
         assert_eq!(to_256((255, 255, 255)), 231);
+        assert_eq!(t.c(t.bg_added), Color::Indexed(22));
+        assert_eq!(t.c(t.bg_removed), Color::Indexed(52));
+    }
+
+    #[test]
+    fn environment_table() {
+        for (no_color, colorterm, depth) in [
+            ("", "truecolor", Depth::True),
+            ("", "24bit", Depth::True),
+            ("", "", Depth::Indexed),
+            ("1", "truecolor", Depth::Mono),
+        ] {
+            let t = Theme::for_env(no_color, colorterm);
+            assert_eq!(t.depth, depth, "{no_color:?} {colorterm:?}");
+        }
+        let mono = Theme::for_env("1", "");
+        assert_eq!(mono.c(mono.fg), Color::Reset);
+        assert!(mono.selected().add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn text_is_readable_on_every_background() {
+        let luminance = |(r, g, b): Rgb| {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let t = Theme::new(true);
+        let text = [
+            t.fg, t.fg_muted, t.dim, t.purple, t.blue, t.cyan, t.green, t.red, t.yellow,
+        ];
+        let behind = [
+            t.bg,
+            t.bg_surface,
+            t.bg_card,
+            t.bg_popup,
+            t.bg_sel,
+            t.bg_added,
+            t.bg_removed,
+        ];
+        for fg in text {
+            for bg in behind {
+                let ratio = (luminance(fg) + 0.05) / (luminance(bg) + 0.05);
+                assert!(ratio >= 4.0, "{fg:?} on {bg:?} is {ratio:.2}");
+            }
+        }
     }
 }

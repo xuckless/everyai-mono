@@ -1,231 +1,163 @@
-//! Shell out to an external editor (`skink`, `$EVERYCODE_EDITOR`, `$EDITOR`,
-//! else `vi`) to edit a file or draft a prompt. Pattern ported from
-//! skink-ui handoff (MIT/Apache-2.0): leave the alternate screen, run the
-//! editor, re-enter.
+//! Run an external editor (`$EVERYCODE_EDITOR`, `$EDITOR`, else `skink`, else
+//! `vi`) or a foreground command with the interface suspended. Pattern ported
+//! from skink-ui handoff (MIT/Apache-2.0).
 //!
-//! Resolution returns an argv *prefix* (program + its own flags), never a
-//! shell string: `"code --wait"` execs `code` with `--wait` as an argument.
-//! Env values are split on whitespace (`split_whitespace`); there is no
-//! quoting support, so paths containing spaces cannot be given there.
+//! Commands are argv, never a shell string. Env values are split like a shell
+//! would, so quoted paths with spaces work.
 
+use crate::{paste::tokens, terminal};
 use ratatui::{Terminal, backend::Backend};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
+/// How an editor is told the line to open at.
+#[derive(Clone, Copy)]
+enum Line {
+    /// `+N path`: vi, emacs, nano.
+    Plus,
+    /// `path:N`
+    Colon,
+    /// `--goto path:N`
+    Goto,
 }
 
-/// Does `prog` (first token) exist: as a file when it contains `/`,
-/// otherwise via `lookup` (PATH search in production).
-fn program_exists(prog: &str, lookup: &impl Fn(&str) -> bool) -> bool {
-    if prog.contains('/') {
-        Path::new(prog).is_file()
-    } else {
-        lookup(prog)
-    }
+/// Editors that differ from `+N path`, by file name: (name, line form, the flag
+/// that makes it wait until the file is closed).
+const EDITORS: &[(&str, Line, Option<&str>)] = &[
+    ("skink", Line::Colon, None),
+    ("hx", Line::Colon, None),
+    ("helix", Line::Colon, None),
+    ("zed", Line::Colon, Some("--wait")),
+    ("subl", Line::Colon, Some("--wait")),
+    ("code", Line::Goto, Some("--wait")),
+    ("code-insiders", Line::Goto, Some("--wait")),
+    ("codium", Line::Goto, Some("--wait")),
+    ("cursor", Line::Goto, Some("--wait")),
+    ("windsurf", Line::Goto, Some("--wait")),
+];
+
+/// The argv prefix (program and its flags) of the first candidate whose
+/// program `exists`, else `skink` when it does, else `vi`.
+pub fn resolve(envs: &[Option<&str>], exists: impl Fn(&str) -> bool) -> Vec<String> {
+    envs.iter()
+        .flatten()
+        .map(|env| tokens(env))
+        .find(|argv| argv.first().is_some_and(|p| exists(p)))
+        .unwrap_or_else(|| vec![if exists("skink") { "skink" } else { "vi" }.to_string()])
 }
 
-/// Resolve an argv prefix from explicit env candidates, then `skink` on
-/// PATH, then `vi`. An env candidate whose program does not exist falls
-/// through to the next; `vi` is returned unchecked as the last resort
-/// (the caller turns a missing `vi` into an error).
-fn resolve_from(envs: &[Option<&str>], path_lookup: impl Fn(&str) -> bool) -> Vec<String> {
-    for env in envs.iter().flatten() {
-        let tokens: Vec<String> = env.split_whitespace().map(str::to_string).collect();
-        if let Some(first) = tokens.first()
-            && program_exists(first, &path_lookup)
-        {
-            return tokens;
-        }
-    }
-    if path_lookup("skink") {
-        return vec!["skink".to_string()];
-    }
-    vec!["vi".to_string()]
-}
-
-/// Single-env-candidate resolution (see [`resolve_from`]): the env value
-/// split on whitespace when its program exists, else `skink` on PATH,
-/// else `vi`.
-pub fn resolve(env_editor: Option<&str>, path_lookup: impl Fn(&str) -> bool) -> Vec<String> {
-    resolve_from(&[env_editor], path_lookup)
-}
-
-/// Production resolution: `$EVERYCODE_EDITOR`, else `$EDITOR`, else
-/// `skink` on PATH, else `vi`; error when even `vi` is missing.
-fn editor_argv() -> io::Result<Vec<String>> {
-    let everycode_editor = std::env::var("EVERYCODE_EDITOR").ok();
-    let editor = std::env::var("EDITOR").ok();
-    let argv = resolve_from(&[everycode_editor.as_deref(), editor.as_deref()], on_path);
-    let first = argv.first().map(String::as_str).unwrap_or_default();
-    if !program_exists(first, &on_path) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no editor found (last resort {first:?} is not installed)"),
-        ));
-    }
-    Ok(argv)
-}
-
-/// Legacy shape kept for compatibility: `(joined argv prefix, is_skink)`.
-/// Prefer building the real argv via [`argv_for`]-style prefix handling.
-pub fn editor_program() -> (String, bool) {
-    let argv = resolve_from(
-        &[
-            std::env::var("EVERYCODE_EDITOR").ok().as_deref(),
-            std::env::var("EDITOR").ok().as_deref(),
-        ],
-        on_path,
-    );
-    let is_skink = argv
+/// The full argv that opens `path`, at `line` when given, and waits.
+pub fn argv_for(prefix: &[String], path: &Path, line: Option<u32>) -> Vec<String> {
+    let name = prefix
         .first()
-        .is_some_and(|first| editor_kind(first) == EditorKind::Skink);
-    (argv.join(" "), is_skink)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditorKind {
-    Skink,
-    VsCodeFamily,
-    /// vi-family default: `+line path` (also correct for emacs/nano).
-    Other,
-}
-
-/// Kind by the program's file name (directories stripped), matched by
-/// substring: `skink` → `path:line`; VS Code family → `--goto path:line`;
-/// anything else → `+line path`.
-fn editor_kind(program: &str) -> EditorKind {
-    let base = Path::new(program)
-        .file_name()
+        .and_then(|p| Path::new(p).file_stem())
         .and_then(|n| n.to_str())
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    if base.contains("skink") {
-        EditorKind::Skink
-    } else if ["code-insiders", "codium", "cursor", "windsurf", "code"]
+        .unwrap_or_default();
+    let (form, wait) = EDITORS
         .iter()
-        .any(|kind| base.contains(kind))
+        .find(|e| e.0 == name)
+        .map_or((Line::Plus, None), |e| (e.1, e.2));
+    let mut argv = prefix.to_vec();
+    if let Some(flag) = wait
+        && !argv.iter().any(|a| a == flag || a == "-w")
     {
-        EditorKind::VsCodeFamily
-    } else {
-        EditorKind::Other
+        argv.push(flag.to_string());
     }
-}
-
-/// Append the file (and line, when given) argument(s) for `prefix`'s kind.
-fn argv_for_prefix(prefix: &[String], path: &Path, line: Option<u32>) -> Vec<String> {
-    let mut argv: Vec<String> = prefix.to_vec();
-    match argv
-        .first()
-        .map(|p| editor_kind(p))
-        .unwrap_or(EditorKind::Other)
-    {
-        EditorKind::Skink => match line {
-            Some(n) => argv.push(format!("{}:{n}", path.display())),
-            None => argv.push(path.display().to_string()),
-        },
-        EditorKind::VsCodeFamily => {
-            if let Some(n) = line {
-                argv.push("--goto".to_string());
-                argv.push(format!("{}:{n}", path.display()));
-            } else {
-                argv.push(path.display().to_string());
-            }
-        }
-        EditorKind::Other => {
-            if let Some(n) = line {
-                argv.push(format!("+{n}"));
-            }
-            argv.push(path.display().to_string());
-        }
+    let path = path.display().to_string();
+    match (line, form) {
+        (None, _) => argv.push(path),
+        (Some(n), Line::Plus) => argv.extend([format!("+{n}"), path]),
+        (Some(n), Line::Colon) => argv.push(format!("{path}:{n}")),
+        (Some(n), Line::Goto) => argv.extend(["--goto".to_string(), format!("{path}:{n}")]),
     }
     argv
 }
 
-/// Full argv for `program` (split on whitespace: no quoting support),
-/// `path`, and optional `line`, by editor kind (see [`editor_kind`]).
-pub fn argv_for(program: &str, path: &Path, line: Option<u32>) -> Vec<String> {
-    let prefix: Vec<String> = program.split_whitespace().map(str::to_string).collect();
-    argv_for_prefix(&prefix, path, line)
+fn exists(program: &str) -> bool {
+    if program.contains('/') {
+        Path::new(program).is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
+    }
 }
 
-fn run_editor(path: &Path, line: Option<u32>) -> io::Result<()> {
-    let argv = argv_for_prefix(&editor_argv()?, path, line);
-    let (prog, args) = argv
+/// The editor [`edit_file`] would start; `None` when none is installed.
+pub fn editor() -> Option<String> {
+    let prefix = chosen();
+    prefix.first().filter(|p| exists(p))?;
+    Some(prefix.join(" "))
+}
+
+fn chosen() -> Vec<String> {
+    let ours = std::env::var("EVERYCODE_EDITOR").ok();
+    let editor = std::env::var("EDITOR").ok();
+    resolve(&[ours.as_deref(), editor.as_deref()], exists)
+}
+
+fn command(argv: &[String]) -> io::Result<Command> {
+    let (program, args) = argv
         .split_first()
-        .ok_or_else(|| io::Error::other("empty editor argv"))?;
-    let status = Command::new(prog).args(args).status()?;
+        .ok_or_else(|| io::Error::other("no command to run"))?;
+    let mut command = Command::new(program);
+    command.args(args);
+    Ok(command)
+}
+
+fn run(mut command: Command) -> io::Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .status()
+        .map_err(|e| io::Error::new(e.kind(), format!("could not start {program}: {e}")))?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("{prog} exited {status}")))
+        Err(io::Error::other(format!("{program}: {status}")))
     }
 }
 
-/// Best-effort terminal restore after the editor ran: re-enable raw mode,
-/// re-enter the alternate screen (with capture/paste), clear. Every step
-/// is attempted even when an earlier one fails; the first failure wins.
-fn restore<B>(term: &mut Terminal<B>) -> io::Result<()>
-where
-    B: Backend + Write,
-{
-    let mut first_err: Option<io::Error> = None;
-    let mut step = |r: io::Result<()>| {
-        if let Err(e) = r
-            && first_err.is_none()
-        {
-            first_err = Some(e);
+/// Leave the interface, run `f`, come back. It comes back even when `f` or the
+/// leaving fails; `f`'s error wins.
+fn suspended<B: Backend + Write>(
+    term: &mut Terminal<B>,
+    f: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let result = terminal::leave(term.backend_mut()).and_then(|()| f());
+    let back = terminal::enter(term.backend_mut()).and_then(|()| term.clear());
+    result.and(back)
+}
+
+/// Edit `path` (at `line` when given) in the external editor.
+pub fn edit_file<B: Backend + Write>(
+    path: &Path,
+    line: Option<u32>,
+    term: &mut Terminal<B>,
+) -> io::Result<()> {
+    let command = command(&argv_for(&chosen(), path, line))?;
+    suspended(term, || run(command))
+}
+
+/// Run a command in the foreground in `cwd`, then wait for Enter so its output
+/// can be read.
+pub fn run_in_terminal<B: Backend + Write>(
+    argv: &[String],
+    cwd: &Path,
+    term: &mut Terminal<B>,
+) -> io::Result<()> {
+    let mut command = command(argv)?;
+    command.current_dir(cwd);
+    suspended(term, || {
+        let result = run(command);
+        let mut out = io::stdout();
+        if let Err(e) = &result {
+            writeln!(out, "\n{e}")?;
         }
-    };
-    step(ratatui::crossterm::terminal::enable_raw_mode());
-    step(ratatui::crossterm::execute!(
-        term.backend_mut(),
-        ratatui::crossterm::terminal::EnterAlternateScreen,
-        ratatui::crossterm::event::EnableMouseCapture,
-        ratatui::crossterm::event::EnableBracketedPaste
-    ));
-    step(term.clear());
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// Suspend the TUI, run `f`, resume. The restore is always attempted
-/// (even when `f` fails to spawn the editor); an editor failure is
-/// reported as-is, a restore failure only when the editor succeeded.
-/// Crossterm terminal only (the app's).
-pub fn suspend_edit<B, F>(term: &mut Terminal<B>, f: F) -> io::Result<()>
-where
-    B: Backend + Write,
-    F: FnOnce() -> io::Result<()>,
-{
-    ratatui::crossterm::terminal::disable_raw_mode()?;
-    ratatui::crossterm::execute!(
-        term.backend_mut(),
-        ratatui::crossterm::terminal::LeaveAlternateScreen,
-        ratatui::crossterm::event::DisableMouseCapture,
-        ratatui::crossterm::event::DisableBracketedPaste
-    )?;
-    let _ = term.show_cursor();
-    let result = f();
-    let restored = restore(term);
-    match result {
-        Err(e) => Err(e),
-        Ok(()) => restored,
-    }
-}
-
-/// Edit `path` (at `line` when given) in the external editor, suspending the TUI.
-pub fn edit_file<B>(path: &Path, line: Option<u32>, term: &mut Terminal<B>) -> io::Result<()>
-where
-    B: Backend + Write,
-{
-    let path = path.to_path_buf();
-    suspend_edit(term, || run_editor(&path, line))
+        write!(out, "\nPress Enter to return to everycode")?;
+        out.flush()?;
+        io::stdin().read_line(&mut String::new())?;
+        result
+    })
 }
 
 #[cfg(test)]
@@ -233,81 +165,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn program_resolution_falls_back() {
-        // With env cleared (best effort: tests share process env, so only
-        // assert the shape, not the exact winner).
-        let (prog, is_skink) = editor_program();
-        assert!(!prog.is_empty());
-        if prog == "skink" {
-            assert!(is_skink);
-        }
-    }
-
-    #[test]
-    fn argv_splitting_table() {
-        // Env string → argv prefix (split_whitespace, no quoting).
-        let lookup = |name: &str| matches!(name, "code" | "vi" | "skink");
-        assert_eq!(resolve(Some("code --wait"), lookup), ["code", "--wait"]);
-        assert_eq!(
-            resolve(Some("  code\t--wait  "), lookup),
-            ["code", "--wait"]
-        );
-        assert_eq!(resolve(Some(""), lookup), ["skink"]);
-        assert_eq!(resolve(None, lookup), ["skink"]);
-    }
-
-    #[test]
-    fn missing_env_program_falls_through() {
-        let only_vi = |name: &str| name == "vi";
-        assert_eq!(resolve(Some("no-such-editor-xyz"), only_vi), ["vi"]);
-        assert_eq!(resolve(Some("/no/such/editor --flag"), only_vi), ["vi"]);
-
-        // $EDITOR is tried before auto-detected skink; an uninstalled
-        // $EVERYCODE_EDITOR falls through to it.
-        let nano_first = |name: &str| matches!(name, "nano" | "skink" | "vi");
-        assert_eq!(
-            resolve_from(&[Some("gone-editor"), Some("nano")], nano_first),
-            ["nano"]
-        );
-    }
-
-    #[test]
-    fn line_arg_forms_by_kind() {
-        let path = Path::new("src/main.rs");
-        // skink: `path:line` as a single arg; bare path without a line.
-        assert_eq!(argv_for("skink", path, Some(7)), ["skink", "src/main.rs:7"]);
-        assert_eq!(argv_for("skink", path, None), ["skink", "src/main.rs"]);
-        assert_eq!(
-            argv_for("/usr/local/bin/skink", path, Some(7)),
-            ["/usr/local/bin/skink", "src/main.rs:7"]
-        );
-        // VS Code family: `--goto path:line`.
-        for prog in [
-            "code",
-            "code --wait",
-            "/usr/bin/codium",
-            "code-insiders",
-            "cursor",
-            "windsurf",
+    fn resolution_order_and_quoting() {
+        let there = |name: &str| ["code", "nano", "skink", "/my apps/ed"].contains(&name);
+        for (envs, want) in [
+            (vec![Some("code --wait")], vec!["code", "--wait"]),
+            (vec![Some("  nano\t-w  ")], vec!["nano", "-w"]),
+            (vec![Some("\"/my apps/ed\" -x")], vec!["/my apps/ed", "-x"]),
+            (vec![Some("'/my apps/ed'")], vec!["/my apps/ed"]),
+            (vec![Some("gone"), Some("nano")], vec!["nano"]),
+            (vec![Some(""), None], vec!["skink"]),
         ] {
-            let argv = argv_for(prog, path, Some(7));
-            assert_eq!(argv[argv.len() - 2], "--goto", "{prog}");
-            assert_eq!(argv[argv.len() - 1], "src/main.rs:7", "{prog}");
+            assert_eq!(resolve(&envs, there), want, "{envs:?}");
         }
-        assert_eq!(
-            argv_for("code --wait", path, None),
-            ["code", "--wait", "src/main.rs"]
-        );
-        // Known default (emacs) and vi-family: `+line path`.
-        assert_eq!(
-            argv_for("emacs", path, Some(7)),
-            ["emacs", "+7", "src/main.rs"]
-        );
-        assert_eq!(argv_for("vi", path, Some(7)), ["vi", "+7", "src/main.rs"]);
-        assert_eq!(
-            argv_for("nano", path, Some(7)),
-            ["nano", "+7", "src/main.rs"]
-        );
-        assert_eq!(argv_for("vi", path, None), ["vi", "src/main.rs"]);
+        assert_eq!(resolve(&[Some("gone")], |_| false), ["vi"]);
+    }
+
+    #[test]
+    fn line_and_wait_forms() {
+        for (prefix, line, want) in [
+            ("vi", Some(7), "vi +7 a.rs"),
+            ("emacs", Some(7), "emacs +7 a.rs"),
+            ("vi", None, "vi a.rs"),
+            ("/usr/bin/skink", Some(7), "/usr/bin/skink a.rs:7"),
+            ("hx", Some(7), "hx a.rs:7"),
+            ("code", Some(7), "code --wait --goto a.rs:7"),
+            ("code -w", None, "code -w a.rs"),
+            ("cursor --wait", None, "cursor --wait a.rs"),
+            ("zed", Some(7), "zed --wait a.rs:7"),
+            ("opencode-editor", Some(7), "opencode-editor +7 a.rs"),
+        ] {
+            let got = argv_for(&tokens(prefix), Path::new("a.rs"), line);
+            assert_eq!(got.join(" "), want, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn failures_name_the_program() {
+        assert!(command(&[]).is_err());
+        for argv in [vec!["/no/such/program"], vec!["false"]] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            let error = run(command(&argv).unwrap()).unwrap_err().to_string();
+            assert!(error.contains(&argv[0]), "{error}");
+        }
     }
 }
